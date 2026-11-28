@@ -2004,13 +2004,15 @@ export function registerPostgresSyncRoutes(app: Express): void {
       ]);
       const { session } = await resolveSession(req);
 
-      const activeUsers = filterActiveLoginUsers(
-        users.map((u) => ({
-          ...u,
-          status: typeof u.status === "string" ? u.status : undefined,
-        })),
-        staffProfiles
-      );
+      const activeUsers = existsInDb
+        ? filterActiveLoginUsers(
+            users.map((u) => ({
+              ...u,
+              status: typeof u.status === "string" ? u.status : undefined,
+            })),
+            staffProfiles
+          )
+        : [FALLBACK_ADMIN_RECORD];
 
       const safeStaff = activeUsers.map((u) => ({
         id: u.id,

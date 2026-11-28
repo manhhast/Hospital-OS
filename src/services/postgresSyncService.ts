@@ -137,7 +137,7 @@ class PostgresSyncService {
   private isHydrating = false;
   private isFlushingMutations = false;
   private inMemorySessionToken = '';
-  private eventSource: EventSource | null = null;
+  private streamAbortController: AbortController | null = null;
   private sseReconnectTimer: number | null = null;
   private sseReconnectAttempt = 0;
   private ssePullTimer: number | null = null;
@@ -869,10 +869,11 @@ class PostgresSyncService {
 
   private connectLiveStream(): void {
     if (
-      typeof EventSource === 'undefined' ||
+      typeof fetch === 'undefined' ||
+      typeof AbortController === 'undefined' ||
       !this.state.configured ||
       !this.state.authenticated ||
-      this.eventSource
+      this.streamAbortController
     ) {
       return;
     }
@@ -882,21 +883,50 @@ class PostgresSyncService {
       this.sseReconnectTimer = null;
     }
 
-    try {
-      const es = new EventSource('/api/db/stream', { withCredentials: true });
-      this.eventSource = es;
+    const controller = new AbortController();
+    this.streamAbortController = controller;
 
-      es.addEventListener('ready', () => {
+    const scheduleReconnect = () => {
+      if (this.streamAbortController === controller) {
+        this.streamAbortController = null;
+      }
+      if (this.state.liveStreamConnected) {
+        this.setState({ liveStreamConnected: false });
+      }
+      if (controller.signal.aborted || !this.state.configured || !this.state.authenticated) {
+        return;
+      }
+      const delays = [2000, 4000, 8000, 15000];
+      const delay = delays[Math.min(this.sseReconnectAttempt, delays.length - 1)];
+      this.sseReconnectAttempt += 1;
+      if (this.sseReconnectTimer === null) {
+        this.sseReconnectTimer = window.setTimeout(() => {
+          this.sseReconnectTimer = null;
+          this.connectLiveStream();
+        }, delay);
+      }
+    };
+
+    const handleSseBlock = (rawBlock: string) => {
+      const normalized = rawBlock.replace(/\r\n/g, '\n');
+      let eventName = 'message';
+      const dataLines: string[] = [];
+      for (const line of normalized.split('\n')) {
+        if (!line || line.startsWith(':')) continue;
+        if (line.startsWith('event:')) {
+          eventName = line.slice(6).trim();
+        } else if (line.startsWith('data:')) {
+          dataLines.push(line.slice(5).trimStart());
+        }
+      }
+      const dataText = dataLines.join('\n');
+      if (eventName === 'ready') {
         this.sseReconnectAttempt = 0;
         this.setState({ liveStreamConnected: true, errorMessage: null });
         void this.flushFailedRetries();
-      });
-
-      es.addEventListener('change', (ev) => {
+      } else if (eventName === 'change') {
         try {
-          const payload = JSON.parse((ev as MessageEvent).data || '{}') as {
-            updatedAtMs?: number;
-          };
+          const payload = JSON.parse(dataText || '{}') as { updatedAtMs?: number };
           if (payload?.updatedAtMs && payload.updatedAtMs <= this.lastServerTimeMs) {
             return;
           }
@@ -910,29 +940,68 @@ class PostgresSyncService {
           this.ssePullTimer = null;
           void this.pollChanges();
         }, 60);
-      });
+      }
+    };
 
-      es.onerror = () => {
-        if (this.eventSource === es) {
-          es.close();
-          this.eventSource = null;
-        }
-        this.setState({ liveStreamConnected: false });
-        if (!this.state.configured || !this.state.authenticated) return;
+    void (async () => {
+      try {
+        const res = await fetch('/api/db/stream', {
+          method: 'GET',
+          headers: this.authHeaders({ Accept: 'text/event-stream' }),
+          credentials: 'include',
+          cache: 'no-store',
+          signal: controller.signal
+        });
 
-        const delays = [2000, 4000, 8000, 15000];
-        const delay = delays[Math.min(this.sseReconnectAttempt, delays.length - 1)];
-        this.sseReconnectAttempt += 1;
-        if (this.sseReconnectTimer === null) {
-          this.sseReconnectTimer = window.setTimeout(() => {
-            this.sseReconnectTimer = null;
-            this.connectLiveStream();
-          }, delay);
+        if (res.status === 401) {
+          if (this.streamAbortController === controller) {
+            this.streamAbortController = null;
+          }
+          this.saveSessionToken('');
+          storageService.setAuthenticated(false);
+          this.stopPolling();
+          this.setState({
+            authenticated: false,
+            liveStreamConnected: false,
+            status: 'needs_login',
+            sessionUserId: null,
+            sessionUserName: null,
+            sessionUserRole: null,
+            errorMessage: 'Phiên đăng nhập đã hết hạn, vui lòng đăng nhập lại.'
+          });
+          return;
         }
-      };
-    } catch {
-      this.setState({ liveStreamConnected: false });
-    }
+
+        if (!res.ok || !res.body) {
+          scheduleReconnect();
+          return;
+        }
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder('utf-8');
+        let buffer = '';
+
+        while (!controller.signal.aborted) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          let boundaryIdx = buffer.search(/\r?\n\r?\n/);
+          while (boundaryIdx !== -1) {
+            const sepMatch = buffer.slice(boundaryIdx).match(/^\r?\n\r?\n/);
+            const sepLen = sepMatch ? sepMatch[0].length : 2;
+            const block = buffer.slice(0, boundaryIdx);
+            buffer = buffer.slice(boundaryIdx + sepLen);
+            if (block.trim()) {
+              handleSseBlock(block);
+            }
+            boundaryIdx = buffer.search(/\r?\n\r?\n/);
+          }
+        }
+        scheduleReconnect();
+      } catch {
+        scheduleReconnect();
+      }
+    })();
   }
 
   private disconnectLiveStream(): void {
@@ -944,9 +1013,9 @@ class PostgresSyncService {
       window.clearTimeout(this.ssePullTimer);
       this.ssePullTimer = null;
     }
-    if (this.eventSource) {
-      this.eventSource.close();
-      this.eventSource = null;
+    if (this.streamAbortController) {
+      this.streamAbortController.abort();
+      this.streamAbortController = null;
     }
     if (this.state.liveStreamConnected) {
       this.setState({ liveStreamConnected: false });
@@ -1030,7 +1099,7 @@ class PostgresSyncService {
 
     if (!this.focusHandler) {
       this.focusHandler = () => {
-        if (!this.eventSource) this.connectLiveStream();
+        if (!this.streamAbortController) this.connectLiveStream();
         void this.flushFailedRetries();
         void this.pollChanges();
       };
@@ -1049,7 +1118,7 @@ class PostgresSyncService {
     if (!this.visibilityHandler) {
       this.visibilityHandler = () => {
         if (document.visibilityState === 'visible') {
-          if (!this.eventSource) this.connectLiveStream();
+          if (!this.streamAbortController) this.connectLiveStream();
           void this.flushFailedRetries();
           void this.pollChanges();
         } else {

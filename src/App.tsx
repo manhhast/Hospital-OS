@@ -153,7 +153,6 @@ export default function App() {
   // Storage & PostgreSQL server sync lifecycle
   useEffect(() => {
     void postgresSyncService.init();
-    scheduleLiveContextSync(600);
     const unsubscribe = storageService.subscribe(() => {
       setTasks(storageService.getTasks());
       setDocuments(storageService.getDocuments());
@@ -171,7 +170,9 @@ export default function App() {
           }
         }
       }
-      scheduleLiveContextSync(1200);
+      if (storageService.isAuthenticated()) {
+        scheduleLiveContextSync(1200);
+      }
     });
     const handlePrefsUpdated = () => {
       const prefTheme = postgresSyncService.getPreference<'light' | 'dark' | 'system'>('theme_mode');
@@ -192,7 +193,9 @@ export default function App() {
       }
     });
     const handleReportArchiveUpdated = () => {
-      scheduleLiveContextSync(900);
+      if (storageService.isAuthenticated()) {
+        scheduleLiveContextSync(900);
+      }
     };
     const handleOnline = () => {
       setIsBrowserOnline(true);

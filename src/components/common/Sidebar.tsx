@@ -121,64 +121,70 @@ export const Sidebar: React.FC<SidebarProps> = ({
   // Auto-expand the system group if user lands on a config module
   useEffect(() => {
     if (isConfigActive) {
-      setOpenGroups((prev) => ({ ...prev, system: true }));
+      setOpenGroups((prev) => (prev.system ? prev : { ...prev, system: true }));
     }
   }, [isConfigActive]);
 
-  const navGroups: NavGroup[] = [
-    {
-      id: 'executive',
-      label: 'Điều hành & Thống kê',
-      icon: BarChart3,
-      items: [
-        { id: 'dashboard', label: 'Tổng quan Hệ thống', icon: LayoutDashboard },
-        { id: 'reports', label: 'Báo cáo & Thống kê', icon: BarChart3 },
-        {
-          id: 'sync-history',
-          label: 'Lịch sử Đồng bộ',
-          icon: History,
-          count: pendingSyncDiscrepancies > 0 ? `${pendingSyncDiscrepancies}` : null
-        },
-        { id: 'ai-ecosystem', label: 'Trợ lý AI Điều hành', icon: Sparkles }
-      ]
-    },
-    {
-      id: 'paraclinical',
-      label: 'Quản lý Cận lâm sàng',
-      icon: Building2,
-      items: [
-        { id: 'equipment', label: 'Máy móc & Thiết bị', icon: Wrench },
-        { id: 'rooms', label: 'Phòng / Bộ phận', icon: Building2 },
-        { id: 'documents', label: 'Hồ sơ & Quy trình ISO', icon: FolderOpen }
-      ]
-    },
-    {
-      id: 'operations',
-      label: 'Nhân sự & Công tác',
-      icon: UserCheck,
-      items: [
-        { id: 'tasks', label: 'Công việc & Kế hoạch', icon: CheckSquare },
-        { id: 'schedule', label: 'Lịch trực & Ca công tác', icon: Calendar },
-        { id: 'hr', label: 'Nhân sự & Đào tạo', icon: UserCheck },
-        { id: 'meetings', label: 'Cuộc họp & Hội chẩn', icon: FileCheck },
-        { id: 'discussion', label: 'Trao đổi Nội bộ', icon: MessageSquare }
-      ]
-    }
-  ];
+  const navGroups: NavGroup[] = useMemo(
+    () => [
+      {
+        id: 'executive',
+        label: 'Điều hành & Thống kê',
+        icon: BarChart3,
+        items: [
+          { id: 'dashboard', label: 'Tổng quan Hệ thống', icon: LayoutDashboard },
+          { id: 'reports', label: 'Báo cáo & Thống kê', icon: BarChart3 },
+          {
+            id: 'sync-history',
+            label: 'Lịch sử Đồng bộ',
+            icon: History,
+            count: pendingSyncDiscrepancies > 0 ? `${pendingSyncDiscrepancies}` : null
+          },
+          { id: 'ai-ecosystem', label: 'Trợ lý AI Điều hành', icon: Sparkles }
+        ]
+      },
+      {
+        id: 'paraclinical',
+        label: 'Quản lý Cận lâm sàng',
+        icon: Building2,
+        items: [
+          { id: 'equipment', label: 'Máy móc & Thiết bị', icon: Wrench },
+          { id: 'rooms', label: 'Phòng / Bộ phận', icon: Building2 },
+          { id: 'documents', label: 'Hồ sơ & Quy trình ISO', icon: FolderOpen }
+        ]
+      },
+      {
+        id: 'operations',
+        label: 'Nhân sự & Công tác',
+        icon: UserCheck,
+        items: [
+          { id: 'tasks', label: 'Công việc & Kế hoạch', icon: CheckSquare },
+          { id: 'schedule', label: 'Lịch trực & Ca công tác', icon: Calendar },
+          { id: 'hr', label: 'Nhân sự & Đào tạo', icon: UserCheck },
+          { id: 'meetings', label: 'Cuộc họp & Hội chẩn', icon: FileCheck },
+          { id: 'discussion', label: 'Trao đổi Nội bộ', icon: MessageSquare }
+        ]
+      }
+    ],
+    [pendingSyncDiscrepancies]
+  );
 
-  const allSystemItems: NavItem[] = [
-    { id: 'settings', label: 'Cấu hình Hệ thống', icon: Settings },
-    { id: 'telegram', label: 'Cài đặt Telegram Bot', icon: Bot },
-    { id: 'users', label: 'Phân quyền Hệ thống', icon: Users },
-    { id: 'notifications', label: 'Thông báo Nội bộ', icon: Bell },
-    { id: 'integration', label: 'Cổng API HIS/LIS/PACS', icon: Network },
-    { id: 'audit', label: 'Lịch sử Audit Log', icon: History },
-    { id: 'gas-architecture', label: 'Kiến trúc GAS Code', icon: Code2 }
-  ];
+  const canConfigureRbac = actorAccess.permissions.canConfigureRBAC;
 
-  const visibleSystemItems = isAdmin
-    ? allSystemItems
-    : allSystemItems.filter((item) => item.id === 'users' && actorAccess.permissions.canConfigureRBAC);
+  const visibleSystemItems = useMemo(() => {
+    const allSystemItems: NavItem[] = [
+      { id: 'settings', label: 'Cấu hình Hệ thống', icon: Settings },
+      { id: 'telegram', label: 'Cài đặt Telegram Bot', icon: Bot },
+      { id: 'users', label: 'Phân quyền Hệ thống', icon: Users },
+      { id: 'notifications', label: 'Thông báo Nội bộ', icon: Bell },
+      { id: 'integration', label: 'Cổng API HIS/LIS/PACS', icon: Network },
+      { id: 'audit', label: 'Lịch sử Audit Log', icon: History },
+      { id: 'gas-architecture', label: 'Kiến trúc GAS Code', icon: Code2 }
+    ];
+    return isAdmin
+      ? allSystemItems
+      : allSystemItems.filter((item) => item.id === 'users' && canConfigureRbac);
+  }, [isAdmin, canConfigureRbac]);
 
   const pinnableSections = useMemo(() => {
     const baseSections = navGroups.map((g) => ({
@@ -207,24 +213,33 @@ export const Sidebar: React.FC<SidebarProps> = ({
   }, [pinnableSections]);
 
   const allowedIdSet = useMemo(() => new Set(allowedItemMap.keys()), [allowedItemMap]);
+  const allowedKeySignature = useMemo(() => Array.from(allowedIdSet).join(','), [allowedIdSet]);
 
   const [pinnedIds, setPinnedIds] = useState<string[]>(() =>
     loadPinnedMenuIds(currentUser.id, allowedIdSet)
   );
 
-  // Sync pinned menu items when active user, permissions, or server preferences change
+  // Sync pinned menu items when active user or permission-scoped menu keys change
   useEffect(() => {
-    setPinnedIds(loadPinnedMenuIds(currentUser.id, allowedIdSet));
+    const next = loadPinnedMenuIds(currentUser.id, allowedIdSet);
+    setPinnedIds((prev) =>
+      prev.length === next.length && prev.every((id, idx) => id === next[idx]) ? prev : next
+    );
     setIsEditingPins(false);
-  }, [currentUser.id, canOpenConfigHub, isAdmin, allowedIdSet]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentUser.id, canOpenConfigHub, isAdmin, allowedKeySignature]);
 
   useEffect(() => {
     const onPinsChanged = () => {
-      setPinnedIds(loadPinnedMenuIds(currentUser.id, allowedIdSet));
+      const next = loadPinnedMenuIds(currentUser.id, allowedIdSet);
+      setPinnedIds((prev) =>
+        prev.length === next.length && prev.every((id, idx) => id === next[idx]) ? prev : next
+      );
     };
     window.addEventListener(QUICK_ACCESS_PINS_CHANGED_EVENT, onPinsChanged);
     return () => window.removeEventListener(QUICK_ACCESS_PINS_CHANGED_EVENT, onPinsChanged);
-  }, [currentUser.id, allowedIdSet]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentUser.id, allowedKeySignature]);
 
   const updatePinnedIds = (updater: (prev: string[]) => string[]) => {
     setPinnedIds((prev) => {

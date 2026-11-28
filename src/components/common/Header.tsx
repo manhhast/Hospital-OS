@@ -65,6 +65,8 @@ export const Header: React.FC<HeaderProps> = ({
   const [isSearchFocused, setIsSearchFocused] = useState(false);
   const [searchResults, setSearchResults] = useState<SearchResultItem[]>([]);
   const searchContainerRef = useRef<HTMLDivElement>(null);
+  const onSearchChangeRef = useRef(onSearchChange);
+  onSearchChangeRef.current = onSearchChange;
 
   // Live System Clock (Section 3.1 HIS Header standard)
   const [nowClock, setNowClock] = useState<Date>(() => new Date());
@@ -151,8 +153,8 @@ export const Header: React.FC<HeaderProps> = ({
     }
     const results = medicalSearchEngine.search(searchQuery, 'all', 8);
     setSearchResults(results);
-    onSearchChange?.(searchQuery);
-  }, [searchQuery, onSearchChange]);
+    onSearchChangeRef.current?.(searchQuery);
+  }, [searchQuery]);
 
   const getRoleBadgeColor = (role: UserRole | string) => {
     switch (role) {

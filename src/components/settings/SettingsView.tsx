@@ -657,8 +657,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </div>
                   <ol className="list-decimal list-inside space-y-1 text-[11.5px] leading-relaxed">
                     <li>Tạo 1 dự án PostgreSQL miễn phí trên <strong>Neon</strong> (<span className="font-mono">neon.tech</span>) hoặc <strong>Supabase</strong> (<span className="font-mono">supabase.com</span>) và sao chép chuỗi kết nối (Connection String dạng <span className="font-mono">postgresql://...</span>).</li>
-                    <li>Thêm biến môi trường tên <code className="px-1.5 py-0.5 rounded bg-slate-200 dark:bg-slate-700 font-mono font-bold">EXTERNAL_DATABASE_URL</code> vào mục <strong>Secrets</strong> / cấu hình môi trường của hệ thống.</li>
-                    <li>Khởi động lại ứng dụng: chế độ đồng bộ PostgreSQL không cần Google Login sẽ tự động được kích hoạt và tự tạo bảng dữ liệu.</li>
+                    <li>Thêm biến môi trường tên <code className="px-1.5 py-0.5 rounded bg-slate-200 dark:bg-slate-700 font-mono font-bold">EXTERNAL_DATABASE_URL</code> (hoặc <code className="px-1.5 py-0.5 rounded bg-slate-200 dark:bg-slate-700 font-mono font-bold">DATABASE_URL</code>) vào mục <strong>Secrets / Environment</strong> của máy chủ đang chạy (như Render hoặc AI Studio).</li>
+                    <li>Khởi động lại ứng dụng: dùng chung một chuỗi kết nối giữa các môi trường để mọi trình duyệt và thiết bị dùng chung cùng một cơ sở dữ liệu.</li>
                   </ol>
                 </div>
               )}

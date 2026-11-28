@@ -898,9 +898,17 @@ export function buildLiveHospitalContext(): LiveHospitalContextSnapshot {
 let syncDebounceTimer: number | null = null;
 let lastSyncPayloadHash = '';
 
-export async function syncLiveContextToServer(force = false): Promise<boolean> {
+function canSyncLiveContextNow(): boolean {
   if (typeof window === 'undefined') return false;
-  if (postgresSyncService.isActiveBackend() && !postgresSyncService.isAuthenticatedSession()) {
+  if (!storageService.isAuthenticated()) return false;
+  const pgState = postgresSyncService.getState();
+  if (pgState.status === 'checking' || pgState.status === 'syncing') return false;
+  if (pgState.configured && (!pgState.authenticated || !pgState.connected)) return false;
+  return true;
+}
+
+export async function syncLiveContextToServer(force = false): Promise<boolean> {
+  if (!canSyncLiveContextNow()) {
     return false;
   }
   try {
@@ -988,7 +996,7 @@ export async function syncLiveContextToServer(force = false): Promise<boolean> {
 }
 
 export function scheduleLiveContextSync(delayMs = 800): void {
-  if (typeof window === 'undefined') return;
+  if (!canSyncLiveContextNow()) return;
   if (syncDebounceTimer !== null) {
     window.clearTimeout(syncDebounceTimer);
   }

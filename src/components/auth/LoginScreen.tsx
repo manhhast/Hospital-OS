@@ -322,6 +322,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                     <span>Thử lại</span>
                   </button>
                 </div>
+              ) : pgState.status === 'unconfigured' ? (
+                <div className="px-3 py-2.5 rounded-lg border border-amber-300 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200 text-xs leading-relaxed">
+                  <span className="font-semibold">Chế độ lưu cục bộ trên trình duyệt:</span> Máy chủ hiện chưa cấu hình biến môi trường{' '}
+                  <span className="font-mono font-semibold">EXTERNAL_DATABASE_URL</span> (hoặc <span className="font-mono font-semibold">DATABASE_URL</span>), nên dữ liệu sẽ không xuất hiện trên trình duyệt hay thiết bị khác.
+                </div>
               ) : (
                 !errorMsg &&
                 pgState.errorMessage &&
