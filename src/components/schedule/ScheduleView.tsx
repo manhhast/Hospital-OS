@@ -228,13 +228,27 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
   };
 
   // Color mapper according to rules:
-  // Đỏ = Ca trực | Xanh = Làm việc | Cam = Họp | Tím = Đào tạo | Xám = Nghỉ
+  // Đỏ = Ca trực | Xanh dương = Trực thường trực | Xanh = Làm việc | Cam = Họp | Tím = Đào tạo | Xám = Nghỉ
   const getColorClasses = (color?: ScheduleColor, workType?: WorkType) => {
-    const finalType = workType || (color === 'Đỏ' ? 'Ca trực' : color === 'Xanh' ? 'Làm việc' : color === 'Cam' ? 'Họp' : color === 'Tím' ? 'Đào tạo' : 'Nghỉ');
+    const finalType =
+      workType ||
+      (color === 'Đỏ'
+        ? 'Ca trực'
+        : color === 'Xanh dương'
+        ? 'Trực thường trực'
+        : color === 'Xanh'
+        ? 'Làm việc'
+        : color === 'Cam'
+        ? 'Họp'
+        : color === 'Tím'
+        ? 'Đào tạo'
+        : 'Nghỉ');
     
     switch (finalType) {
       case 'Ca trực':
         return 'bg-rose-50 dark:bg-rose-950/50 border-rose-300 dark:border-rose-800 text-rose-900 dark:text-rose-200 tag-red';
+      case 'Trực thường trực':
+        return 'bg-[#EAF4FF] dark:bg-blue-950/50 border-[#1976D2]/40 dark:border-blue-800 text-[#155A9C] dark:text-blue-200 tag-blue';
       case 'Làm việc':
         return 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-300 dark:border-emerald-800 text-emerald-900 dark:text-emerald-200 tag-blue';
       case 'Họp':
@@ -250,6 +264,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
   const getBadgeColor = (type?: WorkType) => {
     switch (type) {
       case 'Ca trực': return 'bg-rose-600 text-white';
+      case 'Trực thường trực': return 'bg-[#1976D2] text-white';
       case 'Làm việc': return 'bg-emerald-600 text-white';
       case 'Họp': return 'bg-amber-500 text-white';
       case 'Đào tạo': return 'bg-purple-600 text-white';
@@ -661,28 +676,52 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
   };
 
   // Task Row Management Logic
+  const getDefaultColorForWorkType = (type: WorkType): ScheduleColor => {
+    switch (type) {
+      case 'Ca trực': return 'Đỏ';
+      case 'Trực thường trực': return 'Xanh dương';
+      case 'Làm việc': return 'Xanh';
+      case 'Họp': return 'Cam';
+      case 'Đào tạo': return 'Tím';
+      case 'Nghỉ':
+      default:
+        return 'Xám';
+    }
+  };
+
   const handleOpenCreateTaskRowModal = (rowToEdit?: WorkTaskRow, defaultWorkType?: WorkType) => {
     if (rowToEdit) {
       setEditingTaskRow(rowToEdit);
       setTaskRowFormData({
         name: rowToEdit.name,
         workType: rowToEdit.workType,
-        room: rowToEdit.room || 'Phòng Xét nghiệm Sinh hóa',
+        room: rowToEdit.room || 'Phòng Xét nghiệm',
         machine: rowToEdit.machine || '',
         defaultTime: rowToEdit.defaultTime || '07:00 - 15:00',
-        color: rowToEdit.color || 'Xanh',
+        color: rowToEdit.color || getDefaultColorForWorkType(rowToEdit.workType),
         notes: rowToEdit.notes || ''
       });
     } else {
       setEditingTaskRow(null);
-      const isDuty = defaultWorkType === 'Ca trực';
+      const targetType = defaultWorkType || 'Làm việc';
+      const isDuty = targetType === 'Ca trực';
+      const isHospitalStanding = targetType === 'Trực thường trực';
+      const sectionCount = isDuty
+        ? workTaskRows.filter(r => r.workType === 'Ca trực').length
+        : isHospitalStanding
+        ? workTaskRows.filter(r => r.workType === 'Trực thường trực').length
+        : workTaskRows.filter(r => r.workType !== 'Ca trực' && r.workType !== 'Trực thường trực').length;
       setTaskRowFormData({
-        name: `${workTaskRows.length + 1}. `,
-        workType: defaultWorkType || 'Làm việc',
-        room: isDuty ? 'Phòng Trực Khoa Cận Lâm Sàng' : 'Phòng Xét nghiệm Sinh hóa',
+        name: `${sectionCount + 1}. `,
+        workType: targetType,
+        room: isHospitalStanding
+          ? 'Thường trực Bệnh viện'
+          : isDuty
+          ? 'Phòng Trực Khoa Cận Lâm Sàng'
+          : 'Phòng Xét nghiệm',
         machine: '',
-        defaultTime: isDuty ? '17:00 - 07:00' : '07:00 - 15:00',
-        color: isDuty ? 'Đỏ' : 'Xanh',
+        defaultTime: isDuty || isHospitalStanding ? '17:00 - 07:00' : '07:00 - 15:00',
+        color: getDefaultColorForWorkType(targetType),
         notes: ''
       });
     }
@@ -1057,7 +1096,8 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
               className="w-full px-3 py-1.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-medium"
             >
               <option value="Tất cả">-- Tất cả loại công việc --</option>
-              <option value="Ca trực">Ca trực (🔴)</option>
+              <option value="Ca trực">Ca trực khoa &amp; cấp cứu (🔴)</option>
+              <option value="Trực thường trực">Trực thường trực bệnh viện (🔵)</option>
               <option value="Làm việc">Làm việc chuyên môn (🟢)</option>
               <option value="Họp">Họp giao ban (🟠)</option>
               <option value="Đào tạo">Đào tạo (🟣)</option>
@@ -1111,239 +1151,299 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
             </div>
           </div>
 
-          {/* MODE A: Task Category Rows Matrix View (2 Separate Tables: Work Assignments Top, Duty Shifts Bottom) */}
+          {/* MODE A: Task Category Rows Matrix View (3 Separate Tables: 1. Work Assignments, 2. Hospital Standing Duty, 3. Department & Emergency Duty) */}
           {weekSubView === 'table' && (() => {
-            const assignmentTaskRows = workTaskRows.filter(r => r.workType !== 'Ca trực');
+            const assignmentTaskRows = workTaskRows.filter(
+              r => r.workType !== 'Ca trực' && r.workType !== 'Trực thường trực'
+            );
+            const hospitalStandingDutyRows = workTaskRows.filter(
+              r => r.workType === 'Trực thường trực'
+            );
             const dutyTaskRows = workTaskRows.filter(r => r.workType === 'Ca trực');
 
-            const renderTaskRowTable = (rows: WorkTaskRow[], isDutyTable: boolean) => (
-              <div 
-                onClick={() => !isStaffPopupOpen && setIsStaffPopupOpen(true)}
-                className="bg-white dark:bg-slate-900 rounded-xl border border-[#DFE7F0] dark:border-slate-800 shadow-2xs overflow-hidden"
-              >
-                {/* Table Header Banner */}
-                <div className={`p-3.5 border-b flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${
-                  isDutyTable 
-                    ? 'bg-rose-50/90 dark:bg-rose-950/50 border-rose-200/80 dark:border-rose-800/80' 
-                    : 'bg-emerald-50/90 dark:bg-emerald-950/50 border-emerald-200/80 dark:border-emerald-800/80'
-                }`}>
-                  <div className="flex items-center space-x-2.5">
-                    <div className={`w-8 h-8 rounded-xl text-white flex items-center justify-center font-bold shadow-xs shrink-0 ${
-                      isDutyTable ? 'bg-rose-600' : 'bg-emerald-600'
-                    }`}>
-                      {isDutyTable ? <Clock className="w-4 h-4" /> : <Briefcase className="w-4 h-4" />}
+            type TableSectionKind = 'assignment' | 'hospital_duty' | 'department_duty';
+
+            const renderTaskRowTable = (rows: WorkTaskRow[], sectionKind: TableSectionKind) => {
+              const sectionConfig =
+                sectionKind === 'hospital_duty'
+                  ? {
+                      bannerClass: 'bg-[#EAF4FF] dark:bg-blue-950/50 border-[#1976D2]/25 dark:border-blue-800/80',
+                      iconBgClass: 'bg-[#1976D2]',
+                      icon: <Building2 className="w-4 h-4" />,
+                      title: '2. TRỰC THƯỜNG TRỰC BỆNH VIỆN',
+                      badgeClass: 'bg-blue-100 dark:bg-blue-900/60 text-[#155A9C] dark:text-blue-200 border-[#1976D2]/30 dark:border-blue-700',
+                      countUnit: 'ca thường trực',
+                      subtitle: 'Trực thường trực toàn bệnh viện, Trực lãnh đạo / chuyên môn phối hợp liên khoa & Ngày lễ, Tết',
+                      defaultWorkType: 'Trực thường trực' as WorkType,
+                      btnClass: 'bg-[#1976D2] hover:bg-[#155A9C]',
+                      btnLabel: 'Thêm Hàng Thường Trực',
+                      colHeader: 'DANH MỤC THƯỜNG TRỰC',
+                      emptyText: 'Chưa có danh mục trực thường trực bệnh viện nào. Bấm "+ Thêm Hàng Thường Trực" để tạo!',
+                    }
+                  : sectionKind === 'department_duty'
+                  ? {
+                      bannerClass: 'bg-rose-50/90 dark:bg-rose-950/50 border-rose-200/80 dark:border-rose-800/80',
+                      iconBgClass: 'bg-rose-600',
+                      icon: <Clock className="w-4 h-4" />,
+                      title: '3. LỊCH TRỰC KHOA & CẤP CỨU TRONG TUẦN',
+                      badgeClass: 'bg-rose-100 dark:bg-rose-900/60 text-rose-800 dark:text-rose-200 border-rose-200 dark:border-rose-700',
+                      countUnit: 'ca trực',
+                      subtitle: 'Kíp trực 24/7, Trực Cấp cứu khẩn, Trực vận hành hệ thống đêm & Ngày nghỉ',
+                      defaultWorkType: 'Ca trực' as WorkType,
+                      btnClass: 'bg-rose-600 hover:bg-rose-700',
+                      btnLabel: 'Thêm Hàng Ca Trực',
+                      colHeader: 'DANH MỤC CA TRỰC',
+                      emptyText: 'Chưa có danh mục ca trực nào. Bấm "+ Thêm Hàng Ca Trực" để tạo!',
+                    }
+                  : {
+                      bannerClass: 'bg-emerald-50/90 dark:bg-emerald-950/50 border-emerald-200/80 dark:border-emerald-800/80',
+                      iconBgClass: 'bg-emerald-600',
+                      icon: <Briefcase className="w-4 h-4" />,
+                      title: '1. LỊCH PHÂN CÔNG CÔNG TÁC TRONG TUẦN',
+                      badgeClass: 'bg-emerald-100 dark:bg-emerald-900/60 text-emerald-800 dark:text-emerald-200 border-emerald-200 dark:border-emerald-700',
+                      countUnit: 'danh mục công việc',
+                      subtitle: 'Vận hành chuyên môn, Phòng xét nghiệm / CĐHA, Kiểm chuẩn ISO 15189, Họp & Đào tạo',
+                      defaultWorkType: 'Làm việc' as WorkType,
+                      btnClass: 'bg-emerald-600 hover:bg-emerald-700',
+                      btnLabel: 'Thêm Hàng Công Việc',
+                      colHeader: 'DANH MỤC CÔNG VIỆC',
+                      emptyText: 'Chưa có danh mục phân công công tác nào. Bấm "+ Thêm Hàng Công Việc" để tạo!',
+                    };
+
+              return (
+                <div
+                  onClick={() => !isStaffPopupOpen && setIsStaffPopupOpen(true)}
+                  className="bg-white dark:bg-slate-900 rounded-xl border border-[#DFE7F0] dark:border-slate-800 shadow-2xs overflow-hidden"
+                >
+                  {/* Table Header Banner */}
+                  <div className={`p-3.5 border-b flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${sectionConfig.bannerClass}`}>
+                    <div className="flex items-center space-x-2.5">
+                      <div className={`w-8 h-8 rounded-xl text-white flex items-center justify-center font-bold shadow-xs shrink-0 ${sectionConfig.iconBgClass}`}>
+                        {sectionConfig.icon}
+                      </div>
+                      <div>
+                        <h3 className="text-sm font-extrabold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                          <span>{sectionConfig.title}</span>
+                          <span className={`px-2 py-0.5 text-[11px] font-bold rounded-full border ${sectionConfig.badgeClass}`}>
+                            {rows.length} {sectionConfig.countUnit}
+                          </span>
+                        </h3>
+                        <p className="text-xs text-slate-600 dark:text-slate-400">
+                          {sectionConfig.subtitle}
+                        </p>
+                      </div>
                     </div>
-                    <div>
-                      <h3 className="text-sm font-extrabold text-slate-900 dark:text-slate-100 flex items-center gap-2">
-                        <span>{isDutyTable ? '2. LỊCH TRỰC KHOA & CẤP CỨU TRONG TUẦN' : '1. LỊCH PHÂN CÔNG CÔNG TÁC TRONG TUẦN'}</span>
-                        <span className={`px-2 py-0.5 text-[11px] font-bold rounded-full border ${
-                          isDutyTable 
-                            ? 'bg-rose-100 dark:bg-rose-900/60 text-rose-800 dark:text-rose-200 border-rose-200 dark:border-rose-700' 
-                            : 'bg-emerald-100 dark:bg-emerald-900/60 text-emerald-800 dark:text-emerald-200 border-emerald-200 dark:border-emerald-700'
-                        }`}>
-                          {rows.length} {isDutyTable ? 'ca trực' : 'danh mục công việc'}
-                        </span>
-                      </h3>
-                      <p className="text-xs text-slate-600 dark:text-slate-400">
-                        {isDutyTable 
-                          ? 'Kíp trực 24/7, Trực Cấp cứu khẩn, Trực vận hành hệ thống đêm & Ngày nghỉ' 
-                          : 'Vận hành chuyên môn, Phòng xét nghiệm / CĐHA, Kiểm chuẩn ISO 15189, Họp & Đào tạo'}
-                      </p>
-                    </div>
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleOpenCreateTaskRowModal(undefined, sectionConfig.defaultWorkType);
+                      }}
+                      className={`px-3 py-1.5 text-white rounded-xl text-xs font-bold transition-all shadow-xs flex items-center space-x-1.5 shrink-0 ${sectionConfig.btnClass}`}
+                    >
+                      <Plus className="w-4 h-4" />
+                      <span>{sectionConfig.btnLabel}</span>
+                    </button>
                   </div>
-                  <button
-                    onClick={() => handleOpenCreateTaskRowModal(undefined, isDutyTable ? 'Ca trực' : 'Làm việc')}
-                    className={`px-3 py-1.5 text-white rounded-xl text-xs font-bold transition-all shadow-xs flex items-center space-x-1.5 shrink-0 ${
-                      isDutyTable ? 'bg-rose-600 hover:bg-rose-700' : 'bg-emerald-600 hover:bg-emerald-700'
-                    }`}
-                  >
-                    <Plus className="w-4 h-4" />
-                    <span>{isDutyTable ? 'Thêm Hàng Ca Trực' : 'Thêm Hàng Công Việc'}</span>
-                  </button>
-                </div>
 
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left border-collapse min-w-[1000px]">
-                    <thead>
-                      <tr className="bg-slate-100 dark:bg-slate-800/90 text-slate-700 dark:text-slate-200 text-xs font-bold border-b border-slate-200 dark:border-slate-700">
-                        <th className="p-3 w-[280px] border-r border-slate-200 dark:border-slate-700">
-                          <span className="uppercase tracking-wider">{isDutyTable ? 'DANH MỤC CA TRỰC' : 'DANH MỤC CÔNG VIỆC'}</span>
-                        </th>
-                        {currentWeekDays.map((dateStr) => {
-                          const d = new Date(dateStr);
-                          const dayNames = ['Chủ Nhật', 'Thứ 2', 'Thứ 3', 'Thứ 4', 'Thứ 5', 'Thứ 6', 'Thứ 7'];
-                          const isToday = dateStr === '2026-07-26';
-                          return (
-                            <th
-                              key={dateStr}
-                              className={`p-3 text-center border-r last:border-r-0 border-slate-200 dark:border-slate-700 ${
-                                isToday ? 'bg-indigo-100/70 dark:bg-indigo-950/80 text-indigo-700 dark:text-indigo-300' : ''
-                              }`}
-                            >
-                              <p className="uppercase text-[11px] font-bold">{dayNames[d.getDay()]}</p>
-                              <p className="text-sm font-extrabold">{d.getDate()}/{d.getMonth() + 1}</p>
-                            </th>
-                          );
-                        })}
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-xs">
-                      {rows.length === 0 ? (
-                        <tr>
-                          <td colSpan={8} className="p-8 text-center text-slate-400">
-                            {isDutyTable 
-                              ? 'Chưa có danh mục ca trực nào. Bấm "+ Thêm Hàng Ca Trực" để tạo!' 
-                              : 'Chưa có danh mục phân công công tác nào. Bấm "+ Thêm Hàng Công Việc" để tạo!'}
-                          </td>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse min-w-[1000px]">
+                      <thead>
+                        <tr className="bg-slate-100 dark:bg-slate-800/90 text-slate-700 dark:text-slate-200 text-xs font-bold border-b border-slate-200 dark:border-slate-700">
+                          <th className="p-3 w-[280px] border-r border-slate-200 dark:border-slate-700">
+                            <span className="uppercase tracking-wider">{sectionConfig.colHeader}</span>
+                          </th>
+                          {currentWeekDays.map((dateStr) => {
+                            const d = new Date(dateStr);
+                            const dayNames = ['Chủ Nhật', 'Thứ 2', 'Thứ 3', 'Thứ 4', 'Thứ 5', 'Thứ 6', 'Thứ 7'];
+                            const isToday = dateStr === '2026-07-26';
+                            return (
+                              <th
+                                key={dateStr}
+                                className={`p-3 text-center border-r last:border-r-0 border-slate-200 dark:border-slate-700 ${
+                                  isToday ? 'bg-indigo-100/70 dark:bg-indigo-950/80 text-indigo-700 dark:text-indigo-300' : ''
+                                }`}
+                              >
+                                <p className="uppercase text-[11px] font-bold">{dayNames[d.getDay()]}</p>
+                                <p className="text-sm font-extrabold">{d.getDate()}/{d.getMonth() + 1}</p>
+                              </th>
+                            );
+                          })}
                         </tr>
-                      ) : (
-                        rows.map((row) => (
-                          <tr key={row.id} className="hover:bg-slate-50/50 dark:hover:bg-slate-800/30 transition-colors">
-                            
-                            {/* Task Row Title & Actions */}
-                            <td className="p-3 border-r border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/40 align-top space-y-1.5">
-                              <div className="flex items-start justify-between gap-1">
-                                <h4 className="font-bold text-slate-900 dark:text-slate-100 leading-snug">
-                                  {row.name}
-                                </h4>
-                                <div className="flex items-center space-x-1 shrink-0">
-                                  <button
-                                    onClick={() => handleOpenCreateTaskRowModal(row)}
-                                    title="Chỉnh sửa tên công việc & thuộc tính hàng"
-                                    className="p-1 text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400 rounded transition-colors"
-                                  >
-                                    <Edit3 className="w-3.5 h-3.5" />
-                                  </button>
-                                  <button
-                                    onClick={() => handleDeleteTaskRow(row.id, row.name)}
-                                    title="Xóa công việc (Nếu xóa, khi tạo lịch tuần sau sẽ KHÔNG hiển thị nữa)"
-                                    className="p-1 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 rounded transition-colors"
-                                  >
-                                    <Trash2 className="w-3.5 h-3.5" />
-                                  </button>
-                                </div>
-                              </div>
-
-                              <div className="flex flex-wrap items-center gap-1 text-[10px]">
-                                <span className={`px-1.5 py-0.5 font-bold rounded ${getBadgeColor(row.workType)}`}>
-                                  {row.workType}
-                                </span>
-                                {row.room && (
-                                  <span className="px-1.5 py-0.5 bg-slate-200/70 dark:bg-slate-700 text-slate-700 dark:text-slate-300 rounded font-mono truncate max-w-[130px]">
-                                    📍 {row.room}
-                                  </span>
-                                )}
-                              </div>
-
-                              {row.defaultTime && (
-                                <p className="text-[10px] text-slate-500 font-mono">
-                                  ⏱️ {row.defaultTime}
-                                </p>
-                              )}
+                      </thead>
+                      <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-xs">
+                        {rows.length === 0 ? (
+                          <tr>
+                            <td colSpan={8} className="p-8 text-center text-slate-400">
+                              {sectionConfig.emptyText}
                             </td>
-
-                            {/* Weekday columns for this task row */}
-                            {currentWeekDays.map((dateStr) => {
-                              const cellKey = `${dateStr}-${row.id}`;
-                              const isTargetOver = activeDropCellKey === cellKey;
-                              const cellShifts = filteredShifts.filter(s => 
-                                s.date === dateStr && (s.taskRowId === row.id || (s.title && s.title.includes(row.name)))
-                              );
-
-                              return (
-                                <td
-                                  key={dateStr}
-                                  onDragOver={(e) => handleDragOverCell(e, cellKey)}
-                                  onDragLeave={(e) => handleDragLeaveCell(e, cellKey)}
-                                  onDrop={(e) => handleDropUserOnTaskRowCell(e, dateStr, row)}
-                                  className={`p-2 border-r last:border-r-0 border-slate-200 dark:border-slate-800 align-top space-y-1.5 min-w-[145px] transition-all relative ${
-                                    isTargetOver ? 'bg-indigo-100/90 dark:bg-indigo-950/90 ring-2 ring-indigo-500 ring-inset border-indigo-400' : 'hover:bg-indigo-50/20 dark:hover:bg-indigo-950/10'
-                                  }`}
-                                >
-                                  {isTargetOver && (
-                                    <div className="p-1.5 bg-indigo-600 text-white text-[10px] font-extrabold rounded-lg text-center animate-bounce shadow-md">
-                                      ✨ Thả nhân sự vào đây
-                                    </div>
-                                  )}
-
-                                  {cellShifts.map(shift => {
-                                    const isShiftDragged = draggedShift?.id === shift.id;
-                                    return (
-                                      <div
-                                        key={shift.id}
-                                        draggable
-                                        onDragStart={(e) => handleDragStartShift(e, shift)}
-                                        onDragEnd={handleDragEnd}
-                                        className={`p-2 rounded-xl border text-xs shadow-2xs space-y-1 relative group transition-all cursor-grab active:cursor-grabbing ${
-                                          isShiftDragged ? 'opacity-40 border-dashed border-indigo-500 scale-95' : getColorClasses(shift.color, shift.workType)
-                                        }`}
-                                      >
-                                        <div className="flex items-start justify-between gap-1">
-                                          <span className="font-bold text-slate-900 dark:text-slate-100 leading-tight whitespace-normal break-words">
-                                            {shift.assignedUserName || shift.userName || 'Chưa phân công'}
-                                          </span>
-                                          <span className="text-[9px] font-mono opacity-80 shrink-0">
-                                            {shift.startTime || '07:00'}
-                                          </span>
-                                        </div>
-
-                                        <p className="text-[10px] text-slate-600 dark:text-slate-400 leading-tight whitespace-normal break-words">
-                                          {shift.assignedRole || shift.userTitle || 'KTV'}
-                                        </p>
-
-                                        {shift.swapRequest && (
-                                          <span className="text-[9px] font-bold text-amber-600 block">
-                                            🔄 Đổi ca: {shift.swapRequest.status}
-                                          </span>
-                                        )}
-
-                                        {/* Quick action overlay */}
-                                        <div className="absolute top-1 right-1 opacity-0 group-hover:opacity-100 transition-opacity flex items-center space-x-0.5 bg-white/90 dark:bg-slate-900/90 p-0.5 rounded-md shadow-xs border border-slate-200 dark:border-slate-700">
-                                          <button
-                                            onClick={() => handleOpenEditModal(shift)}
-                                            title="Chỉnh sửa phân công"
-                                            className="p-0.5 hover:text-indigo-600"
-                                          >
-                                            <Edit3 className="w-3 h-3" />
-                                          </button>
-                                          <button
-                                            onClick={() => handleDeleteShift(shift.id)}
-                                            title="Xóa phân công"
-                                            className="p-0.5 hover:text-rose-600"
-                                          >
-                                            <Trash2 className="w-3 h-3" />
-                                          </button>
-                                        </div>
-                                      </div>
-                                    );
-                                  })}
-
-                                  <button
-                                    onClick={() => handleOpenCreateModalForTaskRow(dateStr, row)}
-                                    className="w-full py-1 border border-dashed border-slate-300 dark:border-slate-700 hover:border-indigo-500 rounded-lg text-[10px] text-slate-400 hover:text-indigo-600 transition-all flex items-center justify-center space-x-1"
-                                  >
-                                    <Plus className="w-3 h-3" />
-                                    <span>Phân công</span>
-                                  </button>
-                                </td>
-                              );
-                            })}
                           </tr>
-                        ))
-                      )}
-                    </tbody>
-                  </table>
+                        ) : (
+                          rows.map((row) => (
+                            <tr key={row.id} className="hover:bg-slate-50/50 dark:hover:bg-slate-800/30 transition-colors">
+                              
+                              {/* Task Row Title & Actions */}
+                              <td className="p-3 border-r border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/40 align-top space-y-1.5">
+                                <div className="flex items-start justify-between gap-1">
+                                  <h4 className="font-bold text-slate-900 dark:text-slate-100 leading-snug">
+                                    {row.name}
+                                  </h4>
+                                  <div className="flex items-center space-x-1 shrink-0">
+                                    <button
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        handleOpenCreateTaskRowModal(row);
+                                      }}
+                                      title="Chỉnh sửa tên công việc & thuộc tính hàng"
+                                      className="p-1 text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400 rounded transition-colors"
+                                    >
+                                      <Edit3 className="w-3.5 h-3.5" />
+                                    </button>
+                                    <button
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        handleDeleteTaskRow(row.id, row.name);
+                                      }}
+                                      title="Xóa công việc (Nếu xóa, khi tạo lịch tuần sau sẽ KHÔNG hiển thị nữa)"
+                                      className="p-1 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 rounded transition-colors"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  </div>
+                                </div>
+
+                                <div className="flex flex-wrap items-center gap-1 text-[10px]">
+                                  <span className={`px-1.5 py-0.5 font-bold rounded ${getBadgeColor(row.workType)}`}>
+                                    {row.workType}
+                                  </span>
+                                  {row.room && (
+                                    <span className="px-1.5 py-0.5 bg-slate-200/70 dark:bg-slate-700 text-slate-700 dark:text-slate-300 rounded font-mono truncate max-w-[130px]">
+                                      📍 {row.room}
+                                    </span>
+                                  )}
+                                </div>
+
+                                {row.defaultTime && (
+                                  <p className="text-[10px] text-slate-500 font-mono">
+                                    ⏱️ {row.defaultTime}
+                                  </p>
+                                )}
+                              </td>
+
+                              {/* Weekday columns for this task row */}
+                              {currentWeekDays.map((dateStr) => {
+                                const cellKey = `${dateStr}-${row.id}`;
+                                const isTargetOver = activeDropCellKey === cellKey;
+                                const cellShifts = filteredShifts.filter(s => 
+                                  s.date === dateStr && (s.taskRowId === row.id || (s.title && s.title.includes(row.name)))
+                                );
+
+                                return (
+                                  <td
+                                    key={dateStr}
+                                    onDragOver={(e) => handleDragOverCell(e, cellKey)}
+                                    onDragLeave={(e) => handleDragLeaveCell(e, cellKey)}
+                                    onDrop={(e) => handleDropUserOnTaskRowCell(e, dateStr, row)}
+                                    className={`p-2 border-r last:border-r-0 border-slate-200 dark:border-slate-800 align-top space-y-1.5 min-w-[145px] transition-all relative ${
+                                      isTargetOver ? 'bg-indigo-100/90 dark:bg-indigo-950/90 ring-2 ring-indigo-500 ring-inset border-indigo-400' : 'hover:bg-indigo-50/20 dark:hover:bg-indigo-950/10'
+                                    }`}
+                                  >
+                                    {isTargetOver && (
+                                      <div className="p-1.5 bg-indigo-600 text-white text-[10px] font-extrabold rounded-lg text-center animate-bounce shadow-md">
+                                        ✨ Thả nhân sự vào đây
+                                      </div>
+                                    )}
+
+                                    {cellShifts.map(shift => {
+                                      const isShiftDragged = draggedShift?.id === shift.id;
+                                      return (
+                                        <div
+                                          key={shift.id}
+                                          draggable
+                                          onDragStart={(e) => handleDragStartShift(e, shift)}
+                                          onDragEnd={handleDragEnd}
+                                          className={`p-2 rounded-xl border text-xs shadow-2xs space-y-1 relative group transition-all cursor-grab active:cursor-grabbing ${
+                                            isShiftDragged ? 'opacity-40 border-dashed border-indigo-500 scale-95' : getColorClasses(shift.color, shift.workType)
+                                          }`}
+                                        >
+                                          <div className="flex items-start justify-between gap-1">
+                                            <span className="font-bold text-slate-900 dark:text-slate-100 leading-tight whitespace-normal break-words">
+                                              {shift.assignedUserName || shift.userName || 'Chưa phân công'}
+                                            </span>
+                                            <span className="text-[9px] font-mono opacity-80 shrink-0">
+                                              {shift.startTime || '07:00'}
+                                            </span>
+                                          </div>
+
+                                          <p className="text-[10px] text-slate-600 dark:text-slate-400 leading-tight whitespace-normal break-words">
+                                            {shift.assignedRole || shift.userTitle || 'KTV'}
+                                          </p>
+
+                                          {shift.swapRequest && (
+                                            <span className="text-[9px] font-bold text-amber-600 block">
+                                              🔄 Đổi ca: {shift.swapRequest.status}
+                                            </span>
+                                          )}
+
+                                          {/* Quick action overlay */}
+                                          <div className="absolute top-1 right-1 opacity-0 group-hover:opacity-100 transition-opacity flex items-center space-x-0.5 bg-white/90 dark:bg-slate-900/90 p-0.5 rounded-md shadow-xs border border-slate-200 dark:border-slate-700">
+                                            <button
+                                              onClick={(e) => {
+                                                e.stopPropagation();
+                                                handleOpenEditModal(shift);
+                                              }}
+                                              title="Chỉnh sửa phân công"
+                                              className="p-0.5 hover:text-indigo-600"
+                                            >
+                                              <Edit3 className="w-3 h-3" />
+                                            </button>
+                                            <button
+                                              onClick={(e) => {
+                                                e.stopPropagation();
+                                                handleDeleteShift(shift.id);
+                                              }}
+                                              title="Xóa phân công"
+                                              className="p-0.5 hover:text-rose-600"
+                                            >
+                                              <Trash2 className="w-3 h-3" />
+                                            </button>
+                                          </div>
+                                        </div>
+                                      );
+                                    })}
+
+                                    <button
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        handleOpenCreateModalForTaskRow(dateStr, row);
+                                      }}
+                                      className="w-full py-1 border border-dashed border-slate-300 dark:border-slate-700 hover:border-indigo-500 rounded-lg text-[10px] text-slate-400 hover:text-indigo-600 transition-all flex items-center justify-center space-x-1"
+                                    >
+                                      <Plus className="w-3 h-3" />
+                                      <span>Phân công</span>
+                                    </button>
+                                  </td>
+                                );
+                              })}
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
                 </div>
-              </div>
-            );
+              );
+            };
 
             return (
               <div className="space-y-6">
                 {/* BẢNG 1: LỊCH PHÂN CÔNG CÔNG TÁC TRONG TUẦN */}
-                {renderTaskRowTable(assignmentTaskRows, false)}
+                {renderTaskRowTable(assignmentTaskRows, 'assignment')}
 
-                {/* BẢNG 2: LỊCH TRỰC KHOA & CẤP CỨU TRONG TUẦN */}
-                {renderTaskRowTable(dutyTaskRows, true)}
+                {/* BẢNG 2: TRỰC THƯỜNG TRỰC BỆNH VIỆN */}
+                {renderTaskRowTable(hospitalStandingDutyRows, 'hospital_duty')}
+
+                {/* BẢNG 3: LỊCH TRỰC KHOA & CẤP CỨU TRONG TUẦN */}
+                {renderTaskRowTable(dutyTaskRows, 'department_duty')}
               </div>
             );
           })()}
@@ -1734,7 +1834,10 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
           </div>
           <div className="mt-2.5 grid grid-cols-2 gap-1.5 text-[11px] font-semibold">
             <span className="flex items-center gap-1.5 text-rose-600 dark:text-rose-400">
-              <span className="w-2.5 h-2.5 rounded-full bg-rose-500"></span> Đỏ: Ca trực
+              <span className="w-2.5 h-2.5 rounded-full bg-rose-500"></span> Đỏ: Ca trực khoa
+            </span>
+            <span className="flex items-center gap-1.5 text-[#1976D2] dark:text-blue-400">
+              <span className="w-2.5 h-2.5 rounded-full bg-[#1976D2]"></span> Xanh dương: Thường trực BV
             </span>
             <span className="flex items-center gap-1.5 text-emerald-600 dark:text-emerald-400">
               <span className="w-2.5 h-2.5 rounded-full bg-emerald-500"></span> Xanh: Làm việc
@@ -1791,11 +1894,19 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
                   <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">Loại công việc</label>
                   <select
                     value={taskRowFormData.workType}
-                    onChange={(e) => setTaskRowFormData({ ...taskRowFormData, workType: e.target.value as WorkType })}
+                    onChange={(e) => {
+                      const nextType = e.target.value as WorkType;
+                      setTaskRowFormData({
+                        ...taskRowFormData,
+                        workType: nextType,
+                        color: getDefaultColorForWorkType(nextType),
+                      });
+                    }}
                     className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-semibold"
                   >
-                    <option value="Ca trực">Ca trực (🔴)</option>
                     <option value="Làm việc">Làm việc (🟢)</option>
+                    <option value="Trực thường trực">Trực thường trực bệnh viện (🔵)</option>
+                    <option value="Ca trực">Ca trực khoa &amp; cấp cứu (🔴)</option>
                     <option value="Họp">Họp giao ban (🟠)</option>
                     <option value="Đào tạo">Đào tạo (🟣)</option>
                     <option value="Nghỉ">Nghỉ (⚪)</option>
@@ -1810,7 +1921,8 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
                     className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-semibold"
                   >
                     <option value="Xanh">Xanh (Làm việc)</option>
-                    <option value="Đỏ">Đỏ (Ca trực)</option>
+                    <option value="Xanh dương">Xanh dương (Thường trực BV)</option>
+                    <option value="Đỏ">Đỏ (Ca trực khoa)</option>
                     <option value="Cam">Cam (Họp)</option>
                     <option value="Tím">Tím (Đào tạo)</option>
                     <option value="Xám">Xám (Nghỉ)</option>
@@ -1826,7 +1938,12 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
                     onChange={(e) => setTaskRowFormData({ ...taskRowFormData, room: e.target.value })}
                     className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-semibold focus:ring-2 focus:ring-indigo-500 outline-none"
                   >
-                    {syncedRooms.map(r => (
+                    {Array.from(new Set([
+                      ...syncedRooms,
+                      'Thường trực Bệnh viện',
+                      'Phòng Trực Khoa Cận Lâm Sàng',
+                      ...(taskRowFormData.room ? [taskRowFormData.room] : []),
+                    ])).map(r => (
                       <option key={r} value={r}>{r}</option>
                     ))}
                   </select>
@@ -1965,10 +2082,18 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
                   <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">Loại công việc</label>
                   <select
                     value={formData.workType}
-                    onChange={(e) => setFormData({ ...formData, workType: e.target.value as WorkType })}
+                    onChange={(e) => {
+                      const nextType = e.target.value as WorkType;
+                      setFormData({
+                        ...formData,
+                        workType: nextType,
+                        color: getDefaultColorForWorkType(nextType),
+                      });
+                    }}
                     className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-semibold"
                   >
-                    <option value="Ca trực">Ca trực (🔴)</option>
+                    <option value="Ca trực">Ca trực khoa &amp; cấp cứu (🔴)</option>
+                    <option value="Trực thường trực">Trực thường trực bệnh viện (🔵)</option>
                     <option value="Làm việc">Làm việc (🟢)</option>
                     <option value="Họp">Họp giao ban (🟠)</option>
                     <option value="Đào tạo">Đào tạo (🟣)</option>
@@ -1999,7 +2124,12 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
                     onChange={(e) => setFormData({ ...formData, room: e.target.value })}
                     className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-semibold focus:ring-2 focus:ring-indigo-500 outline-none"
                   >
-                    {syncedRooms.map(r => (
+                    {Array.from(new Set([
+                      ...syncedRooms,
+                      'Thường trực Bệnh viện',
+                      'Phòng Trực Khoa Cận Lâm Sàng',
+                      ...(formData.room ? [formData.room] : []),
+                    ])).map(r => (
                       <option key={r} value={r}>{r}</option>
                     ))}
                   </select>

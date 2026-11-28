@@ -128,8 +128,8 @@ export interface DocumentItem {
   isUserUploaded?: boolean;
 }
 
-export type WorkType = 'Ca trực' | 'Làm việc' | 'Họp' | 'Đào tạo' | 'Nghỉ';
-export type ScheduleColor = 'Đỏ' | 'Xanh' | 'Cam' | 'Tím' | 'Xám';
+export type WorkType = 'Ca trực' | 'Trực thường trực' | 'Làm việc' | 'Họp' | 'Đào tạo' | 'Nghỉ';
+export type ScheduleColor = 'Đỏ' | 'Xanh' | 'Xanh dương' | 'Cam' | 'Tím' | 'Xám';
 
 export interface ShiftSwapRequest {
   id: string;
@@ -168,9 +168,9 @@ export interface ShiftDuty {
   roomLocation?: string;
   machine?: string; // Máy xét nghiệm / CĐHA e.g. Cobas 8000, MRI 3.0T
   department?: string; // Khoa e.g. Khoa Cận Lâm Sàng
-  workType?: WorkType; // Ca trực | Làm việc | Họp | Đào tạo | Nghỉ
+  workType?: WorkType; // Ca trực | Trực thường trực | Làm việc | Họp | Đào tạo | Nghỉ
   priority?: TaskPriority; // Khẩn cấp | Cao | Trung bình | Thấp
-  color?: ScheduleColor; // Đỏ | Xanh | Cam | Tím | Xám
+  color?: ScheduleColor; // Đỏ | Xanh | Xanh dương | Cam | Tím | Xám
   status?: string;
   isCurrentlyActive?: boolean;
   notes?: string;
