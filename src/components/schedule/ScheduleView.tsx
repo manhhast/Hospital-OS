@@ -9,6 +9,7 @@ import {
 } from 'lucide-react';
 import { ShiftDuty, WeeklyMeeting, User, WorkType, ScheduleColor, ShiftSwapRequest, WorkTaskRow } from '../../types/hospital';
 import { storageService } from '../../services/storageService';
+import { SearchableCombobox, ComboboxOption } from '../common/SearchableCombobox';
 
 interface ScheduleViewProps {
   onShowToast?: (title: string, message: string, type: 'success' | 'error' | 'warning' | 'info') => void;
@@ -91,6 +92,30 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
     if (popupFilterRoom === 'Tất cả') return true;
     return isRoomMatching(u.department || '', popupFilterRoom) || isRoomMatching(u.room || '', popupFilterRoom);
   });
+
+  const staffComboboxOptions: ComboboxOption[] = React.useMemo(
+    () =>
+      users.map(u => ({
+        value: u.id,
+        label: u.name,
+        badge: u.title || u.role,
+        subLabel: [u.departmentSection || u.department, u.room].filter(Boolean).join(' · '),
+        closedLabel: `${u.name} (${u.title || u.role})`,
+      })),
+    [users]
+  );
+
+  const taskRowComboboxOptions: ComboboxOption[] = React.useMemo(
+    () =>
+      workTaskRows.map(r => ({
+        value: r.id,
+        label: r.name,
+        badge: r.workType,
+        subLabel: [r.room, r.defaultTime].filter(Boolean).join(' · '),
+        closedLabel: r.name,
+      })),
+    [workTaskRows]
+  );
 
   const showToast = (msg: string, type: 'success' | 'error' | 'info' | 'warning' = 'success') => {
     if (onShowToast) {
@@ -360,6 +385,10 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
 
   const handleSaveShiftSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!formData.assignedUserId) {
+      showToast('Vui lòng chọn người phụ trách trước khi lưu!', 'error');
+      return;
+    }
     const assignedUser = users.find(u => u.id === formData.assignedUserId);
 
     const savedShift: ShiftDuty = {
@@ -420,7 +449,10 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
 
   const handleSendSwapRequest = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!swapTargetShift || !swapTargetUserId) return;
+    if (!swapTargetShift || !swapTargetUserId) {
+      showToast('Vui lòng chọn nhân viên tiếp nhận ca trực thay!', 'error');
+      return;
+    }
 
     const ok = storageService.requestShiftSwap(swapTargetShift.id, swapTargetUserId, swapReason || 'Do công tác đột xuất');
     if (ok) {
@@ -2027,20 +2059,16 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">Người phụ trách</label>
-                  <select
-                    required
+                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">Người phụ trách *</label>
+                  <SearchableCombobox
                     value={formData.assignedUserId}
-                    onChange={(e) => setFormData({ ...formData, assignedUserId: e.target.value })}
-                    className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-semibold"
-                  >
-                    <option value="">-- Chọn Nhân viên --</option>
-                    {users.map(u => (
-                      <option key={u.id} value={u.id}>
-                        {u.name} ({u.title || u.role})
-                      </option>
-                    ))}
-                  </select>
+                    onChange={(val) => setFormData({ ...formData, assignedUserId: val })}
+                    options={staffComboboxOptions}
+                    placeholder="Gõ tên, chức danh hoặc bộ phận..."
+                    noResultsLabel="Không tìm thấy nhân sự phù hợp"
+                    allowEmpty={false}
+                    inputClassName="!py-2 !text-xs font-semibold"
+                  />
                 </div>
 
                 <div>
@@ -2103,16 +2131,16 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
 
                 <div>
                   <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">Hàng công việc liên kết</label>
-                  <select
+                  <SearchableCombobox
                     value={formData.taskRowId || ''}
-                    onChange={(e) => setFormData({ ...formData, taskRowId: e.target.value || undefined })}
-                    className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-semibold"
-                  >
-                    <option value="">-- Chọn danh mục công việc --</option>
-                    {workTaskRows.map(r => (
-                      <option key={r.id} value={r.id}>{r.name}</option>
-                    ))}
-                  </select>
+                    onChange={(val) => setFormData({ ...formData, taskRowId: val || undefined })}
+                    options={taskRowComboboxOptions}
+                    placeholder="Gõ tên danh mục công việc..."
+                    emptyOptionLabel="-- Không liên kết danh mục --"
+                    noResultsLabel="Không tìm thấy danh mục công việc"
+                    allowEmpty={true}
+                    inputClassName="!py-2 !text-xs font-semibold"
+                  />
                 </div>
               </div>
 
@@ -2209,19 +2237,17 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
                 <label className="block text-xs font-bold text-[#263445] dark:text-slate-300 mb-1">
                   Chọn người tiếp nhận ca trực thay *
                 </label>
-                <select
-                  required
+                <SearchableCombobox
                   value={swapTargetUserId}
-                  onChange={(e) => setSwapTargetUserId(e.target.value)}
-                  className="w-full px-3 py-2 bg-[#F4F7FB] dark:bg-slate-800 border border-[#DFE7F0] dark:border-slate-700 rounded-lg text-xs font-semibold outline-none focus:ring-2 focus:ring-amber-500"
-                >
-                  <option value="">-- Chọn nhân viên thay thế --</option>
-                  {users.filter(u => u.id !== (swapTargetShift.assignedUserId || swapTargetShift.userId)).map(u => (
-                    <option key={u.id} value={u.id}>
-                      {u.name} ({u.title || u.role})
-                    </option>
-                  ))}
-                </select>
+                  onChange={(val) => setSwapTargetUserId(val)}
+                  options={staffComboboxOptions.filter(
+                    opt => opt.value !== (swapTargetShift.assignedUserId || swapTargetShift.userId)
+                  )}
+                  placeholder="Gõ tên hoặc chức danh nhân viên thay thế..."
+                  noResultsLabel="Không tìm thấy nhân viên thay thế phù hợp"
+                  allowEmpty={false}
+                  inputClassName="!py-2 !text-xs font-semibold !bg-[#F4F7FB] dark:!bg-slate-800 !border-[#DFE7F0] dark:!border-slate-700 !rounded-lg"
+                />
               </div>
 
               <div>

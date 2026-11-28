@@ -20,6 +20,7 @@ interface SearchableComboboxProps {
   className?: string;
   inputClassName?: string;
   badgePosition?: 'left' | 'right';
+  allowEmpty?: boolean;
 }
 
 export const SearchableCombobox: React.FC<SearchableComboboxProps> = ({
@@ -31,7 +32,8 @@ export const SearchableCombobox: React.FC<SearchableComboboxProps> = ({
   noResultsLabel = 'Không tìm thấy kết quả phù hợp',
   className = '',
   inputClassName = '',
-  badgePosition = 'right'
+  badgePosition = 'right',
+  allowEmpty = true
 }) => {
   const [isOpen, setIsOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
@@ -86,9 +88,15 @@ export const SearchableCombobox: React.FC<SearchableComboboxProps> = ({
 
   const handleClear = (e: React.MouseEvent) => {
     e.stopPropagation();
-    onChange('');
-    setSearchQuery('');
-    setIsOpen(false);
+    if (allowEmpty) {
+      onChange('');
+      setSearchQuery('');
+      setIsOpen(false);
+    } else {
+      setSearchQuery('');
+      setIsOpen(true);
+      inputRef.current?.focus();
+    }
   };
 
   const handleInputFocus = () => {
@@ -99,7 +107,7 @@ export const SearchableCombobox: React.FC<SearchableComboboxProps> = ({
     const val = e.target.value;
     setSearchQuery(val);
     if (!isOpen) setIsOpen(true);
-    if (val === '' && value !== '') {
+    if (allowEmpty && val === '' && value !== '') {
       onChange('');
     }
   };
@@ -166,7 +174,7 @@ export const SearchableCombobox: React.FC<SearchableComboboxProps> = ({
           onKeyDown={handleKeyDown}
           placeholder={
             isOpen && value
-              ? `Đang chọn: ${value} — gõ để tìm khác...`
+              ? `Đang chọn: ${selectedOption ? selectedOption.label : value} — gõ để tìm khác...`
               : placeholder
           }
           autoComplete="off"
@@ -174,11 +182,11 @@ export const SearchableCombobox: React.FC<SearchableComboboxProps> = ({
         />
 
         <div className="absolute right-2 flex items-center gap-1">
-          {(value || searchQuery) && (
+          {(allowEmpty ? Boolean(value || searchQuery) : Boolean(searchQuery)) && (
             <button
               type="button"
               onClick={handleClear}
-              title="Xóa chọn (Bỏ trống)"
+              title={allowEmpty ? 'Xóa chọn (Bỏ trống)' : 'Xóa từ khóa tìm kiếm'}
               className="p-1 rounded-md text-slate-400 hover:text-rose-600 hover:bg-slate-200/70 dark:hover:bg-slate-700 transition-colors"
             >
               <X className="w-3.5 h-3.5" />
@@ -207,18 +215,20 @@ export const SearchableCombobox: React.FC<SearchableComboboxProps> = ({
         <div className="absolute left-0 right-0 mt-1.5 z-50 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-xl shadow-xl overflow-hidden">
           <div className="max-h-56 overflow-y-auto custom-scrollbar divide-y divide-slate-100 dark:divide-slate-800/80">
             {/* Option to leave blank */}
-            <button
-              type="button"
-              onClick={() => handleSelectOption('')}
-              className={`w-full px-3.5 py-2 text-left text-xs flex items-center justify-between transition-colors ${
-                value === ''
-                  ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 font-bold'
-                  : 'text-slate-500 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800 font-medium'
-              }`}
-            >
-              <span>{emptyOptionLabel}</span>
-              {value === '' && <Check className="w-3.5 h-3.5 text-blue-600 shrink-0" />}
-            </button>
+            {allowEmpty && (
+              <button
+                type="button"
+                onClick={() => handleSelectOption('')}
+                className={`w-full px-3.5 py-2 text-left text-xs flex items-center justify-between transition-colors ${
+                  value === ''
+                    ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 font-bold'
+                    : 'text-slate-500 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800 font-medium'
+                }`}
+              >
+                <span>{emptyOptionLabel}</span>
+                {value === '' && <Check className="w-3.5 h-3.5 text-blue-600 shrink-0" />}
+              </button>
+            )}
 
             {filteredOptions.length === 0 ? (
               <div className="px-3.5 py-4 text-center text-xs text-slate-400">
