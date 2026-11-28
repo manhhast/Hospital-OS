@@ -998,7 +998,9 @@ class TelegramAssistantManager {
 
       if (/^\/?(huy|cancel)(?:@\S+)?$/i.test(cleanText)) {
         this.clearPendingMenuCommand(chatId, senderId);
-        await this.sendMessage(chatId, "❌ Đã hủy thao tác vừa chọn.");
+        await this.sendMessage(chatId, "❌ Đã hủy thao tác vừa chọn.", undefined, {
+          reply_markup: { remove_keyboard: true },
+        });
         return;
       }
 
@@ -1016,7 +1018,9 @@ class TelegramAssistantManager {
           `• "Báo cáo chi tiết số liệu ngày 16"\n` +
           `• "Máy nào sắp đến hạn bảo trì hoặc kiểm chuẩn?"\n` +
           `• "Ai đang nghỉ phép tuần này?"`;
-        await this.sendMessage(chatId, helpMsg);
+        await this.sendMessage(chatId, helpMsg, undefined, {
+          reply_markup: { remove_keyboard: true },
+        });
         this.totalAnswered += 1;
         return;
       }
