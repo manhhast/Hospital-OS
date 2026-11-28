@@ -39,9 +39,9 @@ interface DetectedTelegramChat {
   lastSeenAt: string;
 }
 
-const BOTFATHER_COMMANDS_TEMPLATE = `giaoban - Bảng số liệu giao ban chi tiết theo bộ phận
-tomtat - Tóm tắt nhanh tình hình toàn khoa
-hoi - Hỏi Trợ lý AI trong nhóm chat
+const BOTFATHER_COMMANDS_TEMPLATE = `giaoban - Giao ban đầy đủ chi tiết & đánh giá toàn diện
+tomtat - Số liệu kỹ thuật kèm công việc & người nghỉ vắn tắt
+nho - Dạy Trợ lý ghi nhớ quy ước mới
 help - Xem hướng dẫn sử dụng trợ lý`;
 
 export const TelegramSettingsView: React.FC<TelegramSettingsViewProps> = ({ onShowToast }) => {
@@ -854,8 +854,8 @@ export const TelegramSettingsView: React.FC<TelegramSettingsViewProps> = ({ onSh
             <p className="text-[#718096] dark:text-slate-300 leading-relaxed">
               Dùng lệnh <code className="font-mono font-bold text-[#1976D2] dark:text-blue-400">/tomtat</code>,{' '}
               <code className="font-mono font-bold text-[#1976D2] dark:text-blue-400">/giaoban</code>,{' '}
-              <code className="font-mono font-bold text-[#1976D2] dark:text-blue-400">/hoi &lt;câu hỏi&gt;</code> hoặc tag{' '}
-              <code className="font-mono font-bold text-[#1976D2] dark:text-blue-400">@ten_bot</code> để Bot chỉ trả lời khi được gọi tên.
+              <code className="font-mono font-bold text-[#1976D2] dark:text-blue-400">/nho &lt;quy ước&gt;</code> hoặc tag{' '}
+              <code className="font-mono font-bold text-[#1976D2] dark:text-blue-400">@ten_bot &lt;câu hỏi&gt;</code> để Bot trả lời trực tiếp.
             </p>
           </div>
         </div>

@@ -2,8 +2,14 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { telegramManager } from '../server/telegramBot';
 
-describe('Telegram Bare Menu Command Prompts', () => {
-  it('does not attach force_reply on /hoi or /nho prompts so Telegram never pins a sticky reply bar', async () => {
+describe('Telegram Menu Commands', () => {
+  it('excludes /hoi from the Telegram slash menu and only registers direct commands', () => {
+    const cmds = telegramManager.getBotMenuCommands().map((c) => c.command);
+    assert.equal(cmds.includes('hoi'), false);
+    assert.deepEqual(cmds, ['giaoban', 'tomtat', 'nho', 'help']);
+  });
+
+  it('does not attach force_reply on /nho and clears keyboard on bare /hoi', async () => {
     const calls: Array<{ chatId: string | number; text: string; extra?: any }> = [];
     const origSendMessage = telegramManager.sendMessage.bind(telegramManager);
 
@@ -26,6 +32,11 @@ describe('Telegram Bare Menu Command Prompts', () => {
         },
       });
 
+      assert.equal(calls.length, 1);
+      assert.equal(Boolean(calls[0].extra?.reply_markup?.force_reply), false);
+      assert.equal(calls[0].extra?.reply_markup?.remove_keyboard, true);
+      assert.equal((telegramManager as any).peekPendingMenuCommand(999001, 888001), null);
+
       await telegramManager.handleIncomingUpdate({
         message: {
           message_id: 102,
@@ -36,10 +47,8 @@ describe('Telegram Bare Menu Command Prompts', () => {
       });
 
       assert.equal(calls.length, 2);
-      for (const c of calls) {
-        assert.equal(Boolean(c.extra?.reply_markup?.force_reply), false);
-        assert.ok(Array.isArray(c.extra?.reply_markup?.inline_keyboard));
-      }
+      assert.equal(Boolean(calls[1].extra?.reply_markup?.force_reply), false);
+      assert.ok(Array.isArray(calls[1].extra?.reply_markup?.inline_keyboard));
 
       // Clean up pending state
       await telegramManager.handleIncomingUpdate({

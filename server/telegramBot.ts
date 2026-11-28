@@ -129,7 +129,7 @@ class TelegramAssistantManager {
   >();
   private pendingMenuCommands = new Map<
     string,
-    { command: "giaoban" | "tomtat" | "hoi" | "nho"; expiresAt: number }
+    { command: "giaoban" | "tomtat" | "nho"; expiresAt: number }
   >();
   private unsubscribeTakeover: (() => void) | null = null;
 
@@ -532,11 +532,10 @@ class TelegramAssistantManager {
     }
   }
 
-  private getBotMenuCommands() {
+  public getBotMenuCommands() {
     return [
       { command: "giaoban", description: "Giao ban đầy đủ chi tiết & đánh giá toàn diện" },
       { command: "tomtat", description: "Số liệu kỹ thuật kèm công việc & người nghỉ vắn tắt" },
-      { command: "hoi", description: "Hỏi Trợ lý AI (nhập câu hỏi rồi gửi)" },
       { command: "nho", description: "Dạy Trợ lý ghi nhớ quy ước mới" },
       { command: "help", description: "Xem hướng dẫn sử dụng trợ lý" },
     ];
@@ -549,7 +548,7 @@ class TelegramAssistantManager {
   private setPendingMenuCommand(
     chatId: string | number,
     senderId: string | number | undefined,
-    command: "giaoban" | "tomtat" | "hoi" | "nho"
+    command: "giaoban" | "tomtat" | "nho"
   ) {
     const key = this.getPendingKey(chatId, senderId);
     if (this.pendingMenuCommands.has(key)) {
@@ -569,7 +568,7 @@ class TelegramAssistantManager {
   private peekPendingMenuCommand(
     chatId: string | number,
     senderId?: string | number
-  ): "giaoban" | "tomtat" | "hoi" | "nho" | null {
+  ): "giaoban" | "tomtat" | "nho" | null {
     const key = this.getPendingKey(chatId, senderId);
     const entry = this.pendingMenuCommands.get(key);
     if (!entry) return null;
@@ -583,7 +582,7 @@ class TelegramAssistantManager {
   private consumePendingMenuCommand(
     chatId: string | number,
     senderId?: string | number
-  ): "giaoban" | "tomtat" | "hoi" | "nho" | null {
+  ): "giaoban" | "tomtat" | "nho" | null {
     const cmd = this.peekPendingMenuCommand(chatId, senderId);
     if (cmd) {
       this.pendingMenuCommands.delete(this.getPendingKey(chatId, senderId));
@@ -1006,18 +1005,17 @@ class TelegramAssistantManager {
 
       if (/^\/(start|help)(?:@\S+)?(?:\s|$)/i.test(cleanText)) {
         this.clearPendingMenuCommand(chatId, senderId);
+        const botTag = this.botUsername ? `@${this.botUsername}` : "@ten_bot";
         const helpMsg =
           `🏥 **Trợ Lý Ảo Thông Minh Khoa Cận Lâm Sàng (CLS WorkHub)**\n` +
           `Tôi kết nối trực tiếp dữ liệu khoa (số ca, máy móc, lịch trực, nhân sự, SOP) **và tra cứu Internet trực tiếp**, đồng thời ghi nhớ các quy ước bạn dạy.\n\n` +
-          `📌 **Lệnh nhanh (có bước xác nhận / nhập nội dung rồi nhấn Gửi đi):**\n` +
+          `📌 **Lệnh nhanh:**\n` +
           `• /tomtat — Báo cáo số liệu kỹ thuật kèm công việc & người nghỉ vắn tắt (thêm ngày VD: /tomtat 22/11)\n` +
           `• /giaoban — Giao ban đầy đủ chi tiết toàn khoa & đánh giá tổng hợp tất cả nội dung\n` +
-          `• /hoi <câu hỏi> — Hỏi Trợ lý trong nhóm chat\n` +
           `• /nho <quy ước/kiến thức> — Dạy Trợ lý ghi nhớ lâu dài\n\n` +
-          `💬 **Hoặc nhắn tự nhiên (chat riêng):**\n` +
-          `• "Báo cáo chi tiết số liệu ngày 16"\n` +
-          `• "Máy nào sắp đến hạn bảo trì hoặc kiểm chuẩn?"\n` +
-          `• "Ai đang nghỉ phép tuần này?"`;
+          `💬 **Đặt câu hỏi trực tiếp:**\n` +
+          `• Trong chat riêng: nhắn trực tiếp câu hỏi bất kỳ (VD: "Báo cáo chi tiết số liệu ngày 16", "Máy nào sắp đến hạn bảo trì?", "Ai đang nghỉ phép tuần này?")\n` +
+          `• Trong nhóm chat: tag ${botTag} kèm câu hỏi hoặc trả lời (reply) tin nhắn của trợ lý.`;
         await this.sendMessage(chatId, helpMsg, undefined, {
           reply_markup: { remove_keyboard: true },
         });
@@ -1101,16 +1099,12 @@ class TelegramAssistantManager {
 
       const askMatch = cleanText.match(/^\/(hoi|ask|web)(?:@\S+)?(?:\s+([\s\S]+))?$/i);
       if (askMatch && !(askMatch[2] || "").trim()) {
-        this.setPendingMenuCommand(chatId, senderId, "hoi");
+        this.clearPendingMenuCommand(chatId, senderId);
         await this.sendMessage(
           chatId,
-          "💬 **Bạn đã chọn lệnh `/hoi`**\nHãy nhập câu hỏi của bạn rồi nhấn **Gửi đi** để hỏi Trợ lý AI (hoặc bấm nút Hủy bên dưới):",
+          "💬 Bạn có thể **nhắn trực tiếp câu hỏi** luôn tại đây (hoặc tag tên bot trong nhóm chat) mà không cần chọn lệnh `/hoi`.",
           undefined,
-          {
-            reply_markup: {
-              inline_keyboard: [[{ text: "❌ Hủy bỏ", callback_data: "cmd:cancel" }]],
-            },
-          }
+          { reply_markup: { remove_keyboard: true } }
         );
         return;
       }
@@ -1189,8 +1183,6 @@ class TelegramAssistantManager {
       let question = cleanText;
       if (askMatch) {
         question = (askMatch[2] || "").trim();
-      } else if (!isCommand && pendingCmd === "hoi") {
-        question = cleanText;
       }
 
       const historyKey = String(chatId);
