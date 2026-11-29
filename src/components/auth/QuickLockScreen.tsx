@@ -77,7 +77,7 @@ export const QuickLockScreen: React.FC<QuickLockScreenProps> = ({
   };
 
   return (
-    <div className="relative min-h-screen w-full flex flex-col justify-between bg-slate-950 text-slate-100 overflow-hidden">
+    <div className="relative min-h-dvh w-full flex flex-col justify-between bg-slate-950 text-slate-100 overflow-hidden pt-safe pb-safe">
       {/* Subtle architectural hospital backdrop with measured scrim */}
       <img
         src={dashboardClsBanner}

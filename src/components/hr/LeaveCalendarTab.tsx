@@ -1203,7 +1203,7 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
                 <table className="w-full border-collapse text-xs">
                   <thead>
                     <tr className="bg-[#EAF2FA] dark:bg-slate-800 border-b border-[#DFE7F0] dark:border-slate-700">
-                      <th className="sticky left-0 z-20 bg-[#EAF2FA] dark:bg-slate-800 text-left px-3 py-2 font-bold text-[#155A9C] dark:text-slate-100 min-w-[210px] border-r border-[#DFE7F0] dark:border-slate-700">
+                      <th className="sticky left-0 z-20 bg-[#EAF2FA] dark:bg-slate-800 text-left px-2.5 md:px-3 py-2 font-bold text-[#155A9C] dark:text-slate-100 min-w-[140px] md:min-w-[210px] border-r border-[#DFE7F0] dark:border-slate-700">
                         Cán bộ / Phòng chuyên môn
                       </th>
                       {currentMonthDays.map((cell) => {
@@ -1251,11 +1251,11 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
                             key={`roster-row-${staff.userId}`}
                             className="hover:bg-[#EAF4FF]/50 dark:hover:bg-slate-800/60 transition-colors"
                           >
-                            <td className="sticky left-0 z-10 bg-white dark:bg-[#162033] px-3 py-2 border-r border-[#DFE7F0] dark:border-slate-700">
-                              <div className="font-semibold text-slate-900 dark:text-white truncate max-w-[195px]">
+                            <td className="sticky left-0 z-10 bg-white dark:bg-[#162033] px-2.5 md:px-3 py-2 border-r border-[#DFE7F0] dark:border-slate-700">
+                              <div className="font-semibold text-slate-900 dark:text-white truncate max-w-[125px] md:max-w-[195px]">
                                 {staff.fullName}
                               </div>
-                              <div className="text-[11px] text-slate-600 dark:text-slate-300 truncate max-w-[195px]">
+                              <div className="text-[11px] text-slate-600 dark:text-slate-300 truncate max-w-[125px] md:max-w-[195px]">
                                 {staff.room || staff.departmentSection || staff.title}
                               </div>
                             </td>

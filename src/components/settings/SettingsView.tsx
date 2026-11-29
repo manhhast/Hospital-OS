@@ -4,7 +4,7 @@ import {
   FileSpreadsheet, Link, Sun, Moon, Monitor, Palette, CheckCircle2, Trash2, 
   PlayCircle, Layers, Building2, UserCheck, Stethoscope, Calendar, Lock,
   Cloud, CloudOff, UploadCloud, DownloadCloud, LogOut,
-  Bot, Send, Check
+  Bot, Send, Check, Smartphone, Download
 } from 'lucide-react';
 import { AppSettings } from '../../types/hospital';
 import { TelegramBotStatus } from '../../types/aiEcosystem';
@@ -13,6 +13,8 @@ import { aiService } from '../../services/aiService';
 import { postgresSyncService, type PostgresSyncState } from '../../services/postgresSyncService';
 import { googleDriveService, type GoogleDriveAuthState } from '../../services/googleDriveService';
 import { GoogleSignInButton } from '../common/GoogleSignInButton';
+import { usePWAInstall } from '../../hooks/usePWAInstall';
+import { PWAInstallDialog } from '../pwa/PWAInstallDialog';
 import {
   DEFAULT_REPORT_YEAR,
   getKnownReportYears,
@@ -73,6 +75,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   // Telegram Q&A Bot Status Summary
   const [telegramStatus, setTelegramStatus] = useState<TelegramBotStatus | null>(null);
+  const [isPWAInstallOpen, setIsPWAInstallOpen] = useState(false);
+  const { isStandalone, isInstalled, isIOS, canPromptNative } = usePWAInstall();
   const [, setStorageTick] = useState(0);
 
   useEffect(() => {
@@ -1147,12 +1151,59 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
         </div>
 
+        {/* PWA MOBILE & DESKTOP INSTALLATION CARD */}
+        <div className="bg-white dark:bg-slate-900 rounded-xl p-5 border border-[#DFE7F0] dark:border-slate-800 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <div className="w-10 h-10 rounded-xl bg-[#EAF4FF] dark:bg-sky-950/70 border border-[#1976D2]/20 dark:border-sky-800/70 flex items-center justify-center shrink-0">
+              <Smartphone className="w-5 h-5 text-[#1976D2] dark:text-sky-400" />
+            </div>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-sm font-bold text-[#263445] dark:text-slate-100">
+                  Ứng dụng Di động &amp; Màn hình chính (PWA)
+                </h3>
+                {isStandalone || isInstalled ? (
+                  <span className="px-2 py-0.5 rounded-md text-[11px] font-bold bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300">
+                    Đã cài đặt
+                  </span>
+                ) : (
+                  <span className="px-2 py-0.5 rounded-md text-[11px] font-bold bg-blue-50 text-[#155A9C] dark:bg-sky-950/60 dark:text-sky-300">
+                    Có thể cài đặt
+                  </span>
+                )}
+              </div>
+              <p className="text-xs text-[#718096] dark:text-slate-400 mt-1 leading-relaxed">
+                {isStandalone || isInstalled
+                  ? 'Thiết bị đang chạy CLS WorkHub ở chế độ ứng dụng độc lập toàn màn hình.'
+                  : isIOS
+                  ? 'Thêm CLS WorkHub vào màn hình chính iPhone/iPad từ Safari để mở nhanh như ứng dụng gốc.'
+                  : 'Cài đặt biểu tượng CLS WorkHub trực tiếp lên màn hình chính Android, Chrome hoặc Edge.'}
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setIsPWAInstallOpen(true)}
+            className="inline-flex items-center justify-center gap-2 min-h-[42px] px-4 py-2 bg-[#1976D2] hover:bg-[#155A9C] text-white rounded-lg text-xs font-bold shadow-xs transition-colors shrink-0 cursor-pointer"
+          >
+            <Download className="w-4 h-4 shrink-0" />
+            <span>
+              {isStandalone || isInstalled
+                ? 'Xem trạng thái ứng dụng'
+                : canPromptNative
+                ? 'Cài đặt ngay'
+                : 'Hướng dẫn cài đặt'}
+            </span>
+          </button>
+        </div>
+
         {/* Save & Reset Buttons */}
-        <div className="flex items-center justify-between pt-1">
+        <div className="flex flex-wrap items-center justify-between gap-2.5 pt-1">
           <button
             type="button"
             onClick={handleResetDatabase}
-            className="flex items-center space-x-2 px-4 py-2 bg-rose-50 text-rose-700 dark:bg-rose-950/40 dark:text-rose-300 hover:bg-rose-100 border border-rose-200 dark:border-rose-900/50 rounded-lg text-xs font-semibold transition-colors cursor-pointer"
+            className="flex items-center space-x-2 px-4 py-2.5 bg-rose-50 text-rose-700 dark:bg-rose-950/40 dark:text-rose-300 hover:bg-rose-100 border border-rose-200 dark:border-rose-900/50 rounded-lg text-xs font-semibold transition-colors cursor-pointer"
           >
             <RefreshCw className="w-4 h-4" />
             <span>Làm sạch về Chế độ Thực tế</span>
@@ -1160,13 +1211,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
           <button
             type="submit"
-            className="flex items-center space-x-2 px-5 py-2 bg-[#1976D2] hover:bg-[#155A9C] text-white font-semibold rounded-lg text-xs shadow-xs transition-colors cursor-pointer"
+            className="flex items-center space-x-2 px-5 py-2.5 bg-[#1976D2] hover:bg-[#155A9C] text-white font-semibold rounded-lg text-xs shadow-xs transition-colors cursor-pointer"
           >
             <Save className="w-4 h-4" />
             <span>Lưu cấu hình hệ thống</span>
           </button>
         </div>
       </form>
+
+      <PWAInstallDialog
+        isOpen={isPWAInstallOpen}
+        onClose={() => setIsPWAInstallOpen(false)}
+        onShowToast={onShowToast}
+      />
     </div>
   );
 };

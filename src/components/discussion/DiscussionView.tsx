@@ -7,7 +7,7 @@ import {
   Check, ChevronDown, Filter, Calendar, CheckSquare, FolderOpen, AtSign,
   RefreshCw, Layers, ExternalLink, ThumbsUp, Heart, AlertTriangle, Zap,
   Bell, Stethoscope, Microscope, HeartHandshake, Building2, Monitor, Cpu, Radio, Activity,
-  FileArchive, MessageCircle, Info, Lock
+  FileArchive, MessageCircle, Info, Lock, ArrowLeft
 } from 'lucide-react';
 import { 
   ChatChannelMessage, ChatGroupChannel, DepartmentAnnouncement, User, 
@@ -71,6 +71,7 @@ const ResolvedServerImage: React.FC<{
 export const DiscussionView: React.FC = () => {
   // Navigation & View Mode
   const [navSection, setNavSection] = useState<'chat' | 'announcements' | 'saved' | 'search' | 'backup'>('chat');
+  const [mobilePane, setMobilePane] = useState<'channels' | 'content'>('channels');
   
   // Storage Data States
   const [messages, setMessages] = useState<ChatChannelMessage[]>([]);
@@ -452,77 +453,77 @@ export const DiscussionView: React.FC = () => {
     : [];
 
   return (
-    <div className="h-[calc(100vh-100px)] flex bg-white dark:bg-slate-900 rounded-xl border border-[#DFE7F0] dark:border-slate-800 shadow-2xs overflow-hidden select-none">
+    <div className="h-[calc(100dvh-152px)] md:h-[calc(100vh-100px)] flex flex-col md:flex-row bg-white dark:bg-slate-900 rounded-xl border border-[#DFE7F0] dark:border-slate-800 shadow-2xs overflow-hidden select-none">
       
-      {/* 1. LEFT ENTERPRISE HIS COMMUNICATION NAVIGATION RAIL */}
-      <div className="w-16 bg-[#155A9C] dark:bg-slate-950 text-blue-100 flex flex-col items-center py-4 space-y-4 border-r border-[#155A9C] dark:border-slate-800 shrink-0">
-        <div className="w-10 h-10 rounded-lg bg-[#1976D2] border border-white/20 flex items-center justify-center text-white font-extrabold text-lg mb-1">
+      {/* 1. LEFT ENTERPRISE HIS COMMUNICATION NAVIGATION RAIL (Top compact strip on mobile, left rail on md+) */}
+      <div className="w-full md:w-16 bg-[#155A9C] dark:bg-slate-950 text-blue-100 flex flex-row md:flex-col items-center justify-around md:justify-start px-2 py-1.5 md:px-0 md:py-4 gap-1 md:gap-0 md:space-y-4 border-b md:border-b-0 md:border-r border-[#155A9C] dark:border-slate-800 shrink-0 overflow-x-auto">
+        <div className="hidden md:flex w-10 h-10 rounded-lg bg-[#1976D2] border border-white/20 items-center justify-center text-white font-extrabold text-lg mb-1">
           <Activity className="w-5 h-5" />
         </div>
 
         <button 
-          onClick={() => setNavSection('chat')}
-          className={`relative p-2 rounded-lg transition-all flex flex-col items-center group w-12 ${
+          onClick={() => { setNavSection('chat'); setMobilePane('channels'); }}
+          className={`relative px-2.5 py-1.5 md:p-2 rounded-lg transition-all flex flex-col items-center group md:w-12 shrink-0 ${
             navSection === 'chat' ? 'bg-white text-[#155A9C]' : 'text-blue-100/80 hover:text-white hover:bg-white/10'
           }`}
           title="Trò chuyện & Nhóm (Trao đổi nội bộ)"
         >
           <MessageSquare className="w-4 h-4" />
-          <span className="text-[9px] font-bold mt-1">Chat</span>
+          <span className="text-[9px] font-bold mt-0.5 md:mt-1">Chat</span>
           {messages.some(m => m.isUnread) && (
             <span className="absolute top-1 right-1 w-2 h-2 bg-rose-500 rounded-full ring-2 ring-[#155A9C]"></span>
           )}
         </button>
 
         <button 
-          onClick={() => setNavSection('announcements')}
-          className={`p-2 rounded-lg transition-all flex flex-col items-center group w-12 ${
+          onClick={() => { setNavSection('announcements'); setMobilePane('content'); }}
+          className={`px-2.5 py-1.5 md:p-2 rounded-lg transition-all flex flex-col items-center group md:w-12 shrink-0 ${
             navSection === 'announcements' ? 'bg-white text-[#155A9C]' : 'text-blue-100/80 hover:text-white hover:bg-white/10'
           }`}
           title="Thông báo Toàn khoa"
         >
           <Bell className="w-4 h-4" />
-          <span className="text-[9px] font-bold mt-1">Thông báo</span>
+          <span className="text-[9px] font-bold mt-0.5 md:mt-1">Thông báo</span>
         </button>
 
         <button 
-          onClick={() => setNavSection('saved')}
-          className={`p-2 rounded-lg transition-all flex flex-col items-center group w-12 ${
+          onClick={() => { setNavSection('saved'); setMobilePane('content'); }}
+          className={`px-2.5 py-1.5 md:p-2 rounded-lg transition-all flex flex-col items-center group md:w-12 shrink-0 ${
             navSection === 'saved' ? 'bg-white text-[#155A9C]' : 'text-blue-100/80 hover:text-white hover:bg-white/10'
           }`}
           title="Tin nhắn Ghim & Đã lưu"
         >
           <Star className="w-4 h-4" />
-          <span className="text-[9px] font-bold mt-1">Đã lưu</span>
+          <span className="text-[9px] font-bold mt-0.5 md:mt-1">Đã lưu</span>
         </button>
 
         <button 
-          onClick={() => setNavSection('search')}
-          className={`p-2 rounded-lg transition-all flex flex-col items-center group w-12 ${
+          onClick={() => { setNavSection('search'); setMobilePane('content'); }}
+          className={`px-2.5 py-1.5 md:p-2 rounded-lg transition-all flex flex-col items-center group md:w-12 shrink-0 ${
             navSection === 'search' ? 'bg-white text-[#155A9C]' : 'text-blue-100/80 hover:text-white hover:bg-white/10'
           }`}
           title="Tìm kiếm nâng cao"
         >
           <Search className="w-4 h-4" />
-          <span className="text-[9px] font-bold mt-1">Tìm kiếm</span>
+          <span className="text-[9px] font-bold mt-0.5 md:mt-1">Tìm kiếm</span>
         </button>
 
-        <div className="flex-1"></div>
+        <div className="hidden md:block flex-1"></div>
 
         <button 
-          onClick={() => setNavSection('backup')}
-          className={`p-2 rounded-lg transition-all flex flex-col items-center group w-12 ${
+          onClick={() => { setNavSection('backup'); setMobilePane('content'); }}
+          className={`px-2.5 py-1.5 md:p-2 rounded-lg transition-all flex flex-col items-center group md:w-12 shrink-0 ${
             navSection === 'backup' ? 'bg-white text-[#155A9C]' : 'text-blue-100/80 hover:text-white hover:bg-white/10'
           }`}
           title="Sao lưu & Đồng bộ Sheet"
         >
           <Archive className="w-4 h-4" />
-          <span className="text-[9px] font-bold mt-1">Lưu trữ</span>
+          <span className="text-[9px] font-bold mt-0.5 md:mt-1">Lưu trữ</span>
         </button>
       </div>
 
       {/* 2. SECONDARY SIDEBAR: CHANNELS & DIRECT MESSAGES */}
-      <div className="w-76 border-r border-[#DFE7F0] dark:border-slate-800 bg-[#F4F7FB] dark:bg-slate-900/60 flex flex-col shrink-0">
+      <div className={`${mobilePane === 'channels' && navSection === 'chat' ? 'flex' : 'hidden'} md:flex w-full md:w-76 flex-1 md:flex-initial min-h-0 border-r border-[#DFE7F0] dark:border-slate-800 bg-[#F4F7FB] dark:bg-slate-900/60 flex-col shrink-0`}>
         
         {/* Header Bar */}
         <div className="p-3.5 border-b border-[#DFE7F0] dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between">
@@ -580,6 +581,7 @@ export const DiscussionView: React.FC = () => {
                         setChatType('group');
                         setActiveChannelId(ch.id);
                         setNavSection('chat');
+                        setMobilePane('content');
                         storageService.markMessagesAsRead(ch.id);
                       }}
                       className={`w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-xs font-medium transition-all ${
@@ -626,6 +628,7 @@ export const DiscussionView: React.FC = () => {
                         setChatType('dm');
                         setActiveDmUserId(u.id);
                         setNavSection('chat');
+                        setMobilePane('content');
                         storageService.markMessagesAsRead(u.id);
                       }}
                       className={`w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-xs font-medium transition-all ${
@@ -662,36 +665,44 @@ export const DiscussionView: React.FC = () => {
       </div>
 
       {/* 3. MAIN CHAT THREAD / ANNOUNCEMENTS / VIEWS DISPLAY */}
-      <div className="flex-1 flex flex-col bg-white dark:bg-slate-900 overflow-hidden">
+      <div className={`${mobilePane === 'content' || navSection !== 'chat' ? 'flex' : 'hidden'} md:flex flex-1 min-h-0 flex-col bg-white dark:bg-slate-900 overflow-hidden`}>
         
         {/* VIEW MODE 1: TEAMS CHAT VIEW */}
         {navSection === 'chat' && (
           <div className="flex-1 flex flex-col h-full overflow-hidden">
             
             {/* Active Header Bar */}
-            <div className="px-4 py-3 border-b border-[#DFE7F0] dark:border-slate-800 flex items-center justify-between bg-white dark:bg-slate-900/50 shrink-0">
-              <div className="flex items-center space-x-3">
+            <div className="px-3 sm:px-4 py-2.5 sm:py-3 border-b border-[#DFE7F0] dark:border-slate-800 flex items-center justify-between gap-2 bg-white dark:bg-slate-900/50 shrink-0">
+              <div className="flex items-center space-x-2.5 sm:space-x-3 min-w-0">
+                <button
+                  type="button"
+                  onClick={() => setMobilePane('channels')}
+                  className="md:hidden p-2 -ml-1 rounded-lg text-[#155A9C] dark:text-sky-400 hover:bg-[#EAF4FF] dark:hover:bg-slate-800 shrink-0"
+                  aria-label="Quay lại danh sách kênh"
+                >
+                  <ArrowLeft className="w-4 h-4" />
+                </button>
                 {chatType === 'group' ? (
-                  <div className="p-2 bg-[#EAF4FF] dark:bg-blue-950 text-[#1976D2] dark:text-blue-300 rounded-lg">
+                  <div className="p-2 bg-[#EAF4FF] dark:bg-blue-950 text-[#1976D2] dark:text-blue-300 rounded-lg shrink-0">
                     <Hash className="w-4 h-4" />
                   </div>
                 ) : (
-                  <div className="relative">
+                  <div className="relative shrink-0">
                     <img src={activeDmUser?.avatar} alt="" className="w-9 h-9 rounded-full object-cover" />
                     <span className={`absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full border-2 border-white dark:border-slate-900 ${getUserPresence(activeDmUserId).color}`}></span>
                   </div>
                 )}
 
-                <div>
-                  <h3 className="text-sm font-bold text-[#263445] dark:text-slate-100 flex items-center space-x-2">
-                    <span>{chatType === 'group' ? activeChannel?.name : activeDmUser?.name}</span>
+                <div className="min-w-0">
+                  <h3 className="text-sm font-bold text-[#263445] dark:text-slate-100 flex flex-wrap items-center gap-1.5">
+                    <span className="truncate">{chatType === 'group' ? activeChannel?.name : activeDmUser?.name}</span>
                     {chatType === 'group' && (
-                      <span className="text-[10px] px-2 py-0.5 bg-[#EAF4FF] dark:bg-blue-950/60 text-[#155A9C] dark:text-blue-300 rounded font-bold">
+                      <span className="text-[10px] px-2 py-0.5 bg-[#EAF4FF] dark:bg-blue-950/60 text-[#155A9C] dark:text-blue-300 rounded font-bold shrink-0">
                         {activeChannel?.members.length || 0} thành viên
                       </span>
                     )}
                   </h3>
-                  <p className="text-[11px] text-[#718096] font-medium truncate max-w-lg">
+                  <p className="text-[11px] text-[#718096] font-medium truncate max-w-[200px] sm:max-w-lg">
                     {chatType === 'group' ? activeChannel?.description : `${activeDmUser?.title} - ${getUserPresence(activeDmUserId).label}`}
                   </p>
                 </div>
@@ -926,8 +937,8 @@ export const DiscussionView: React.FC = () => {
 
                         </div>
 
-                        {/* Thread Replies Button */}
-                        <div className="flex items-center space-x-2 text-[10px] text-slate-400 pt-0.5">
+                        {/* Thread Replies & Touch Quick Actions */}
+                        <div className={`flex flex-wrap items-center gap-2 text-[10px] text-slate-400 pt-0.5 ${isMe ? 'justify-end' : 'justify-start'}`}>
                           <button 
                             onClick={() => {
                               setActiveThreadMessage(msg);
@@ -940,44 +951,44 @@ export const DiscussionView: React.FC = () => {
                           </button>
                         </div>
 
-                      </div>
+                        {/* QUICK ACTION TOOLBAR (Inline on touchscreens, hover-floating on md+) */}
+                        <div className={`mt-1.5 md:mt-0 md:absolute md:top-0 opacity-95 md:opacity-0 md:group-hover:opacity-100 transition-opacity bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg p-1 shadow-xs md:shadow-md inline-flex flex-wrap items-center space-x-0.5 sm:space-x-1 z-10 ${
+                          isMe ? 'md:left-2' : 'md:right-2'
+                        }`}>
+                          {['👍', '❤️', '✅', '🚨'].map(emoji => (
+                            <button 
+                              key={emoji}
+                              onClick={() => storageService.addMessageReaction(msg.id, emoji)}
+                              className="p-1.5 md:p-1 hover:bg-slate-100 dark:hover:bg-slate-700 rounded text-xs"
+                            >
+                              {emoji}
+                            </button>
+                          ))}
+                          <button 
+                            onClick={() => storageService.togglePinMessage(msg.id)}
+                            className="p-1.5 md:p-1 hover:bg-slate-100 dark:hover:bg-slate-700 rounded text-slate-500 hover:text-amber-500"
+                            title="Ghim tin nhắn"
+                          >
+                            <Pin className="w-3.5 h-3.5" />
+                          </button>
+                          <button 
+                            onClick={() => storageService.toggleSaveMessage(msg.id)}
+                            className="p-1.5 md:p-1 hover:bg-slate-100 dark:hover:bg-slate-700 rounded text-slate-500 hover:text-indigo-500"
+                            title="Lưu tin nhắn"
+                          >
+                            <Star className="w-3.5 h-3.5" />
+                          </button>
+                          {isMe && (
+                            <button 
+                              onClick={() => storageService.deleteChatMessage(msg.id)}
+                              className="p-1.5 md:p-1 hover:bg-slate-100 dark:hover:bg-slate-700 rounded text-slate-500 hover:text-rose-500"
+                              title="Xóa tin nhắn"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
 
-                      {/* HOVER QUICK ACTION TOOLBAR */}
-                      <div className={`absolute top-0 opacity-0 group-hover:opacity-100 transition-opacity bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg p-1 shadow-md flex items-center space-x-1 z-10 ${
-                        isMe ? 'left-2' : 'right-2'
-                      }`}>
-                        {['👍', '❤️', '✅', '🚨'].map(emoji => (
-                          <button 
-                            key={emoji}
-                            onClick={() => storageService.addMessageReaction(msg.id, emoji)}
-                            className="p-1 hover:bg-slate-100 dark:hover:bg-slate-700 rounded text-xs"
-                          >
-                            {emoji}
-                          </button>
-                        ))}
-                        <button 
-                          onClick={() => storageService.togglePinMessage(msg.id)}
-                          className="p-1 hover:bg-slate-100 dark:hover:bg-slate-700 rounded text-slate-500 hover:text-amber-500"
-                          title="Ghim tin nhắn"
-                        >
-                          <Pin className="w-3.5 h-3.5" />
-                        </button>
-                        <button 
-                          onClick={() => storageService.toggleSaveMessage(msg.id)}
-                          className="p-1 hover:bg-slate-100 dark:hover:bg-slate-700 rounded text-slate-500 hover:text-indigo-500"
-                          title="Lưu tin nhắn"
-                        >
-                          <Star className="w-3.5 h-3.5" />
-                        </button>
-                        {isMe && (
-                          <button 
-                            onClick={() => storageService.deleteChatMessage(msg.id)}
-                            className="p-1 hover:bg-slate-100 dark:hover:bg-slate-700 rounded text-slate-500 hover:text-rose-500"
-                            title="Xóa tin nhắn"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        )}
                       </div>
 
                     </div>
@@ -1044,8 +1055,8 @@ export const DiscussionView: React.FC = () => {
             <form onSubmit={handleSendMessage} className="p-3 border-t border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/60 flex flex-col space-y-2 shrink-0">
               
               {/* Composer Toolbar */}
-              <div className="flex items-center justify-between text-slate-500 text-xs">
-                <div className="flex items-center space-x-1">
+              <div className="flex flex-wrap items-center justify-between gap-1 text-slate-500 text-xs">
+                <div className="flex flex-wrap items-center gap-1">
                   
                   {/* File Upload Trigger */}
                   <input 
@@ -1111,7 +1122,7 @@ export const DiscussionView: React.FC = () => {
                     </button>
 
                     {showStickerPicker && (
-                      <div className="absolute bottom-10 left-0 p-3 bg-white dark:bg-slate-800 border border-[#DFE7F0] dark:border-slate-700 rounded-xl shadow-lg w-64 grid grid-cols-2 gap-2 z-30">
+                      <div className="absolute bottom-10 left-0 p-3 bg-white dark:bg-slate-800 border border-[#DFE7F0] dark:border-slate-700 rounded-xl shadow-lg w-64 max-w-[calc(100vw-2rem)] grid grid-cols-2 gap-2 z-30">
                         {medicalStickers.map((st, i) => (
                           <button
                             key={i}
@@ -1149,7 +1160,7 @@ export const DiscussionView: React.FC = () => {
                   </button>
                 </div>
 
-                <span className="text-[10px] text-[#718096]">Ấn Enter để gửi, Shift+Enter để xuống dòng</span>
+                <span className="hidden sm:inline text-[10px] text-[#718096]">Ấn Enter để gửi, Shift+Enter để xuống dòng</span>
               </div>
 
               {/* Text Input Row */}
@@ -1362,8 +1373,8 @@ export const DiscussionView: React.FC = () => {
 
       {/* MODAL 1: SHARE CARD (Task, Document, Schedule) */}
       {showShareModal && (
-        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center z-50 p-4">
-          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 w-full max-w-lg shadow-2xl space-y-4">
+        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center z-50 p-3 sm:p-4">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 sm:p-5 w-full max-w-lg max-h-[90dvh] overflow-y-auto shadow-2xl space-y-4">
             <div className="flex items-center justify-between border-b pb-3 border-slate-100 dark:border-slate-800">
               <h3 className="font-extrabold text-sm text-slate-900 dark:text-slate-100">Chia Sẻ Thẻ Vào Cuộc Thảo Luận</h3>
               <button onClick={() => setShowShareModal(false)} className="text-slate-400 hover:text-slate-600"><X className="w-4 h-4" /></button>
@@ -1398,8 +1409,8 @@ export const DiscussionView: React.FC = () => {
 
       {/* MODAL 2: CREATE NEW GROUP CHANNEL */}
       {showCreateGroupModal && (
-        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center z-50 p-4">
-          <form onSubmit={handleCreateGroup} className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 w-full max-w-md shadow-2xl space-y-4">
+        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center z-50 p-3 sm:p-4">
+          <form onSubmit={handleCreateGroup} className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 sm:p-5 w-full max-w-md max-h-[90dvh] overflow-y-auto shadow-2xl space-y-4">
             <div className="flex items-center justify-between border-b pb-3 border-slate-100 dark:border-slate-800">
               <h3 className="font-extrabold text-sm text-slate-900 dark:text-slate-100">Tạo Nhóm Thảo Luận Mới</h3>
               <button type="button" onClick={() => setShowCreateGroupModal(false)} className="text-slate-400 hover:text-slate-600"><X className="w-4 h-4" /></button>
@@ -1459,8 +1470,8 @@ export const DiscussionView: React.FC = () => {
 
       {/* MODAL 3: NEW ANNOUNCEMENT */}
       {showNewAnnouncementModal && (
-        <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center z-50 p-4">
-          <form onSubmit={handleCreateAnnouncement} className="bg-white dark:bg-slate-900 rounded-xl border border-[#DFE7F0] dark:border-slate-800 p-5 w-full max-w-lg shadow-xl space-y-4">
+        <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center z-50 p-3 sm:p-4">
+          <form onSubmit={handleCreateAnnouncement} className="bg-white dark:bg-slate-900 rounded-xl border border-[#DFE7F0] dark:border-slate-800 p-4 sm:p-5 w-full max-w-lg max-h-[90dvh] overflow-y-auto shadow-xl space-y-4">
             <div className="flex items-center justify-between border-b pb-3 border-[#DFE7F0] dark:border-slate-800">
               <h3 className="font-bold text-sm text-[#263445] dark:text-slate-100">Đăng Thông Báo Nội Bộ Khoa</h3>
               <button type="button" onClick={() => setShowNewAnnouncementModal(false)} className="text-[#718096] hover:text-[#263445]"><X className="w-4 h-4" /></button>
@@ -1526,7 +1537,7 @@ export const DiscussionView: React.FC = () => {
 
       {/* DRAWER: THREAD REPLY DRAWER */}
       {showThreadDrawer && activeThreadMessage && (
-        <div className="w-80 border-l border-[#DFE7F0] dark:border-slate-800 bg-[#F4F7FB] dark:bg-slate-900 flex flex-col shrink-0">
+        <div className="fixed inset-0 z-50 md:static md:inset-auto w-full md:w-80 border-l border-[#DFE7F0] dark:border-slate-800 bg-[#F4F7FB] dark:bg-slate-900 flex flex-col shrink-0 pb-safe md:pb-0">
           <div className="p-3.5 border-b border-[#DFE7F0] dark:border-slate-800 flex items-center justify-between bg-white dark:bg-slate-900">
             <h3 className="font-bold text-xs text-[#263445] dark:text-slate-100">Luồng Thảo Luận Chi Tiết</h3>
             <button onClick={() => setShowThreadDrawer(false)} className="text-[#718096] hover:text-[#263445]"><X className="w-4 h-4" /></button>

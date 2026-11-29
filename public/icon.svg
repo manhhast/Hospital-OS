@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="hisGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0F355B" />
+      <stop offset="55%" stop-color="#155A9C" />
+      <stop offset="100%" stop-color="#1976D2" />
+    </linearGradient>
+    <linearGradient id="ringGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.32" />
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0.16" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#hisGrad)" />
+  <rect x="24" y="24" width="464" height="464" rx="92" fill="none" stroke="url(#ringGrad)" stroke-width="6" />
+  <!-- Subtle Medical Cross Watermark -->
+  <path d="M236 108h40v64h64v40h-64v64h-40v-64h-64v-40h64z" fill="#38BDF8" opacity="0.18" />
+  <!-- Crisp Clinical Pulse / CLS WorkHub Mark -->
+  <path
+    d="M92 268h74l38-108 58 188 52-136 32 56h74"
+    fill="none"
+    stroke="#FFFFFF"
+    stroke-width="34"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <!-- Clean Teal Accent Node -->
+  <circle cx="420" cy="268" r="18" fill="#38BDF8" />
+  <!-- Bottom ISO / CLS Accent Bar -->
+  <rect x="166" y="392" width="180" height="16" rx="8" fill="#FFFFFF" opacity="0.88" />
+</svg>

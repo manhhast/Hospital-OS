@@ -2,13 +2,15 @@ import React, { useState, useEffect, useRef } from 'react';
 import {
   Lock, Eye, EyeOff, RefreshCw, X, Search,
   Activity, Sun, Moon, Cloud, CloudOff, HelpCircle, ChevronRight,
-  ShieldCheck, Microscope, Users
+  ShieldCheck, Microscope, Users, Download
 } from 'lucide-react';
 import { storageService } from '../../services/storageService';
 import { postgresSyncService, type PostgresSyncState } from '../../services/postgresSyncService';
 import { User } from '../../types/hospital';
 import { removeVietnameseTones } from '../../services/searchService';
 import { filterActiveLoginUsers } from '../../utils/staffStatus';
+import { usePWAInstall } from '../../hooks/usePWAInstall';
+import { PWAInstallDialog } from '../pwa/PWAInstallDialog';
 import loginClsHero from '../../assets/images/login_cls_hero_1795182757386.jpg';
 
 interface LoginScreenProps {
@@ -37,6 +39,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   const [errorMsg, setErrorMsg] = useState('');
   const [loading, setLoading] = useState(false);
   const [heroImgFailed, setHeroImgFailed] = useState(false);
+  const [isPWAInstallOpen, setIsPWAInstallOpen] = useState(false);
+  const { isStandalone, isInstalled } = usePWAInstall();
 
   const searchInputRef = useRef<HTMLInputElement>(null);
   const passwordInputRef = useRef<HTMLInputElement>(null);
@@ -179,10 +183,10 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   };
 
   return (
-    <div className="min-h-screen w-full flex flex-col justify-between bg-[#F4F7FB] dark:bg-[#0b0f19] text-[#263445] dark:text-slate-100 transition-colors duration-200">
+    <div className="min-h-dvh w-full flex flex-col justify-between bg-[#F4F7FB] dark:bg-[#0b0f19] text-[#263445] dark:text-slate-100 transition-colors duration-200 pt-safe pb-safe">
       {/* Clean HIS Top Bar */}
       <header className="w-full border-b border-[#DFE7F0] dark:border-slate-800 bg-white dark:bg-slate-900">
-        <div className="max-w-7xl mx-auto px-5 sm:px-8 h-14 flex items-center justify-between gap-8">
+        <div className="max-w-7xl mx-auto px-4 sm:px-8 h-14 flex items-center justify-between gap-3 sm:gap-8">
           <div className="flex items-center gap-2.5 shrink-0">
             <div className="w-8 h-8 rounded-lg bg-[#1976D2] text-white flex items-center justify-center shrink-0 shadow-2xs">
               <Activity className="w-4 h-4 stroke-[2.5]" />
@@ -200,15 +204,29 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
             <span className="font-mono">ISO 15189:2022</span>
           </div>
 
-          <button
-            type="button"
-            onClick={onToggleTheme}
-            className="inline-flex items-center justify-center w-9 h-9 rounded-lg border border-[#DFE7F0] dark:border-slate-700 bg-[#F4F7FB] dark:bg-slate-800 hover:bg-[#EAF4FF] dark:hover:bg-slate-700 text-[#263445] dark:text-slate-300 transition-colors cursor-pointer shrink-0 focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-[#1976D2]"
-            title={isDarkMode ? 'Chuyển sang giao diện Sáng' : 'Chuyển sang giao diện Tối'}
-            aria-label={isDarkMode ? 'Chuyển sang giao diện Sáng' : 'Chuyển sang giao diện Tối'}
-          >
-            {isDarkMode ? <Sun className="w-4 h-4 text-amber-400" /> : <Moon className="w-4 h-4 text-[#155A9C]" />}
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            {!isStandalone && !isInstalled && (
+              <button
+                type="button"
+                onClick={() => setIsPWAInstallOpen(true)}
+                className="inline-flex items-center gap-1.5 min-h-[36px] px-2.5 sm:px-3 py-1.5 rounded-lg border border-[#1976D2]/30 bg-[#EAF4FF] hover:bg-[#dceeff] dark:bg-sky-950/50 dark:border-sky-800 dark:hover:bg-sky-950/80 text-[#155A9C] dark:text-sky-300 text-xs font-semibold transition-colors cursor-pointer shrink-0 whitespace-nowrap"
+                title="Cài đặt ứng dụng CLS WorkHub lên màn hình chính"
+              >
+                <Download className="w-3.5 h-3.5 shrink-0" />
+                <span>Cài ứng dụng</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={onToggleTheme}
+              className="inline-flex items-center justify-center w-9 h-9 rounded-lg border border-[#DFE7F0] dark:border-slate-700 bg-[#F4F7FB] dark:bg-slate-800 hover:bg-[#EAF4FF] dark:hover:bg-slate-700 text-[#263445] dark:text-slate-300 transition-colors cursor-pointer shrink-0 focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-[#1976D2]"
+              title={isDarkMode ? 'Chuyển sang giao diện Sáng' : 'Chuyển sang giao diện Tối'}
+              aria-label={isDarkMode ? 'Chuyển sang giao diện Sáng' : 'Chuyển sang giao diện Tối'}
+            >
+              {isDarkMode ? <Sun className="w-4 h-4 text-amber-400" /> : <Moon className="w-4 h-4 text-[#155A9C]" />}
+            </button>
+          </div>
         </div>
       </header>
 
@@ -585,6 +603,12 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
       <footer className="w-full py-3 px-6 border-t border-[#DFE7F0] dark:border-slate-800/60 bg-white dark:bg-slate-900/50 text-center text-xs text-[#718096] dark:text-slate-500">
         CLS WorkHub · Bệnh viện Đa khoa Sông Thương · Chuẩn quản lý chất lượng ISO 15189:2022
       </footer>
+
+      <PWAInstallDialog
+        isOpen={isPWAInstallOpen}
+        onClose={() => setIsPWAInstallOpen(false)}
+        onShowToast={onShowToast}
+      />
     </div>
   );
 };

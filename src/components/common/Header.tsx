@@ -4,8 +4,9 @@ import {
   Plus, CheckCircle2, AlertTriangle, Hospital, Activity, KeyRound, LogIn,
   X, FileText, CheckSquare, Wrench, Building2, Clock, Users, ArrowRight,
   Sparkles, Command, ChevronRight, LogOut, ArrowLeftRight, Send, BellRing,
-  Cloud, CloudOff, RefreshCw, Lock
+  Cloud, CloudOff, RefreshCw, Lock, Menu, Download
 } from 'lucide-react';
+import { usePWAInstall } from '../../hooks/usePWAInstall';
 import { storageService } from '../../services/storageService';
 import { postgresSyncService, type PostgresSyncState } from '../../services/postgresSyncService';
 import { EquipmentItem, TaskItem, User, UserRole } from '../../types/hospital';
@@ -33,6 +34,8 @@ interface HeaderProps {
   onOpenAuth: (mode: 'login' | 'change-password' | 'forgot-password') => void;
   onQuickLock?: () => void;
   onShowToast?: (title: string, message: string, type: 'success' | 'error' | 'warning' | 'info') => void;
+  onOpenMobileMenu?: () => void;
+  onOpenInstallDialog?: () => void;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -48,9 +51,12 @@ export const Header: React.FC<HeaderProps> = ({
   activeModule,
   onOpenAuth,
   onQuickLock,
-  onShowToast
+  onShowToast,
+  onOpenMobileMenu,
+  onOpenInstallDialog
 }) => {
   const [currentUser, setCurrentUser] = useState<User>(storageService.getCurrentUser());
+  const { isStandalone, isInstalled } = usePWAInstall();
   const [equipmentList, setEquipmentList] = useState<EquipmentItem[]>(() => storageService.getEquipment());
   const [taskList, setTaskList] = useState<TaskItem[]>(() => storageService.getTasks());
   const [pgState, setPgState] = useState<PostgresSyncState>(() => postgresSyncService.getState());
@@ -216,26 +222,38 @@ export const Header: React.FC<HeaderProps> = ({
   };
 
   return (
-    <header className="sm:sticky sm:top-0 z-30 flex flex-col bg-white dark:bg-[#162033] border-b border-[#DFE7F0] dark:border-slate-700/80 transition-colors shrink-0 shadow-2xs">
+    <header className="md:sticky md:top-0 z-30 flex flex-col bg-white dark:bg-[#162033] border-b border-[#DFE7F0] dark:border-slate-700/80 transition-colors shrink-0 shadow-2xs pt-safe">
       {/* Row 1: Prominent Module Title & System Controls */}
-      <div className="flex flex-wrap items-center justify-between gap-3 px-4 md:px-6 py-2.5 min-h-[64px]">
-        {/* Left: Hospital Facility Unit & Prominent Active Page Title */}
-        <div className="flex items-center gap-3.5 min-w-0">
-          <div className="w-10 h-10 rounded-xl bg-[#EAF4FF] dark:bg-sky-950/60 border border-[#1976D2]/25 flex items-center justify-center shrink-0 shadow-2xs">
+      <div className="flex items-center justify-between gap-2 sm:gap-3 px-3 sm:px-4 md:px-6 py-2 md:py-2.5 min-h-[54px] md:min-h-[64px]">
+        {/* Left: Mobile Drawer Trigger + Hospital Facility Unit & Active Page Title */}
+        <div className="flex items-center gap-2 sm:gap-3.5 min-w-0 flex-1">
+          {onOpenMobileMenu && (
+            <button
+              type="button"
+              onClick={onOpenMobileMenu}
+              className="md:hidden min-w-[44px] min-h-[44px] -ml-1.5 flex items-center justify-center rounded-xl text-[#155A9C] dark:text-sky-300 hover:bg-[#EAF4FF] dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
+              aria-label="Mở menu điều hướng"
+              title="Mở menu chức năng"
+            >
+              <Menu className="w-5 h-5" />
+            </button>
+          )}
+          <div className="hidden sm:flex w-10 h-10 rounded-xl bg-[#EAF4FF] dark:bg-sky-950/60 border border-[#1976D2]/25 items-center justify-center shrink-0 shadow-2xs">
             <Hospital className="w-5 h-5 text-[#1976D2] dark:text-sky-400" />
           </div>
           <div className="flex flex-col min-w-0 leading-snug">
-            <h1 className="text-base sm:text-lg md:text-xl font-extrabold text-[#155A9C] dark:text-sky-300 tracking-tight truncate sm:whitespace-normal">
+            <h1 className="text-[15px] sm:text-lg md:text-xl font-extrabold text-[#155A9C] dark:text-sky-300 tracking-tight truncate sm:whitespace-normal">
               {getModuleTitle(activeModule)}
             </h1>
-            <p className="text-xs font-medium text-[#718096] dark:text-slate-400 truncate">
-              Khoa Cận Lâm Sàng · Bệnh viện Đa khoa Sông Thương
+            <p className="text-[11px] sm:text-xs font-medium text-[#718096] dark:text-slate-400 truncate">
+              <span className="sm:hidden">Khoa CLS · BVĐK Sông Thương</span>
+              <span className="hidden sm:inline">Khoa Cận Lâm Sàng · Bệnh viện Đa khoa Sông Thương</span>
             </p>
           </div>
         </div>
 
         {/* Right: System Clock, Sync, Alerts, Theme Toggle, Quick Lock, Profile */}
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
+        <div className="flex items-center gap-1 sm:gap-2 shrink-0">
           {/* HIS System Clock */}
           <div className="hidden md:flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#F4F7FB] dark:bg-slate-800/70 border border-[#DFE7F0] dark:border-slate-700 text-xs font-mono font-semibold text-[#263445] dark:text-slate-200 tabular-nums shrink-0">
             <Clock className="w-3.5 h-3.5 text-[#1976D2] dark:text-sky-400 shrink-0" />
@@ -336,7 +354,7 @@ export const Header: React.FC<HeaderProps> = ({
           </button>
 
           {showAlertPopover && (
-            <div className="absolute right-0 mt-2 w-[340px] sm:w-[420px] bg-white dark:bg-slate-900 rounded-2xl shadow-2xl border border-slate-200 dark:border-slate-700 overflow-hidden z-50 animate-in fade-in slide-in-from-top-2 duration-150">
+            <div className="fixed sm:absolute left-2 right-2 sm:left-auto sm:right-0 top-[62px] sm:top-auto sm:mt-2 w-auto sm:w-[420px] max-w-[calc(100vw-1rem)] bg-white dark:bg-slate-900 rounded-2xl shadow-2xl border border-slate-200 dark:border-slate-700 overflow-hidden z-50 animate-in fade-in slide-in-from-top-2 duration-150">
               <div className="px-4 py-3 bg-slate-50 dark:bg-slate-800/80 border-b border-slate-200 dark:border-slate-700 flex items-center justify-between">
                 <div>
                   <h4 className="text-xs font-bold uppercase tracking-wider text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
@@ -589,7 +607,7 @@ export const Header: React.FC<HeaderProps> = ({
           </button>
 
           {showRoleDropdown && (
-            <div className="absolute right-0 mt-2 w-80 sm:w-96 bg-white dark:bg-slate-900 rounded-2xl shadow-xl border border-slate-200/90 dark:border-slate-700/80 overflow-hidden z-50 animate-in fade-in slide-in-from-top-2 duration-150 p-3.5">
+            <div className="fixed sm:absolute left-2 right-2 sm:left-auto sm:right-0 top-[62px] sm:top-auto sm:mt-2 w-auto sm:w-96 max-w-[calc(100vw-1rem)] bg-white dark:bg-slate-900 rounded-2xl shadow-xl border border-slate-200/90 dark:border-slate-700/80 overflow-hidden z-50 animate-in fade-in slide-in-from-top-2 duration-150 p-3.5 max-h-[82dvh] overflow-y-auto">
               {/* Active User Information Card */}
               <div className="flex items-center justify-between mb-3.5 p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-100 dark:border-slate-800">
                 <div className="flex items-center space-x-3 min-w-0">
@@ -737,6 +755,20 @@ export const Header: React.FC<HeaderProps> = ({
                   <span className="font-bold">Đổi mật khẩu</span>
                 </button>
               </div>
+
+              {!isStandalone && !isInstalled && onOpenInstallDialog && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowRoleDropdown(false);
+                    onOpenInstallDialog();
+                  }}
+                  className="mt-2.5 w-full min-h-[40px] px-3 py-2 rounded-xl bg-[#EAF4FF] hover:bg-[#dceeff] dark:bg-sky-950/50 dark:hover:bg-sky-950/80 text-[#155A9C] dark:text-sky-300 border border-[#1976D2]/25 dark:border-sky-800/70 text-xs font-bold flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                >
+                  <Download className="w-4 h-4 text-[#1976D2] dark:text-sky-400 shrink-0" />
+                  <span>Cài đặt ứng dụng (PWA) lên thiết bị</span>
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -744,9 +776,9 @@ export const Header: React.FC<HeaderProps> = ({
       </div>
 
       {/* Row 2: Full-width Omnisearch Bar & Quick Contextual Actions */}
-      <div className="flex flex-wrap items-center justify-between gap-2.5 px-4 md:px-6 py-2 border-t border-[#EDF2F7] dark:border-slate-700/60 bg-[#FAFBFD] dark:bg-[#131C2E]">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3 sm:px-4 md:px-6 py-2 border-t border-[#EDF2F7] dark:border-slate-700/60 bg-[#FAFBFD] dark:bg-[#131C2E]">
         {/* Global Omnisearch Bar with Live Results Dropdown */}
-        <div className="relative flex-1 min-w-[240px] max-w-2xl" ref={searchContainerRef}>
+        <div className="relative flex-1 min-w-0 sm:min-w-[240px] max-w-2xl" ref={searchContainerRef}>
           <div className="relative flex items-center">
             <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-[#718096] pointer-events-none" />
             <input
@@ -858,15 +890,16 @@ export const Header: React.FC<HeaderProps> = ({
         </div>
 
         {/* Contextual Quick Actions */}
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
           {activeModule === 'tasks' && (
             <button
               type="button"
               onClick={onOpenNewTask}
-              className="flex items-center gap-1.5 px-3.5 py-2 bg-[#1976D2] hover:bg-[#155A9C] text-white rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shadow-2xs"
+              className="flex items-center gap-1.5 px-2.5 sm:px-3.5 py-2 bg-[#1976D2] hover:bg-[#155A9C] text-white rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shadow-2xs"
             >
               <Plus className="w-3.5 h-3.5" />
-              <span>Tạo việc mới</span>
+              <span className="hidden xs:inline sm:inline">Tạo việc mới</span>
+              <span className="xs:hidden sm:hidden">Tạo mới</span>
             </button>
           )}
 
@@ -874,21 +907,23 @@ export const Header: React.FC<HeaderProps> = ({
             <button
               type="button"
               onClick={onOpenNewDoc}
-              className="flex items-center gap-1.5 px-3.5 py-2 bg-[#1976D2] hover:bg-[#155A9C] text-white rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shadow-2xs"
+              className="flex items-center gap-1.5 px-2.5 sm:px-3.5 py-2 bg-[#1976D2] hover:bg-[#155A9C] text-white rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shadow-2xs"
             >
               <Plus className="w-3.5 h-3.5" />
-              <span>Tải hồ sơ mới</span>
+              <span className="hidden xs:inline sm:inline">Tải hồ sơ mới</span>
+              <span className="xs:hidden sm:hidden">Tải lên</span>
             </button>
           )}
 
           <button
             type="button"
             onClick={() => onOpenSearchModal(searchQuery)}
-            className="flex items-center gap-1.5 px-3 py-2 bg-white dark:bg-slate-800 hover:bg-[#EAF4FF] dark:hover:bg-slate-700 text-[#263445] dark:text-slate-200 hover:text-[#155A9C] border border-[#DFE7F0] dark:border-slate-700 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
+            className="flex items-center gap-1.5 px-2.5 sm:px-3 py-2 bg-white dark:bg-slate-800 hover:bg-[#EAF4FF] dark:hover:bg-slate-700 text-[#263445] dark:text-slate-200 hover:text-[#155A9C] border border-[#DFE7F0] dark:border-slate-700 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
             title="Mở bảng tra cứu nâng cao toàn hệ thống"
           >
             <Search className="w-3.5 h-3.5 text-[#1976D2] dark:text-sky-400" />
-            <span>Tìm nâng cao</span>
+            <span className="hidden sm:inline">Tìm nâng cao</span>
+            <span className="sm:hidden">Tìm</span>
           </button>
         </div>
       </div>

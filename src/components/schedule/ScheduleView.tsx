@@ -1001,10 +1001,10 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-[#DFE7F0] dark:border-slate-800 pb-3">
           
           {/* View Mode Buttons */}
-          <div className="flex items-center space-x-1 bg-[#F4F7FB] dark:bg-slate-800 p-1 rounded-lg border border-[#DFE7F0] dark:border-slate-700">
+          <div className="flex flex-wrap items-center gap-1 bg-[#F4F7FB] dark:bg-slate-800 p-1 rounded-lg border border-[#DFE7F0] dark:border-slate-700">
             <button
               onClick={() => setViewMode('day')}
-              className={`px-3 py-1.5 text-xs font-bold rounded-md transition-all ${
+              className={`px-2.5 sm:px-3 py-1.5 text-xs font-bold rounded-md transition-all ${
                 viewMode === 'day' ? 'bg-[#1976D2] text-white' : 'text-[#718096] dark:text-slate-400 hover:text-[#263445]'
               }`}
             >
@@ -1012,7 +1012,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
             </button>
             <button
               onClick={() => setViewMode('week')}
-              className={`px-3 py-1.5 text-xs font-bold rounded-md transition-all ${
+              className={`px-2.5 sm:px-3 py-1.5 text-xs font-bold rounded-md transition-all ${
                 viewMode === 'week' ? 'bg-[#1976D2] text-white' : 'text-[#718096] dark:text-slate-400 hover:text-[#263445]'
               }`}
             >
@@ -1020,7 +1020,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
             </button>
             <button
               onClick={() => setViewMode('month')}
-              className={`px-3 py-1.5 text-xs font-bold rounded-md transition-all ${
+              className={`px-2.5 sm:px-3 py-1.5 text-xs font-bold rounded-md transition-all ${
                 viewMode === 'month' ? 'bg-[#1976D2] text-white' : 'text-[#718096] dark:text-slate-400 hover:text-[#263445]'
               }`}
             >
@@ -1028,7 +1028,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
             </button>
             <button
               onClick={() => setViewMode('timeline')}
-              className={`px-3 py-1.5 text-xs font-bold rounded-md transition-all ${
+              className={`px-2.5 sm:px-3 py-1.5 text-xs font-bold rounded-md transition-all ${
                 viewMode === 'timeline' ? 'bg-[#1976D2] text-white' : 'text-[#718096] dark:text-slate-400 hover:text-[#263445]'
               }`}
             >
@@ -1037,7 +1037,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
           </div>
 
           {/* Date Picker & Prev/Next */}
-          <div className="flex items-center space-x-2">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               onClick={handlePrevDate}
               className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300"
@@ -1147,25 +1147,25 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
           
           {/* Week Sub-view Toolbar */}
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white dark:bg-slate-900 p-3 rounded-xl border border-[#DFE7F0] dark:border-slate-800 shadow-2xs print:hidden">
-            <div className="flex items-center space-x-2">
+            <div className="flex flex-wrap items-center gap-2">
               <span className="text-xs font-bold text-[#263445] dark:text-slate-300">Chế độ hiển thị tuần:</span>
-              <div className="flex items-center space-x-1 bg-[#F4F7FB] dark:bg-slate-800 p-1 rounded-lg border border-[#DFE7F0] dark:border-slate-700">
+              <div className="flex flex-wrap items-center gap-1 bg-[#F4F7FB] dark:bg-slate-800 p-1 rounded-lg border border-[#DFE7F0] dark:border-slate-700">
                 <button
                   onClick={() => setWeekSubView('table')}
-                  className={`px-3 py-1 text-xs font-bold rounded-md transition-all flex items-center space-x-1.5 ${
+                  className={`px-2.5 sm:px-3 py-1 text-xs font-bold rounded-md transition-all flex items-center space-x-1.5 ${
                     weekSubView === 'table' ? 'bg-[#1976D2] text-white' : 'text-[#718096] dark:text-slate-400 hover:text-[#1976D2]'
                   }`}
                 >
-                  <Layers className="w-3.5 h-3.5" />
+                  <Layers className="w-3.5 h-3.5 shrink-0" />
                   <span>Ma Trận Danh Mục Công Việc (Hàng Tuần)</span>
                 </button>
                 <button
                   onClick={() => setWeekSubView('cards')}
-                  className={`px-3 py-1 text-xs font-bold rounded-md transition-all flex items-center space-x-1.5 ${
+                  className={`px-2.5 sm:px-3 py-1 text-xs font-bold rounded-md transition-all flex items-center space-x-1.5 ${
                     weekSubView === 'cards' ? 'bg-[#1976D2] text-white' : 'text-[#718096] dark:text-slate-400 hover:text-[#1976D2]'
                   }`}
                 >
-                  <CalendarCheck2 className="w-3.5 h-3.5" />
+                  <CalendarCheck2 className="w-3.5 h-3.5 shrink-0" />
                   <span>Thẻ Lịch Theo Ngày</span>
                 </button>
               </div>
@@ -1254,7 +1254,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
                         {sectionConfig.icon}
                       </div>
                       <div>
-                        <h3 className="text-sm font-extrabold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                        <h3 className="text-sm font-extrabold text-slate-900 dark:text-slate-100 flex flex-wrap items-center gap-2">
                           <span>{sectionConfig.title}</span>
                           <span className={`px-2 py-0.5 text-[11px] font-bold rounded-full border ${sectionConfig.badgeClass}`}>
                             {rows.length} {sectionConfig.countUnit}
@@ -1416,17 +1416,17 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
                                             </span>
                                           )}
 
-                                          {/* Quick action overlay */}
-                                          <div className="absolute top-1 right-1 opacity-0 group-hover:opacity-100 transition-opacity flex items-center space-x-0.5 bg-white/90 dark:bg-slate-900/90 p-0.5 rounded-md shadow-xs border border-slate-200 dark:border-slate-700">
+                                          {/* Quick action overlay (always reachable on touchscreens) */}
+                                          <div className="mt-1.5 md:mt-0 md:absolute md:top-1 md:right-1 opacity-95 md:opacity-0 md:group-hover:opacity-100 transition-opacity inline-flex items-center space-x-1 md:space-x-0.5 bg-white/95 dark:bg-slate-900/95 p-1 md:p-0.5 rounded-md shadow-xs border border-slate-200 dark:border-slate-700">
                                             <button
                                               onClick={(e) => {
                                                 e.stopPropagation();
                                                 handleOpenEditModal(shift);
                                               }}
                                               title="Chỉnh sửa phân công"
-                                              className="p-0.5 hover:text-indigo-600"
+                                              className="p-1 md:p-0.5 hover:text-indigo-600"
                                             >
-                                              <Edit3 className="w-3 h-3" />
+                                              <Edit3 className="w-3.5 h-3.5 md:w-3 md:h-3" />
                                             </button>
                                             <button
                                               onClick={(e) => {
@@ -1434,9 +1434,9 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
                                                 handleDeleteShift(shift.id);
                                               }}
                                               title="Xóa phân công"
-                                              className="p-0.5 hover:text-rose-600"
+                                              className="p-1 md:p-0.5 hover:text-rose-600"
                                             >
-                                              <Trash2 className="w-3 h-3" />
+                                              <Trash2 className="w-3.5 h-3.5 md:w-3 md:h-3" />
                                             </button>
                                           </div>
                                         </div>
@@ -1583,33 +1583,33 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
                               </div>
                             )}
 
-                            {/* Hover Action buttons */}
-                            <div className="absolute top-2 right-2 opacity-0 group-hover:opacity-100 transition-opacity flex items-center space-x-1 bg-white/90 dark:bg-slate-900/90 p-1 rounded-lg shadow-md border border-slate-200 dark:border-slate-700">
+                            {/* Action buttons (touch-accessible on mobile, hover-revealed on desktop) */}
+                            <div className="mt-1.5 md:mt-0 md:absolute md:top-2 md:right-2 opacity-95 md:opacity-0 md:group-hover:opacity-100 transition-opacity inline-flex items-center space-x-1 bg-white/95 dark:bg-slate-900/95 p-1 rounded-lg shadow-md border border-slate-200 dark:border-slate-700">
                               <button
                                 onClick={() => handleOpenEditModal(shift)}
                                 title="Sửa ca"
-                                className="p-1 hover:text-indigo-600"
+                                className="p-1.5 md:p-1 hover:text-indigo-600"
                               >
                                 <Edit3 className="w-3.5 h-3.5" />
                               </button>
                               <button
                                 onClick={() => handleCopyShift(shift)}
                                 title="Sao chép ca"
-                                className="p-1 hover:text-emerald-600"
+                                className="p-1.5 md:p-1 hover:text-emerald-600"
                               >
                                 <Copy className="w-3.5 h-3.5" />
                               </button>
                               <button
                                 onClick={() => handleOpenSwapModal(shift)}
                                 title="Đổi người trực"
-                                className="p-1 hover:text-amber-600"
+                                className="p-1.5 md:p-1 hover:text-amber-600"
                               >
                                 <ArrowRightLeft className="w-3.5 h-3.5" />
                               </button>
                               <button
                                 onClick={() => handleDeleteShift(shift.id)}
                                 title="Xóa ca"
-                                className="p-1 hover:text-rose-600"
+                                className="p-1.5 md:p-1 hover:text-rose-600"
                               >
                                 <Trash2 className="w-3.5 h-3.5" />
                               </button>
@@ -1636,8 +1636,8 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
 
       {/* DAY VIEW */}
       {viewMode === 'day' && (
-        <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-xs p-6 space-y-4">
-          <div className="flex items-center justify-between pb-3 border-b border-slate-100 dark:border-slate-800">
+        <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-xs p-4 sm:p-6 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-100 dark:border-slate-800">
             <div>
               <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">
                 Chi Tiết Lịch Phân Công Ngày {selectedDate}
@@ -1646,7 +1646,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
             </div>
             <button
               onClick={() => handleOpenCreateModal(selectedDate)}
-              className="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold rounded-xl flex items-center space-x-1.5 shadow-xs"
+              className="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold rounded-xl flex items-center justify-center space-x-1.5 shadow-xs shrink-0"
             >
               <Plus className="w-4 h-4" />
               <span>Phân Công Trong Ngày</span>
@@ -1661,7 +1661,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
             ) : (
               filteredShifts.filter(s => s.date === selectedDate).map(shift => (
                 <div key={shift.id} className={`p-4 rounded-2xl border shadow-xs space-y-2 relative ${getColorClasses(shift.color, shift.workType)}`}>
-                  <div className="flex items-center justify-between">
+                  <div className="flex items-center justify-between gap-2">
                     <span className={`px-2 py-0.5 text-xs font-bold rounded ${getBadgeColor(shift.workType)}`}>
                       {shift.workType || 'Ca trực'}
                     </span>
@@ -1672,7 +1672,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
 
                   <h4 className="text-sm font-extrabold">{shift.title || shift.shiftName}</h4>
 
-                  <div className="grid grid-cols-2 gap-2 text-xs pt-1 border-t border-slate-200/60 dark:border-slate-700/60">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs pt-1 border-t border-slate-200/60 dark:border-slate-700/60">
                     <p>👤 <strong>{shift.assignedUserName || shift.userName}</strong> ({shift.assignedRole || shift.userTitle})</p>
                     <p>📍 <strong>{shift.room || shift.roomLocation}</strong></p>
                     {shift.machine && <p colSpan={2}>🖥️ Thiết bị: <strong>{shift.machine}</strong></p>}
@@ -1889,8 +1889,8 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
 
       {/* MODAL 1: Task Row Customization Modal */}
       {showTaskRowModal && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white dark:bg-slate-900 rounded-xl max-w-lg w-full p-5 border border-[#DFE7F0] dark:border-slate-800 shadow-xl animate-in zoom-in-95 duration-150">
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
+          <div className="bg-white dark:bg-slate-900 rounded-xl max-w-lg w-full max-h-[90dvh] overflow-y-auto p-4 sm:p-5 border border-[#DFE7F0] dark:border-slate-800 shadow-xl animate-in zoom-in-95 duration-150">
             <div className="flex items-center justify-between mb-4 pb-3 border-b border-[#DFE7F0] dark:border-slate-800">
               <div className="flex items-center space-x-2">
                 <ListPlus className="w-4 h-4 text-[#1976D2]" />
@@ -1921,7 +1921,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
                 </p>
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">Loại công việc</label>
                   <select
@@ -1962,7 +1962,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">Phòng / Bộ phận phụ trách</label>
                   <select
@@ -2033,8 +2033,8 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
 
       {/* MODAL 2: Create / Edit Shift Modal */}
       {showShiftModal && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white dark:bg-slate-900 rounded-xl max-w-lg w-full p-5 border border-[#DFE7F0] dark:border-slate-800 shadow-xl animate-in zoom-in-95 duration-150">
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
+          <div className="bg-white dark:bg-slate-900 rounded-xl max-w-lg w-full max-h-[90dvh] overflow-y-auto p-4 sm:p-5 border border-[#DFE7F0] dark:border-slate-800 shadow-xl animate-in zoom-in-95 duration-150">
             <div className="flex items-center justify-between mb-4 pb-3 border-b border-[#DFE7F0] dark:border-slate-800">
               <h3 className="text-sm font-bold text-[#263445] dark:text-slate-100">
                 {editingShift ? 'Chỉnh Sửa Phân Công Ca Làm Việc' : 'Tạo Phân Công Ca Làm Việc Mới'}
@@ -2057,7 +2057,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
                 />
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">Người phụ trách *</label>
                   <SearchableCombobox
@@ -2083,7 +2083,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">Giờ bắt đầu</label>
                   <input
@@ -2105,7 +2105,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">Loại công việc</label>
                   <select
@@ -2144,7 +2144,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">Phòng làm việc (Đồng bộ Sheet)</label>
                   <select
@@ -2208,8 +2208,8 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
 
       {/* MODAL 3: Shift Swap Request Modal */}
       {showSwapModal && swapTargetShift && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white dark:bg-slate-900 rounded-xl max-w-md w-full p-5 border border-[#DFE7F0] dark:border-slate-800 shadow-xl animate-in zoom-in-95 duration-150">
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
+          <div className="bg-white dark:bg-slate-900 rounded-xl max-w-md w-full max-h-[90dvh] overflow-y-auto p-4 sm:p-5 border border-[#DFE7F0] dark:border-slate-800 shadow-xl animate-in zoom-in-95 duration-150">
             <div className="flex items-center justify-between mb-4 pb-3 border-b border-[#DFE7F0] dark:border-slate-800">
               <div className="flex items-center space-x-2">
                 <ArrowRightLeft className="w-4 h-4 text-amber-500" />
@@ -2361,7 +2361,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
               handleDropToDeleteShift(e);
             }
           }}
-          className={`fixed bottom-4 inset-x-3 sm:inset-x-auto sm:left-1/2 sm:-translate-x-1/2 z-50 max-w-5xl w-[calc(100%-1.5rem)] sm:w-full p-3.5 rounded-xl border-2 shadow-2xl transition-all print:hidden backdrop-blur-md animate-in slide-in-from-bottom-5 duration-200 ${
+          className={`fixed bottom-[calc(4.5rem+env(safe-area-inset-bottom))] md:bottom-4 inset-x-3 sm:inset-x-auto sm:left-1/2 sm:-translate-x-1/2 z-50 max-w-5xl w-[calc(100%-1.5rem)] sm:w-full p-3.5 rounded-xl border-2 shadow-2xl transition-all print:hidden backdrop-blur-md animate-in slide-in-from-bottom-5 duration-200 ${
             draggedShift && isTrashOver 
               ? 'bg-rose-100/95 dark:bg-rose-950/95 border-rose-500 ring-4 ring-rose-400' 
               : draggedShift 
@@ -2460,7 +2460,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
       {!isStaffPopupOpen && (
         <button
           onClick={() => setIsStaffPopupOpen(true)}
-          className="fixed bottom-5 right-5 z-40 px-4 py-2.5 bg-[#1976D2] hover:bg-[#155A9C] active:scale-95 text-white rounded-full shadow-lg font-bold text-xs flex items-center space-x-2 transition-all print:hidden border-2 border-white dark:border-slate-800"
+          className="fixed bottom-[calc(4.5rem+env(safe-area-inset-bottom))] md:bottom-5 right-3 md:right-5 z-40 px-4 py-2.5 bg-[#1976D2] hover:bg-[#155A9C] active:scale-95 text-white rounded-full shadow-lg font-bold text-xs flex items-center space-x-2 transition-all print:hidden border-2 border-white dark:border-slate-800"
           title="Mở popup danh sách nhân sự để kéo thả phân công"
         >
           <Users className="w-4 h-4" />
@@ -2478,7 +2478,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
           }}
           onDragLeave={() => setIsTrashOver(false)}
           onDrop={handleDropToDeleteShift}
-          className={`fixed bottom-6 left-1/2 -translate-x-1/2 z-50 px-6 py-3 rounded-2xl shadow-2xl border-2 transition-all flex items-center space-x-3 cursor-pointer print:hidden animate-in fade-in zoom-in-95 duration-200 ${
+          className={`fixed bottom-[calc(5rem+env(safe-area-inset-bottom))] md:bottom-6 left-1/2 -translate-x-1/2 z-50 w-[calc(100%-1.5rem)] sm:w-auto max-w-md px-5 py-3 rounded-2xl shadow-2xl border-2 transition-all flex items-center space-x-3 cursor-pointer print:hidden animate-in fade-in zoom-in-95 duration-200 ${
             isTrashOver
               ? 'bg-rose-600 border-white text-white scale-110 shadow-rose-600/50 ring-4 ring-rose-400'
               : 'bg-rose-950/90 border-rose-500 text-rose-100 backdrop-blur-md shadow-rose-950/50'
@@ -2498,7 +2498,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
 
       {/* Drag & Drop Toast Feedback */}
       {dragToast && (
-        <div className={`fixed bottom-6 right-6 z-50 text-white px-4 py-3 rounded-2xl shadow-2xl border flex items-center space-x-2.5 text-xs font-bold animate-in slide-in-from-bottom duration-300 print:hidden ${
+        <div className={`fixed bottom-[calc(4.5rem+env(safe-area-inset-bottom))] md:bottom-6 right-3 sm:right-6 left-3 sm:left-auto z-50 text-white px-4 py-3 rounded-2xl shadow-2xl border flex items-center space-x-2.5 text-xs font-bold animate-in slide-in-from-bottom duration-300 print:hidden ${
           dragToast.type === 'error' 
             ? 'bg-rose-950/95 border-rose-500 text-rose-100 shadow-rose-950/50' 
             : 'bg-slate-900/95 border-emerald-500 text-white shadow-slate-950/50'

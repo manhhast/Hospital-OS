@@ -4539,7 +4539,7 @@ export const ReportsAnalyticsView: React.FC<ReportsAnalyticsViewProps> = ({
                 <thead>
                   {/* Header Row 1: Day Numbers (1 to 28 / 31) */}
                   <tr className="bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-100 select-none">
-                    <th colSpan={2} className="px-4 py-2.5 font-extrabold text-slate-900 dark:text-slate-100 border-b border-r-[1.5px] border-slate-400 dark:border-slate-600 sticky top-0 left-0 z-30 bg-slate-100 dark:bg-slate-800 w-[308px] min-w-[308px] h-[38px]">
+                    <th colSpan={2} className="px-2.5 md:px-4 py-2.5 font-extrabold text-slate-900 dark:text-slate-100 border-b border-r-[1.5px] border-slate-400 dark:border-slate-600 sticky top-0 left-0 z-30 bg-slate-100 dark:bg-slate-800 w-[197px] min-w-[197px] md:w-[308px] md:min-w-[308px] h-[38px]">
                       Ngày trong tháng →
                     </th>
                     {daysList.map(day => {
@@ -4569,10 +4569,10 @@ export const ReportsAnalyticsView: React.FC<ReportsAnalyticsViewProps> = ({
 
                   {/* Header Row 2: BH / ND / Tất cả / TB(ngày) Sub-columns */}
                   <tr className="bg-slate-50 dark:bg-slate-800/95 text-slate-700 dark:text-slate-200 text-xs font-extrabold select-none">
-                    <th className="px-4 py-2 sticky top-[38px] left-0 z-30 bg-slate-50 dark:bg-slate-800 border-b-2 border-r border-slate-400 dark:border-slate-600 w-[256px] min-w-[256px] max-w-[256px] h-[34px]">
+                    <th className="px-2.5 md:px-4 py-2 sticky top-[38px] left-0 z-30 bg-slate-50 dark:bg-slate-800 border-b-2 border-r border-slate-400 dark:border-slate-600 w-[155px] min-w-[155px] max-w-[155px] md:w-[256px] md:min-w-[256px] md:max-w-[256px] h-[34px]">
                       Danh Mục Kỹ Thuật / Dịch Vụ
                     </th>
-                    <th className="text-center border-b-2 border-r-[1.5px] border-slate-400 dark:border-slate-600 sticky top-[38px] left-[256px] z-30 bg-slate-50 dark:bg-slate-800 w-[52px] min-w-[52px] max-w-[52px] h-[34px]">
+                    <th className="text-center border-b-2 border-r-[1.5px] border-slate-400 dark:border-slate-600 sticky top-[38px] left-[155px] md:left-[256px] z-30 bg-slate-50 dark:bg-slate-800 w-[42px] min-w-[42px] max-w-[42px] md:w-[52px] md:min-w-[52px] md:max-w-[52px] h-[34px]">
                       Loại
                     </th>
                     {daysList.map(day => {
@@ -4613,14 +4613,14 @@ export const ReportsAnalyticsView: React.FC<ReportsAnalyticsViewProps> = ({
                   {pinnedMatrixItems.length > 0 && !showPinnedOnly && (
                     <React.Fragment>
                       <tr className="bg-amber-100/90 dark:bg-amber-950/80 font-extrabold text-amber-950 dark:text-amber-200">
-                        <td colSpan={2} className="px-4 py-2.5 text-xs font-black uppercase tracking-wider text-amber-900 dark:text-amber-300 sticky left-0 z-10 bg-amber-100 dark:bg-amber-950 border-b border-r border-amber-300 dark:border-amber-800 w-[308px] min-w-[308px]">
+                        <td colSpan={2} className="px-2.5 md:px-4 py-2.5 text-xs font-black uppercase tracking-wider text-amber-900 dark:text-amber-300 sticky left-0 z-10 bg-amber-100 dark:bg-amber-950 border-b border-r border-amber-300 dark:border-amber-800 w-[197px] min-w-[197px] md:w-[308px] md:min-w-[308px]">
                           ⭐ CHỈ SỐ KỸ THUẬT TRỌNG ĐIỂM ĐÃ GHIM ({pinnedMatrixItems.length})
                         </td>
                         <td colSpan={daysList.length * 2 + 4} className="bg-amber-100/60 dark:bg-amber-950/40 border-b border-amber-300 dark:border-amber-800"></td>
                       </tr>
                       {pinnedMatrixItems.map((item, itemIdx) => (
                         <tr key={`pinned-top-${item.id}-${itemIdx}`} className="bg-amber-50/40 dark:bg-amber-950/20 hover:bg-amber-100/60 dark:hover:bg-amber-900/40 transition-colors">
-                          <td className="px-3 py-2.5 font-medium text-slate-900 dark:text-slate-100 sticky left-0 z-10 bg-amber-50/95 dark:bg-slate-900 border-b border-r border-amber-300/70 dark:border-slate-700 w-[256px] min-w-[256px] max-w-[256px]" title={item.name}>
+                          <td className="px-2 md:px-3 py-2.5 font-medium text-slate-900 dark:text-slate-100 sticky left-0 z-10 bg-amber-50/95 dark:bg-slate-900 border-b border-r border-amber-300/70 dark:border-slate-700 w-[155px] min-w-[155px] max-w-[155px] md:w-[256px] md:min-w-[256px] md:max-w-[256px]" title={item.name}>
                             <div className="flex items-center gap-1.5 min-w-0">
                               <button
                                 type="button"
@@ -4630,10 +4630,10 @@ export const ReportsAnalyticsView: React.FC<ReportsAnalyticsViewProps> = ({
                               >
                                 <Star className="w-4 h-4 fill-current" />
                               </button>
-                              <span className="truncate text-[13px] font-bold text-amber-950 dark:text-amber-200">{item.name}</span>
+                              <span className="truncate text-xs md:text-[13px] font-bold text-amber-950 dark:text-amber-200">{item.name}</span>
                             </div>
                           </td>
-                          <td className="text-center font-semibold text-amber-700 dark:text-amber-400 sticky left-[256px] z-10 bg-amber-50/95 dark:bg-slate-900 border-b border-r border-amber-300/70 dark:border-slate-700 text-[11px] w-[52px] min-w-[52px] max-w-[52px]">
+                          <td className="text-center font-semibold text-amber-700 dark:text-amber-400 sticky left-[155px] md:left-[256px] z-10 bg-amber-50/95 dark:bg-slate-900 border-b border-r border-amber-300/70 dark:border-slate-700 text-[11px] w-[42px] min-w-[42px] max-w-[42px] md:w-[52px] md:min-w-[52px] md:max-w-[52px]">
                             Ca
                           </td>
                           {daysList.map(day => {
@@ -4672,7 +4672,7 @@ export const ReportsAnalyticsView: React.FC<ReportsAnalyticsViewProps> = ({
                     <React.Fragment key={group.categoryName}>
                       {/* Category Parent Row Header */}
                       <tr className="bg-indigo-50/90 dark:bg-slate-800 font-extrabold text-slate-900 dark:text-slate-100">
-                        <td colSpan={2} className="px-4 py-2.5 text-[13px] font-black uppercase tracking-wider text-indigo-950 dark:text-indigo-200 sticky left-0 z-10 bg-indigo-50 dark:bg-slate-800 border-b border-r-[1.5px] border-slate-400 dark:border-slate-600 w-[308px] min-w-[308px]">
+                        <td colSpan={2} className="px-2.5 md:px-4 py-2.5 text-xs md:text-[13px] font-black uppercase tracking-wider text-indigo-950 dark:text-indigo-200 sticky left-0 z-10 bg-indigo-50 dark:bg-slate-800 border-b border-r-[1.5px] border-slate-400 dark:border-slate-600 w-[197px] min-w-[197px] md:w-[308px] md:min-w-[308px]">
                           📌 {group.categoryName}
                         </td>
                         <td colSpan={daysList.length * 2 + 4} className="bg-indigo-50/70 dark:bg-slate-800/70 border-b border-slate-400/80 dark:border-slate-600"></td>
@@ -4687,7 +4687,7 @@ export const ReportsAnalyticsView: React.FC<ReportsAnalyticsViewProps> = ({
                             className="odd:bg-white even:bg-slate-50/60 dark:odd:bg-slate-900 dark:even:bg-slate-800/30 hover:bg-blue-50/60 dark:hover:bg-slate-800/80 transition-colors"
                           >
                             {/* Service Name (Sticky Left with Pin Button) */}
-                            <td className="px-3 py-2.5 font-medium text-slate-900 dark:text-slate-100 sticky left-0 z-10 bg-white dark:bg-slate-900 border-b border-r border-slate-300 dark:border-slate-700 w-[256px] min-w-[256px] max-w-[256px]" title={item.name}>
+                            <td className="px-2 md:px-3 py-2.5 font-medium text-slate-900 dark:text-slate-100 sticky left-0 z-10 bg-white dark:bg-slate-900 border-b border-r border-slate-300 dark:border-slate-700 w-[155px] min-w-[155px] max-w-[155px] md:w-[256px] md:min-w-[256px] md:max-w-[256px]" title={item.name}>
                               <div className="flex items-center gap-1.5 min-w-0">
                                 <button
                                   type="button"
@@ -4701,12 +4701,12 @@ export const ReportsAnalyticsView: React.FC<ReportsAnalyticsViewProps> = ({
                                 >
                                   <Star className={`w-4 h-4 ${isPinned ? 'fill-current' : ''}`} />
                                 </button>
-                                <span className={`truncate text-[13px] ${isPinned ? 'font-bold text-amber-950 dark:text-amber-200' : 'font-semibold text-slate-800 dark:text-slate-200'}`}>
+                                <span className={`truncate text-xs md:text-[13px] ${isPinned ? 'font-bold text-amber-950 dark:text-amber-200' : 'font-semibold text-slate-800 dark:text-slate-200'}`}>
                                   {item.name}
                                 </span>
                               </div>
                             </td>
-                            <td className="text-center font-semibold text-slate-500 sticky left-[256px] z-10 bg-white dark:bg-slate-900 border-b border-r-[1.5px] border-slate-400/80 dark:border-slate-600 text-[11px] w-[52px] min-w-[52px] max-w-[52px]">
+                            <td className="text-center font-semibold text-slate-500 sticky left-[155px] md:left-[256px] z-10 bg-white dark:bg-slate-900 border-b border-r-[1.5px] border-slate-400/80 dark:border-slate-600 text-[11px] w-[42px] min-w-[42px] max-w-[42px] md:w-[52px] md:min-w-[52px] md:max-w-[52px]">
                               Ca
                             </td>
 
@@ -4811,10 +4811,10 @@ export const ReportsAnalyticsView: React.FC<ReportsAnalyticsViewProps> = ({
 
                       {/* Category Subtotal Row (Blue Highlighted Row matching Screenshots!) */}
                       <tr className="bg-sky-100 dark:bg-sky-950 font-extrabold text-slate-900 dark:text-slate-100">
-                        <td className="px-4 py-2.5 text-[13px] font-black text-blue-950 dark:text-blue-100 sticky left-0 z-10 bg-sky-100 dark:bg-sky-950 border-b border-r border-sky-300 dark:border-sky-800 w-[256px] min-w-[256px] max-w-[256px]">
+                        <td className="px-2.5 md:px-4 py-2.5 text-xs md:text-[13px] font-black text-blue-950 dark:text-blue-100 sticky left-0 z-10 bg-sky-100 dark:bg-sky-950 border-b border-r border-sky-300 dark:border-sky-800 w-[155px] min-w-[155px] max-w-[155px] md:w-[256px] md:min-w-[256px] md:max-w-[256px]">
                           Tổng số {group.categoryName}
                         </td>
-                        <td className="text-center text-[11px] text-blue-900 dark:text-blue-200 sticky left-[256px] z-10 bg-sky-100 dark:bg-sky-950 border-b border-r border-sky-300 dark:border-sky-800 w-[52px] min-w-[52px] max-w-[52px]">
+                        <td className="text-center text-[11px] text-blue-900 dark:text-blue-200 sticky left-[155px] md:left-[256px] z-10 bg-sky-100 dark:bg-sky-950 border-b border-r border-sky-300 dark:border-sky-800 w-[42px] min-w-[42px] max-w-[42px] md:w-[52px] md:min-w-[52px] md:max-w-[52px]">
                           Tổng
                         </td>
                         {daysList.map(day => {

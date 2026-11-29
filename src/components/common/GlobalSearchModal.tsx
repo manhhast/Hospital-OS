@@ -227,9 +227,9 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
   ];
 
   return (
-    <div className="fixed inset-0 z-50 flex items-start justify-center pt-12 md:pt-16 px-4 bg-slate-950/65 backdrop-blur-sm animate-fade-in">
+    <div className="fixed inset-0 z-50 flex items-start justify-center pt-4 sm:pt-12 md:pt-16 px-2.5 sm:px-4 bg-slate-950/65 backdrop-blur-sm animate-fade-in">
       <div 
-        className="w-full max-w-4xl bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-[#DFE7F0] dark:border-slate-800 overflow-hidden flex flex-col max-h-[85vh] animate-scale-up"
+        className="w-full max-w-4xl bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-[#DFE7F0] dark:border-slate-800 overflow-hidden flex flex-col max-h-[88dvh] animate-scale-up"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Search Input Bar */}
@@ -286,7 +286,7 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
         </div>
 
         {/* Main Content Area: Split View with Results on Left and Preview on Right */}
-        <div className="flex-1 flex flex-col md:flex-row overflow-hidden min-h-[350px]">
+        <div className="flex-1 flex flex-col md:flex-row overflow-hidden min-h-0 md:min-h-[350px]">
           {/* Left Column: Results or Suggestions */}
           <div 
             ref={resultListRef}

@@ -74,7 +74,7 @@ export const BreadcrumbBar: React.FC<BreadcrumbBarProps> = ({
   return (
     <nav
       aria-label="Điều hướng phân cấp HIS"
-      className="flex items-center justify-between gap-4 px-4 md:px-5 py-2 bg-white dark:bg-[#162033] border-b border-[#DFE7F0] dark:border-slate-700/80 text-xs shrink-0"
+      className="flex items-center justify-between gap-3 px-3 sm:px-4 md:px-5 py-1.5 sm:py-2 bg-white dark:bg-[#162033] border-b border-[#DFE7F0] dark:border-slate-700/80 text-[11px] sm:text-xs shrink-0"
     >
       <ol className="flex items-center gap-1.5 min-w-0 overflow-x-auto whitespace-nowrap">
         <li>

@@ -12,6 +12,8 @@ import { BreadcrumbBar } from './components/common/BreadcrumbBar';
 import { ToastContainer } from './components/common/ToastContainer';
 import { ConfirmModal } from './components/common/ConfirmModal';
 import { GlobalSearchModal } from './components/common/GlobalSearchModal';
+import { MobileBottomNav } from './components/pwa/MobileBottomNav';
+import { PWAInstallDialog } from './components/pwa/PWAInstallDialog';
 import { DashboardView } from './components/dashboard/DashboardView';
 import { TaskManagementView } from './components/tasks/TaskManagementView';
 import { DocumentManagementView } from './components/documents/DocumentManagementView';
@@ -59,6 +61,8 @@ export default function App() {
   });
 
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(false);
+  const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState<boolean>(false);
+  const [isPWAInstallOpen, setIsPWAInstallOpen] = useState<boolean>(false);
 
   // Global Search Modal State
   const [isGlobalSearchOpen, setIsGlobalSearchOpen] = useState<boolean>(false);
@@ -77,13 +81,22 @@ export default function App() {
     return () => mediaQuery.removeEventListener('change', handleChange);
   }, []);
 
-  // Update DOM class and save preference when theme changes
+  // Update DOM class and theme-color meta when theme changes
   useEffect(() => {
     if (isDarkMode) {
       document.documentElement.classList.add('dark');
     } else {
       document.documentElement.classList.remove('dark');
     }
+    const themeColor = isDarkMode ? '#0F172A' : '#1976D2';
+    let runtimeMeta = document.querySelector('meta[data-runtime-theme-color="true"]') as HTMLMetaElement | null;
+    if (!runtimeMeta) {
+      runtimeMeta = document.createElement('meta');
+      runtimeMeta.name = 'theme-color';
+      runtimeMeta.setAttribute('data-runtime-theme-color', 'true');
+      document.head.appendChild(runtimeMeta);
+    }
+    runtimeMeta.content = themeColor;
   }, [isDarkMode]);
 
   const handleThemeModeChange = (newMode: 'light' | 'dark' | 'system') => {
@@ -540,17 +553,20 @@ export default function App() {
   }
 
   return (
-    <div className="flex h-screen bg-[#F4F7FB] dark:bg-[#0F172A] text-[#263445] dark:text-slate-100 font-sans overflow-hidden transition-colors">
-      {/* Sidebar Navigation */}
+    <div className="flex min-h-dvh md:h-dvh bg-[#F4F7FB] dark:bg-[#0F172A] text-[#263445] dark:text-slate-100 font-sans md:overflow-hidden transition-colors">
+      {/* Sidebar Navigation (Desktop rail + Mobile slide-out drawer) */}
       <Sidebar
         activeModule={activeModule}
         onSelectModule={setActiveModule}
         collapsed={sidebarCollapsed}
         onToggleCollapse={() => setSidebarCollapsed(!sidebarCollapsed)}
+        mobileOpen={isMobileSidebarOpen}
+        onCloseMobile={() => setIsMobileSidebarOpen(false)}
+        onOpenInstallDialog={() => setIsPWAInstallOpen(true)}
       />
 
       {/* Main Content Area */}
-      <div className="flex-1 flex flex-col h-screen overflow-hidden min-w-0">
+      <div className="flex-1 flex flex-col min-h-dvh md:h-dvh md:overflow-hidden min-w-0">
         <Header
           onSearchChange={(q) => console.log("Search query:", q)}
           onOpenSearchModal={(query) => {
@@ -579,6 +595,8 @@ export default function App() {
           }}
           onQuickLock={handleQuickLock}
           onShowToast={showToast}
+          onOpenMobileMenu={() => setIsMobileSidebarOpen(true)}
+          onOpenInstallDialog={() => setIsPWAInstallOpen(true)}
         />
 
         {/* HIS Hierarchical Breadcrumb Bar */}
@@ -631,7 +649,7 @@ export default function App() {
           </div>
         )}
 
-        <main className="flex-1 overflow-y-auto p-3.5 md:p-4 custom-scrollbar">
+        <main className="flex-1 md:overflow-y-auto p-3 sm:p-3.5 md:p-4 pb-[calc(5.25rem+env(safe-area-inset-bottom))] md:pb-4 custom-scrollbar">
           {/* Top Enterprise Hospital Banner */}
           <div className="relative h-24 sm:h-28 rounded-xl overflow-hidden border border-[#DFE7F0] dark:border-slate-700/80 mb-4 bg-gradient-to-r from-[#0B2A4A] via-[#155A9C] to-[#1976D2] shadow-2xs">
             {!topBannerFailed && (
@@ -810,6 +828,20 @@ export default function App() {
         onClose={() => setIsGlobalSearchOpen(false)}
         onNavigate={handleNavigateWithSearch}
         initialQuery={globalSearchQuery}
+      />
+
+      {/* Compact Mobile Bottom Quick Navigation */}
+      <MobileBottomNav
+        activeModule={activeModule}
+        onSelectModule={setActiveModule}
+        onOpenMenu={() => setIsMobileSidebarOpen(true)}
+      />
+
+      {/* PWA Install Guidance / Native Prompt Dialog */}
+      <PWAInstallDialog
+        isOpen={isPWAInstallOpen}
+        onClose={() => setIsPWAInstallOpen(false)}
+        onShowToast={showToast}
       />
     </div>
   );

@@ -585,6 +585,9 @@ class PostgresSyncService {
     this.preferencesCache = {};
     this.saveSessionToken('');
     storageService.setAuthenticated(false);
+    void import('../utils/pwaUtils').then(({ clearProtectedRuntimeCaches }) =>
+      clearProtectedRuntimeCaches()
+    );
     if (this.state.configured) {
       this.setState({
         authenticated: false,

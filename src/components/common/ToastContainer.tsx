@@ -11,7 +11,7 @@ export const ToastContainer: React.FC<ToastContainerProps> = ({ toasts, onDismis
   if (toasts.length === 0) return null;
 
   return (
-    <div className="fixed bottom-5 right-5 z-50 flex flex-col space-y-2 max-w-md w-full pointer-events-none">
+    <div className="fixed bottom-[calc(4.5rem+env(safe-area-inset-bottom))] md:bottom-5 left-3 right-3 sm:left-auto sm:right-5 z-[70] flex flex-col space-y-2 sm:max-w-md sm:w-full pointer-events-none">
       {toasts.map((toast, idx) => {
         const isSuccess = toast.type === 'success';
         const isError = toast.type === 'error';
