@@ -57,12 +57,36 @@ function chrome109CssCompat(): Plugin {
   };
 }
 
+function devManifestPlugin(): Plugin {
+  return {
+    name: 'cls-dev-manifest',
+    apply: 'serve',
+    transformIndexHtml(html) {
+      if (html.includes('rel="manifest"')) return html;
+      return html.replace('</head>', '  <link rel="manifest" href="/manifest.webmanifest" />\n  </head>');
+    },
+    configureServer(server) {
+      server.middlewares.use((req, res, next) => {
+        const cleanUrl = (req.url || '').split('?')[0];
+        if (cleanUrl === '/manifest.webmanifest') {
+          res.statusCode = 200;
+          res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+          res.end(JSON.stringify(PWA_MANIFEST));
+          return;
+        }
+        next();
+      });
+    },
+  };
+}
+
 export default defineConfig(() => {
   return {
     plugins: [
       react(),
       tailwindcss(),
       chrome109CssCompat(),
+      devManifestPlugin(),
       VitePWA({
         registerType: 'autoUpdate',
         includeAssets: [
@@ -114,9 +138,7 @@ export default defineConfig(() => {
           ],
         },
         devOptions: {
-          enabled: true,
-          type: 'module',
-          navigateFallback: 'index.html',
+          enabled: false,
         },
       }),
     ],
