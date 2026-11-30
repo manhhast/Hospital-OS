@@ -3,10 +3,14 @@ import { describe, it } from 'node:test';
 import { telegramManager } from '../server/telegramBot';
 
 describe('Telegram Menu Commands', () => {
-  it('excludes /hoi from the Telegram slash menu and only registers direct commands', () => {
-    const cmds = telegramManager.getBotMenuCommands().map((c) => c.command);
+  it('excludes /hoi from the Telegram slash menu and keeps descriptions concise for mobile', () => {
+    const menu = telegramManager.getBotMenuCommands();
+    const cmds = menu.map((c) => c.command);
     assert.equal(cmds.includes('hoi'), false);
     assert.deepEqual(cmds, ['giaoban', 'tomtat', 'nho', 'help']);
+    for (const item of menu) {
+      assert.ok(item.description.length <= 32, `Description too long for mobile 1-line display: ${item.description}`);
+    }
   });
 
   it('does not attach force_reply on /nho and clears keyboard on bare /hoi', async () => {

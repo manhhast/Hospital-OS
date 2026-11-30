@@ -287,6 +287,10 @@ class TelegramAssistantManager {
       this.lastError = undefined;
     }
 
+    if (nextEnabled && effectiveToken && (tokenChanged || enabledChanged || forceTakeover)) {
+      void this.syncBotMenuCommands(effectiveToken);
+    }
+
     if (!this.enabled) {
       this.stopPolling();
       this.conflictDetected = false;
@@ -534,11 +538,26 @@ class TelegramAssistantManager {
 
   public getBotMenuCommands() {
     return [
-      { command: "giaoban", description: "Giao ban đầy đủ chi tiết & đánh giá toàn diện" },
-      { command: "tomtat", description: "Số liệu kỹ thuật kèm công việc & người nghỉ vắn tắt" },
-      { command: "nho", description: "Dạy Trợ lý ghi nhớ quy ước mới" },
-      { command: "help", description: "Xem hướng dẫn sử dụng trợ lý" },
+      { command: "giaoban", description: "Báo cáo giao ban đầy đủ" },
+      { command: "tomtat", description: "Tóm tắt số liệu & lịch nghỉ" },
+      { command: "nho", description: "Dạy Trợ lý ghi nhớ quy ước" },
+      { command: "help", description: "Xem hướng dẫn sử dụng" },
     ];
+  }
+
+  private async syncBotMenuCommands(token: string) {
+    const commands = this.getBotMenuCommands();
+    await Promise.allSettled([
+      this.telegramApiCall(token, "deleteMyCommands", {
+        scope: { type: "all_private_chats" },
+      }),
+      this.telegramApiCall(token, "deleteMyCommands", {
+        scope: { type: "all_group_chats" },
+      }),
+    ]);
+    await this.telegramApiCall(token, "setMyCommands", {
+      commands,
+    });
   }
 
   private getPendingKey(chatId: string | number, senderId?: string | number): string {
@@ -605,9 +624,7 @@ class TelegramAssistantManager {
     this.botFirstName = me.first_name;
     this.lastError = undefined;
 
-    await this.telegramApiCall(token, "setMyCommands", {
-      commands: this.getBotMenuCommands(),
-    }).catch(() => {});
+    await this.syncBotMenuCommands(token).catch(() => {});
 
     let messageSent = false;
     const targetChatId = (testChatId || this.defaultChatId || "").trim();
@@ -1634,9 +1651,7 @@ class TelegramAssistantManager {
         this.botUsername = me.username;
         this.botFirstName = me.first_name;
 
-        await this.telegramApiCall(tokenSnapshot, "setMyCommands", {
-          commands: this.getBotMenuCommands(),
-        }).catch(() => {});
+        await this.syncBotMenuCommands(tokenSnapshot).catch(() => {});
         if (myGen !== this.pollLoopGeneration) return;
 
         const webhookInfo = await this.telegramApiCall(tokenSnapshot, "getWebhookInfo").catch(() => null);

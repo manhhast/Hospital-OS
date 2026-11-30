@@ -39,10 +39,10 @@ interface DetectedTelegramChat {
   lastSeenAt: string;
 }
 
-const BOTFATHER_COMMANDS_TEMPLATE = `giaoban - Giao ban đầy đủ chi tiết & đánh giá toàn diện
-tomtat - Số liệu kỹ thuật kèm công việc & người nghỉ vắn tắt
-nho - Dạy Trợ lý ghi nhớ quy ước mới
-help - Xem hướng dẫn sử dụng trợ lý`;
+const BOTFATHER_COMMANDS_TEMPLATE = `giaoban - Báo cáo giao ban đầy đủ
+tomtat - Tóm tắt số liệu & lịch nghỉ
+nho - Dạy Trợ lý ghi nhớ quy ước
+help - Xem hướng dẫn sử dụng`;
 
 export const TelegramSettingsView: React.FC<TelegramSettingsViewProps> = ({ onShowToast }) => {
   const [settings, setSettings] = useState<AppSettings>(() => storageService.getSettings());
