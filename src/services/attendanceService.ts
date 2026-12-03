@@ -37,14 +37,9 @@ export interface BatchSaveResponse {
 }
 
 function buildAttendanceHeaders(extra?: Record<string, string>): Record<string, string> {
-  const user = storageService.getCurrentUser();
   return {
     'Content-Type': 'application/json',
     ...postgresSyncService.getAuthHeaders(extra),
-    ...(user?.id ? { 'X-CLS-Actor-Id': user.id } : {}),
-    ...(user?.name ? { 'X-CLS-Actor-Name': encodeURIComponent(user.name) } : {}),
-    ...(user?.role ? { 'X-CLS-Actor-Role': user.role } : {}),
-    ...(user?.managementLevel ? { 'X-CLS-Actor-Level': user.managementLevel } : {}),
   };
 }
 

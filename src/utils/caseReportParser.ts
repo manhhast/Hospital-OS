@@ -1,5 +1,6 @@
 import type { ArchivedCaseReportItem } from '../services/reportArchiveService';
 import { parseCsvRows } from './csvParser';
+import { isValidSpreadsheetId } from './safeUrl';
 
 export function getMonthNumber(monthStr: string): number {
   const match = String(monthStr || '').match(/(\d{1,2})/);
@@ -23,8 +24,8 @@ export function resolveSpreadsheetId(urlOrId?: string): string | null {
   const raw = String(urlOrId || '').trim();
   if (!raw) return null;
   const urlMatch = raw.match(/\/d\/([a-zA-Z0-9-_]+)/);
-  if (urlMatch && urlMatch[1]) return urlMatch[1];
-  if (/^[a-zA-Z0-9-_]{20,}$/.test(raw)) return raw;
+  if (urlMatch && urlMatch[1] && isValidSpreadsheetId(urlMatch[1])) return urlMatch[1];
+  if (isValidSpreadsheetId(raw)) return raw;
   return null;
 }
 
@@ -267,7 +268,11 @@ export async function fetchRawTabCsv(
   tabName: string,
   timeoutMs = 10000
 ): Promise<string | null> {
-  const csvUrl = `https://docs.google.com/spreadsheets/d/${spreadsheetId}/gviz/tq?tqx=out:csv&sheet=${encodeURIComponent(tabName)}`;
+  const cleanId = String(spreadsheetId || '').trim();
+  if (!isValidSpreadsheetId(cleanId)) {
+    return null;
+  }
+  const csvUrl = `https://docs.google.com/spreadsheets/d/${cleanId}/gviz/tq?tqx=out:csv&sheet=${encodeURIComponent(tabName)}`;
 
   for (let attempt = 0; attempt < 2; attempt++) {
     const controller = new AbortController();

@@ -13,6 +13,7 @@ import { storageService } from '../../services/storageService';
 import { getCachedFileUrl } from '../../services/fileStorageCache';
 import { googleDriveService, isValidGoogleDriveId } from '../../services/googleDriveService';
 import { postgresSyncService } from '../../services/postgresSyncService';
+import { sanitizeExternalUrl } from '../../utils/safeUrl';
 
 interface DocumentPreviewModalProps {
   doc: DocumentItem | null;
@@ -105,7 +106,11 @@ const DocumentPreviewModalContent: React.FC<DocumentPreviewModalContentProps> = 
     ? `https://drive.google.com/file/d/${doc.driveFileId}/preview`
     : null;
   const driveFileUrl = googleDriveService.getViewUrl(doc);
-  const mediaSrcUrl = realFileUrl || (hasRealDriveId ? googleDriveService.getPublicDownloadUrl(doc) : doc.driveUrl);
+  const mediaSrcUrl =
+    realFileUrl ||
+    (hasRealDriveId
+      ? googleDriveService.getPublicDownloadUrl(doc)
+      : sanitizeExternalUrl(doc.driveUrl, { fallback: '' }) || undefined);
 
   const formatFileSize = (bytes: number): string => {
     if (!bytes) return '0 B';

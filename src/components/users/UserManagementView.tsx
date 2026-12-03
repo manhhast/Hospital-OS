@@ -41,7 +41,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({ onShowTo
 
   const [showAddModal, setShowAddModal] = useState(false);
   const [resetModalUser, setResetModalUser] = useState<User | null>(null);
-  const [newAdminPassword, setNewAdminPassword] = useState('123456');
+  const [newAdminPassword, setNewAdminPassword] = useState('');
   const [isResettingPassword, setIsResettingPassword] = useState(false);
 
   // Edit RBAC modal state
@@ -64,8 +64,16 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({ onShowTo
     department: departments[0]?.name || 'Chẩn đoán hình ảnh',
     room: '',
     telegramChatId: '',
-    phone: ''
+    phone: '',
+    initialPassword: ''
   });
+
+  const generateRandomTempPassword = (): string => {
+    const charset = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789!@#$';
+    const bytes = new Uint8Array(10);
+    window.crypto.getRandomValues(bytes);
+    return Array.from(bytes, (b) => charset[b % charset.length]).join('');
+  };
 
   useEffect(() => {
     const reload = () => {
@@ -139,7 +147,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({ onShowTo
         if (res.success) {
           onShowToast('Thành công', res.message, 'success');
           setResetModalUser(null);
-          setNewAdminPassword('123456');
+          setNewAdminPassword('');
         } else {
           onShowToast('Lỗi', res.message, 'error');
         }
@@ -163,6 +171,10 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({ onShowTo
       onShowToast('Lỗi', 'Vui lòng nhập họ tên và email người dùng.', 'error');
       return;
     }
+    if (newUser.initialPassword.trim() && newUser.initialPassword.trim().length < 6) {
+      onShowToast('Lỗi', 'Mật khẩu khởi tạo phải có ít nhất 6 ký tự (hoặc để trống).', 'error');
+      return;
+    }
 
     const tier = actorAccess.isSystemAdmin
       ? newUser.managementLevel
@@ -182,6 +194,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({ onShowTo
       telegramChatId: newUser.telegramChatId.trim() || undefined,
       phone: newUser.phone.trim() || undefined,
       status: 'Active',
+      ...(newUser.initialPassword.trim() ? { password: newUser.initialPassword.trim() } : {}),
       managementLevel: tier,
       managedDepartments: tier === 'section_head' && newUser.department ? [newUser.department] : undefined,
       managedRooms: tier === 'room_head' && newUser.room ? [newUser.room] : undefined,
@@ -199,7 +212,8 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({ onShowTo
       department: departments[0]?.name || 'Chẩn đoán hình ảnh',
       room: '',
       telegramChatId: '',
-      phone: ''
+      phone: '',
+      initialPassword: ''
     });
   };
 
@@ -618,7 +632,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({ onShowTo
                           disabled={isTargetLockedForActor}
                           onClick={() => {
                             setResetModalUser(u);
-                            setNewAdminPassword('123456');
+                            setNewAdminPassword('');
                           }}
                           className={`inline-flex items-center space-x-1 px-2.5 py-1.5 text-xs font-semibold rounded-lg transition-colors ${
                             isTargetLockedForActor
@@ -1020,6 +1034,26 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({ onShowTo
                 </div>
               </div>
 
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="font-semibold text-slate-700 dark:text-slate-200">Mật khẩu khởi tạo (tùy chọn, ≥ 6 ký tự)</label>
+                  <button
+                    type="button"
+                    onClick={() => setNewUser({ ...newUser, initialPassword: generateRandomTempPassword() })}
+                    className="text-[11px] font-semibold text-[#1976D2] hover:underline cursor-pointer"
+                  >
+                    Tạo mật khẩu ngẫu nhiên
+                  </button>
+                </div>
+                <input
+                  type="text"
+                  placeholder="Để trống nếu chưa cấp ngay, hoặc nhập / tạo ngẫu nhiên"
+                  value={newUser.initialPassword}
+                  onChange={(e) => setNewUser({ ...newUser, initialPassword: e.target.value })}
+                  className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl font-mono"
+                />
+              </div>
+
               <div className="flex items-center justify-end space-x-3 pt-3 border-t border-[#DFE7F0] dark:border-slate-800">
                 <button
                   type="button"
@@ -1065,18 +1099,29 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({ onShowTo
               </div>
 
               <div>
-                <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">
-                  Mật khẩu mới cho tài khoản *
-                </label>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block font-semibold text-slate-700 dark:text-slate-200">
+                    Mật khẩu mới cho tài khoản *
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => setNewAdminPassword(generateRandomTempPassword())}
+                    className="text-[11px] font-semibold text-[#1976D2] hover:underline cursor-pointer"
+                  >
+                    Tạo mật khẩu ngẫu nhiên
+                  </button>
+                </div>
                 <input
                   type="text"
                   required
+                  minLength={6}
+                  placeholder="Nhập mật khẩu mới (tối thiểu 6 ký tự)"
                   value={newAdminPassword}
                   onChange={(e) => setNewAdminPassword(e.target.value)}
                   className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl font-mono text-sm"
                 />
                 <p className="text-[11px] text-slate-400 mt-1">
-                  Khuyến nghị mật khẩu mặc định khởi tạo: <span className="font-mono text-blue-600 font-bold">123456</span>
+                  Sau khi lưu, hãy sao chép mật khẩu mới này và gửi riêng cho cán bộ sử dụng.
                 </p>
               </div>
 

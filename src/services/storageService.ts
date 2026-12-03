@@ -567,7 +567,7 @@ class HospitalStorageService {
           String(u?.id || '') === seed.id &&
           String(u?.name || '') === seed.name &&
           String(u?.email || '') === seed.email &&
-          String(u?.password || '') === String(seed.password || 'admin') &&
+          !String(u?.password || '').trim() &&
           String(u?.telegramChatId || '') === ''
         );
       }
@@ -2081,6 +2081,43 @@ class HospitalStorageService {
     this.notify();
   }
 
+  public needsInitialLocalAdminSetup(): boolean {
+    if (this.serverModeEnabled) return false;
+    const users = this.getUsers();
+    const admin = users.find((u) => u.id === 'USR-ADMIN' || u.role === 'Admin');
+    if (!admin) return users.length === 0;
+    return !String(admin.password || '').trim();
+  }
+
+  public setupInitialLocalAdmin(newPassword: string): { success: boolean; message: string; user?: User } {
+    if (this.serverModeEnabled) {
+      return { success: false, message: 'Chế độ PostgreSQL sử dụng thiết lập trên máy chủ.' };
+    }
+    const clean = String(newPassword || '');
+    if (clean.length < 6 || clean.length > 128) {
+      return { success: false, message: 'Mật khẩu phải từ 6 đến 128 ký tự.' };
+    }
+    const users = this.getUsers();
+    const adminIdx = users.findIndex((u) => u.id === 'USR-ADMIN' || u.role === 'Admin');
+    if (adminIdx >= 0 && String(users[adminIdx].password || '').trim()) {
+      return { success: false, message: 'Tài khoản Quản trị viên đã được thiết lập mật khẩu.' };
+    }
+    const updatedAdmin: User =
+      adminIdx >= 0
+        ? { ...users[adminIdx], password: clean, resetRequested: false, resetRequestNote: undefined }
+        : { ...initialUsers[0], password: clean };
+    if (adminIdx >= 0) {
+      users[adminIdx] = updatedAdmin;
+    } else {
+      users.unshift(updatedAdmin);
+    }
+    this.writeBucketRaw(STORAGE_KEYS.USERS, JSON.stringify(users));
+    this.setCurrentUser(updatedAdmin);
+    this.setAuthenticated(true);
+    this.logAudit('SETUP_INITIAL_ADMIN', 'User', undefined, { userId: updatedAdmin.id, name: updatedAdmin.name });
+    return { success: true, message: 'Đã khởi tạo mật khẩu Quản trị viên và đăng nhập thành công!', user: updatedAdmin };
+  }
+
   public login(email: string, password: string): { success: boolean; message: string; user?: User } {
     const users = this.getUsers();
     const user = users.find(u => u.email.toLowerCase() === email.toLowerCase().trim());
@@ -2093,7 +2130,10 @@ class HospitalStorageService {
       return { success: false, message: 'Tài khoản nhân viên đã nghỉ việc hoặc ngừng hoạt động.' };
     }
 
-    const validPassword = user.password || '123456';
+    const validPassword = String(user.password || '');
+    if (!validPassword) {
+      return { success: false, message: 'Tài khoản chưa được thiết lập mật khẩu. Vui lòng liên hệ Quản trị viên.' };
+    }
     if (password !== validPassword) {
       return { success: false, message: 'Mật khẩu không chính xác' };
     }
@@ -2116,9 +2156,12 @@ class HospitalStorageService {
       return { success: false, message: 'Tài khoản nhân viên đã nghỉ việc hoặc ngừng hoạt động.' };
     }
 
-    const validPassword = user.password || '123456';
+    const validPassword = String(user.password || '');
+    if (!validPassword) {
+      return { success: false, message: 'Tài khoản chưa được thiết lập mật khẩu. Vui lòng liên hệ Quản trị viên.' };
+    }
     if (password !== validPassword) {
-      return { success: false, message: 'Mật khẩu không chính xác! (Mật khẩu mặc định: 123456)' };
+      return { success: false, message: 'Mật khẩu không chính xác.' };
     }
 
     this.setCurrentUser(user);
@@ -2139,8 +2182,8 @@ class HospitalStorageService {
       return { success: false, message: 'Không tìm thấy người dùng' };
     }
 
-    const currentPass = users[idx].password || '123456';
-    if (oldPassword !== currentPass) {
+    const currentPass = String(users[idx].password || '');
+    if (!currentPass || oldPassword !== currentPass) {
       return { success: false, message: 'Mật khẩu hiện tại không đúng' };
     }
 
@@ -2231,7 +2274,6 @@ class HospitalStorageService {
               phone: s.phone,
               avatar: s.avatar || 'https://images.unsplash.com/photo-1612349317150-e413f6a5b16d?w=150&auto=format&fit=crop&q=80',
               status: isInactive ? 'Inactive' : 'Active',
-              password: '123456',
               managementLevel: s.managementLevel,
               managedDepartments: s.managedDepartments,
               managedRooms: s.managedRooms,

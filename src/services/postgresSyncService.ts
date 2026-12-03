@@ -87,6 +87,7 @@ export interface PostgresSyncState {
   serverBucketCount: number;
   serverReportArchiveCount: number;
   publicStaffDirectory: PublicStaffDirectoryItem[];
+  requiresInitialSetup: boolean;
   sessionUserId: string | null;
   sessionUserName: string | null;
   sessionUserRole: string | null;
@@ -170,6 +171,7 @@ class PostgresSyncService {
     serverBucketCount: 0,
     serverReportArchiveCount: 0,
     publicStaffDirectory: [],
+    requiresInitialSetup: false,
     sessionUserId: null,
     sessionUserName: null,
     sessionUserRole: null,
@@ -434,6 +436,7 @@ class PostgresSyncService {
           driver: 'none',
           status: 'unconfigured',
           publicStaffDirectory: [],
+          requiresInitialSetup: false,
           sessionUserId: null,
           sessionUserName: null,
           sessionUserRole: null,
@@ -448,6 +451,7 @@ class PostgresSyncService {
       const directory: PublicStaffDirectoryItem[] = Array.isArray(dirData?.staff)
         ? dirData.staff
         : [];
+      const requiresInitialSetup = Boolean(dirData?.requiresInitialSetup);
 
       if (!parsed.connected) {
         this.setState({
@@ -459,6 +463,7 @@ class PostgresSyncService {
           serverBucketCount: parsed.bucketCount,
           serverReportArchiveCount: parsed.reportArchiveCount,
           publicStaffDirectory: directory,
+          requiresInitialSetup: false,
           errorMessage: parsed.errorMessage || 'Không thể kết nối tới PostgreSQL.'
         });
         return this.state;
@@ -501,6 +506,7 @@ class PostgresSyncService {
           serverBucketCount: parsed.bucketCount,
           serverReportArchiveCount: parsed.reportArchiveCount,
           publicStaffDirectory: directory,
+          requiresInitialSetup,
           sessionUserId: null,
           sessionUserName: null,
           sessionUserRole: null,
@@ -613,7 +619,79 @@ class PostgresSyncService {
     }
   }
 
+  public async setupInitialAdmin(
+    password: string
+  ): Promise<{ success: boolean; message: string; user?: User }> {
+    if (!this.state.configured) {
+      return storageService.setupInitialLocalAdmin(password);
+    }
+
+    try {
+      const res = await fetch('/api/auth/setup-initial-admin', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'CLSWorkHub'
+        },
+        credentials: 'include',
+        body: JSON.stringify({ password })
+      });
+      const json = await res.json();
+
+      if (!res.ok || !json?.success || !json?.token) {
+        return {
+          success: false,
+          message: json?.error || 'Không thể thiết lập mật khẩu Quản trị viên ban đầu.'
+        };
+      }
+
+      this.saveSessionToken(json.token);
+      this.activateStorageHooks();
+      this.setState({
+        authenticated: true,
+        connected: true,
+        requiresInitialSetup: false,
+        status: 'syncing',
+        sessionUserId: json.user?.id || 'USR-ADMIN',
+        sessionUserName: json.user?.name || 'Quản trị Hệ thống',
+        sessionUserRole: json.user?.role || 'Admin',
+        errorMessage: null
+      });
+
+      await this.hydrateInitialFromServer(json.user?.id || 'USR-ADMIN');
+      this.startPolling();
+
+      const allUsers = storageService.getUsers();
+      const matched =
+        allUsers.find((u) => u.id === (json.user?.id || 'USR-ADMIN')) ||
+        ({
+          id: json.user?.id || 'USR-ADMIN',
+          name: json.user?.name || 'Quản trị Hệ thống',
+          email: 'admin@hospital.vn',
+          role: 'Admin',
+          department: json.user?.department || 'Bộ phận CNTT & Quản trị Hệ thống',
+          title: json.user?.title || 'Quản trị ứng dụng',
+          avatar: json.user?.avatar || ''
+        } as User);
+
+      storageService.setCurrentUser(matched);
+      storageService.setAuthenticated(true);
+
+      return {
+        success: true,
+        message: 'Đã thiết lập mật khẩu Quản trị viên và đăng nhập thành công!',
+        user: matched
+      };
+    } catch (err) {
+      return {
+        success: false,
+        message: err instanceof Error ? err.message : 'Lỗi kết nối máy chủ PostgreSQL.'
+      };
+    }
+  }
+
   public async logout(): Promise<void> {
+    const logoutHeaders = this.authHeaders();
     this.stopPolling();
     this.clearPendingTimers();
     this.revokeCachedBlobUrls();
@@ -634,7 +712,7 @@ class PostgresSyncService {
       try {
         await fetch('/api/auth/logout', {
           method: 'POST',
-          headers: { 'X-Requested-With': 'CLSWorkHub' },
+          headers: logoutHeaders,
           credentials: 'include'
         });
       } catch {
@@ -657,7 +735,10 @@ class PostgresSyncService {
       });
       const json = await res.json();
       if (Array.isArray(json?.staff)) {
-        this.setState({ publicStaffDirectory: json.staff });
+        this.setState({
+          publicStaffDirectory: json.staff,
+          requiresInitialSetup: Boolean(json?.requiresInitialSetup)
+        });
       }
     } catch {
       // ignore
@@ -1835,6 +1916,9 @@ class PostgresSyncService {
       const json = await res.json();
       if (!res.ok || !json?.success) {
         return { success: false, message: json?.error || 'Không thể đổi mật khẩu.' };
+      }
+      if (typeof json.token === 'string' && json.token) {
+        this.saveSessionToken(json.token);
       }
       if (json.updatedAtMs) {
         this.bucketVersions.users = Number(json.updatedAtMs);

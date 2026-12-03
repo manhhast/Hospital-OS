@@ -12,6 +12,7 @@ import {
 } from 'recharts';
 import { storageService } from '../../services/storageService';
 import { exportObjectsToXlsxFile } from '../../utils/excelWorkbook';
+import { sanitizeExternalUrl } from '../../utils/safeUrl';
 import { PinnedIndicatorsPanel } from './PinnedIndicatorsPanel';
 import { ContextualBenchmarkingModal } from './ContextualBenchmarkingModal';
 import { FastPinManagerModal } from './FastPinManagerModal';
@@ -4034,7 +4035,7 @@ export const ReportsAnalyticsView: React.FC<ReportsAnalyticsViewProps> = ({
 
                     {resolveSpreadsheetId(effectiveSheetUrl) ? (
                       <a
-                        href={effectiveSheetUrl}
+                        href={sanitizeExternalUrl(effectiveSheetUrl, { allowInternalFiles: false, fallback: '#' })}
                         target="_blank"
                         rel="noopener noreferrer"
                         className="px-2 py-0.5 bg-emerald-50 dark:bg-emerald-950/60 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 border border-emerald-300 dark:border-emerald-700 rounded-lg text-[11px] font-bold text-emerald-700 dark:text-emerald-300 inline-flex items-center gap-1 cursor-pointer transition-all group whitespace-nowrap"

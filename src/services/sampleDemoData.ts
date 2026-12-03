@@ -17,7 +17,6 @@ export const initialUsers: User[] = [
     telegramChatId: '987654321',
     phone: '0903123456',
     status: 'Active',
-    password: '123456',
     room: 'Phòng Trưởng Khoa - Tầng 2 Khoa CLS'
   },
   {
@@ -31,7 +30,6 @@ export const initialUsers: User[] = [
     telegramChatId: '876543210',
     phone: '0908765432',
     status: 'Active',
-    password: '123456',
     room: 'Phòng Đọc Phim MSCT/MRI - Tầng 1'
   },
   {
@@ -45,7 +43,6 @@ export const initialUsers: User[] = [
     telegramChatId: '765432109',
     phone: '0912345678',
     status: 'Active',
-    password: '123456',
     room: 'Phòng Hành chính Khoa - Tầng 2'
   },
   {
@@ -59,7 +56,6 @@ export const initialUsers: User[] = [
     telegramChatId: '654321098',
     phone: '0934567890',
     status: 'Active',
-    password: '123456',
     room: 'Phòng LAB Xét nghiệm - Tầng 2'
   },
   {
@@ -73,7 +69,6 @@ export const initialUsers: User[] = [
     telegramChatId: '543210987',
     phone: '0945678901',
     status: 'Active',
-    password: '123456',
     room: 'Phòng Siêu âm Màu 3D - Tầng 1'
   },
   {
@@ -87,7 +82,6 @@ export const initialUsers: User[] = [
     telegramChatId: '432109876',
     phone: '0956789012',
     status: 'Active',
-    password: '123456',
     room: 'Quầy Trả Kết quả CLS - Tầng 1'
   }
 ];

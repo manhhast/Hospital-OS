@@ -12,6 +12,7 @@ import {
   MedicalCertificate, DepartmentUnit, ParaclinicalRoom, User, ManagementTier, UserPermissionOverrides
 } from '../../types/hospital';
 import { formatDateVN, toInputDateFormat, normalizeFlexibleDateVN, normalizeVietnamesePhone } from '../../utils/dateUtils';
+import { sanitizeExternalUrl, sanitizePhoneHref } from '../../utils/safeUrl';
 import { LeaveCalendarTab } from './LeaveCalendarTab';
 import { SearchableCombobox, ComboboxOption } from '../common/SearchableCombobox';
 import { formatUniqueUnitLabel } from '../../utils/roomDisplay';
@@ -4022,7 +4023,7 @@ export const StaffManagementView: React.FC = () => {
                           </span>
                           <strong className="text-slate-900 dark:text-slate-100 font-mono">
                             {selectedDetailStaff.phone ? (
-                              <a href={`tel:${selectedDetailStaff.phone}`} className="hover:text-blue-600 underline">
+                              <a href={sanitizePhoneHref(selectedDetailStaff.phone)} className="hover:text-blue-600 underline">
                                 {normalizeVietnamesePhone(selectedDetailStaff.phone)}
                               </a>
                             ) : '---'}
@@ -4789,11 +4790,11 @@ export const StaffManagementView: React.FC = () => {
                               <span>Hạn dùng: <strong>{cert.expiryDate ? formatDateVN(cert.expiryDate) : 'Vô thời hạn'}</strong></span>
                             </div>
                           </div>
-                          {cert.fileUrl && (
+                          {sanitizeExternalUrl(cert.fileUrl, { fallback: '' }) && (
                             <a
-                              href={cert.fileUrl}
+                              href={sanitizeExternalUrl(cert.fileUrl, { fallback: '#' })}
                               target="_blank"
-                              rel="noreferrer"
+                              rel="noopener noreferrer"
                               className="px-2.5 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-semibold text-indigo-600 hover:text-indigo-700 flex items-center gap-1 shrink-0"
                             >
                               <FileText className="w-3.5 h-3.5" />

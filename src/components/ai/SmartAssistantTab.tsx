@@ -30,6 +30,7 @@ import { buildLiveHospitalContext, LiveHospitalContextSnapshot } from '../../ser
 import { storageService } from '../../services/storageService';
 import { REPORT_ARCHIVE_UPDATED_EVENT } from '../../services/reportArchiveService';
 import { MarkdownContent } from '../common/MarkdownContent';
+import { sanitizeExternalUrl } from '../../utils/safeUrl';
 
 interface SmartAssistantTabProps {
   onShowToast?: (title: string, message: string, type?: 'success' | 'error' | 'warning' | 'info') => void;
@@ -715,18 +716,24 @@ export const SmartAssistantTab: React.FC<SmartAssistantTabProps> = ({
                         Nguồn Tham Khảo Internet
                       </div>
                       <div className="flex flex-wrap gap-1.5">
-                        {msg.webSources.map((src, wIdx) => (
-                          <a
-                            key={wIdx}
-                            href={src.uri}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-50 dark:bg-emerald-950/50 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 border border-emerald-200 dark:border-emerald-800 text-[11px] font-semibold text-emerald-800 dark:text-emerald-200 transition max-w-xs truncate"
-                          >
-                            <span className="truncate">{src.title}</span>
-                            <ExternalLink className="w-3 h-3 shrink-0" />
-                          </a>
-                        ))}
+                        {msg.webSources
+                          .map((src) => ({
+                            ...src,
+                            safeUri: sanitizeExternalUrl(src.uri, { allowInternalFiles: false, fallback: '' }),
+                          }))
+                          .filter((src) => Boolean(src.safeUri))
+                          .map((src, wIdx) => (
+                            <a
+                              key={wIdx}
+                              href={src.safeUri}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-50 dark:bg-emerald-950/50 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 border border-emerald-200 dark:border-emerald-800 text-[11px] font-semibold text-emerald-800 dark:text-emerald-200 transition max-w-xs truncate"
+                            >
+                              <span className="truncate">{src.title}</span>
+                              <ExternalLink className="w-3 h-3 shrink-0" />
+                            </a>
+                          ))}
                       </div>
                     </div>
                   )}

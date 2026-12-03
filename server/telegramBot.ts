@@ -1817,4 +1817,36 @@ class TelegramAssistantManager {
   }
 }
 
+export function verifyTelegramWebhookRequest(params: {
+  configuredSecret?: string;
+  providedHeader?: string;
+}): { valid: true } | { valid: false; status: number; error: string } {
+  const expectedSecret = (params.configuredSecret || "").trim();
+  if (!expectedSecret) {
+    return {
+      valid: false,
+      status: 503,
+      error: "Webhook is disabled because TELEGRAM_WEBHOOK_SECRET is not configured",
+    };
+  }
+  const provided = (params.providedHeader || "").trim();
+  if (!provided) {
+    return {
+      valid: false,
+      status: 401,
+      error: "Missing webhook secret",
+    };
+  }
+  const expectedDigest = crypto.createHash("sha256").update(expectedSecret, "utf8").digest();
+  const providedDigest = crypto.createHash("sha256").update(provided, "utf8").digest();
+  if (!crypto.timingSafeEqual(expectedDigest, providedDigest)) {
+    return {
+      valid: false,
+      status: 401,
+      error: "Invalid webhook secret",
+    };
+  }
+  return { valid: true };
+}
+
 export const telegramManager = new TelegramAssistantManager();

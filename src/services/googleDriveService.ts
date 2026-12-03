@@ -12,6 +12,7 @@ import oauthAppletConfig from '../../firebase-applet-config.json';
 import type { DocumentItem } from '../types/hospital';
 import { getCachedFileUrl } from './fileStorageCache';
 import { postgresSyncService } from './postgresSyncService';
+import { sanitizeExternalUrl } from '../utils/safeUrl';
 
 const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive';
 const PLACEHOLDER_FOLDER_ID = '1CLSWorkHub_MainFolder_GoogleDrive_ID';
@@ -583,10 +584,10 @@ class GoogleDriveService {
   public getViewUrl(doc: DocumentItem): string {
     if (isValidGoogleDriveId(doc.driveFileId)) {
       return doc.driveUrl && doc.driveUrl.startsWith('https://drive.google.com')
-        ? doc.driveUrl
+        ? sanitizeExternalUrl(doc.driveUrl, { fallback: `https://drive.google.com/file/d/${doc.driveFileId}/view` })
         : `https://drive.google.com/file/d/${doc.driveFileId}/view`;
     }
-    return doc.driveUrl || '#';
+    return sanitizeExternalUrl(doc.driveUrl, { fallback: '#' });
   }
 
   /**
@@ -598,7 +599,7 @@ class GoogleDriveService {
     if (isValidGoogleDriveId(doc.driveFileId)) {
       return `https://drive.google.com/uc?export=download&id=${doc.driveFileId}`;
     }
-    return doc.driveUrl || '';
+    return sanitizeExternalUrl(doc.driveUrl, { fallback: '' });
   }
 
   /**

@@ -34,6 +34,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   const [isDropdownOpen, setIsDropdownOpen] = useState<boolean>(false);
 
   const [password, setPassword] = useState('');
+  const [setupPassword, setSetupPassword] = useState('');
+  const [setupConfirm, setSetupConfirm] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [showHelpTip, setShowHelpTip] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
@@ -175,6 +177,46 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
           const msg = res.message || 'Thông tin đăng nhập không chính xác.';
           setErrorMsg(msg);
           onShowToast('Đăng nhập thất bại', msg, 'error');
+        }
+      } finally {
+        setLoading(false);
+      }
+    })();
+  };
+
+  const needsInitialSetup = pgState.configured
+    ? pgState.connected && pgState.requiresInitialSetup
+    : storageService.needsInitialLocalAdminSetup();
+
+  const handleInitialSetup = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (setupPassword.length < 6 || setupPassword.length > 128) {
+      const msg = 'Mật khẩu Quản trị viên phải từ 6 đến 128 ký tự.';
+      setErrorMsg(msg);
+      onShowToast('Mật khẩu chưa đạt yêu cầu', msg, 'warning');
+      return;
+    }
+    if (setupPassword !== setupConfirm) {
+      const msg = 'Xác nhận mật khẩu chưa khớp.';
+      setErrorMsg(msg);
+      onShowToast('Chưa khớp mật khẩu', msg, 'warning');
+      return;
+    }
+
+    setErrorMsg('');
+    setLoading(true);
+    void (async () => {
+      try {
+        const res = pgState.configured
+          ? await postgresSyncService.setupInitialAdmin(setupPassword)
+          : storageService.setupInitialLocalAdmin(setupPassword);
+        if (res.success && res.user) {
+          onShowToast('Khởi tạo thành công', `Đã thiết lập mật khẩu Quản trị viên cho ${res.user.name}.`, 'success');
+          onLoginSuccess(res.user);
+        } else {
+          const msg = res.message || 'Không thể khởi tạo mật khẩu Quản trị viên.';
+          setErrorMsg(msg);
+          onShowToast('Khởi tạo thất bại', msg, 'error');
         }
       } finally {
         setLoading(false);
@@ -355,6 +397,82 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                 )
               )}
 
+              {needsInitialSetup ? (
+                <form onSubmit={handleInitialSetup} className="space-y-4">
+                  <div className="px-3.5 py-2.5 rounded-lg border border-blue-200 dark:border-blue-800/60 bg-[#EAF4FF] dark:bg-blue-950/30 text-xs text-[#155A9C] dark:text-blue-200 leading-relaxed">
+                    <span className="font-bold block mb-0.5">Thiết lập Quản trị viên lần đầu</span>
+                    Hệ thống chưa có mật khẩu khởi tạo cố định. Vui lòng tự đặt mật khẩu riêng cho tài khoản Quản trị viên (tối thiểu 6 ký tự) để bắt đầu sử dụng.
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-semibold text-[#263445] dark:text-slate-200">
+                      Mật khẩu Quản trị viên mới
+                    </label>
+                    <div className="relative">
+                      <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type={showPassword ? 'text' : 'password'}
+                        required
+                        minLength={6}
+                        value={setupPassword}
+                        onChange={(e) => {
+                          setSetupPassword(e.target.value);
+                          if (errorMsg) setErrorMsg('');
+                        }}
+                        placeholder="Nhập mật khẩu bảo mật (tối thiểu 6 ký tự)"
+                        className="w-full h-10 pl-9 pr-10 text-sm bg-white dark:bg-slate-800/80 border border-[#DFE7F0] dark:border-slate-700 rounded-lg text-[#263445] dark:text-slate-100 placeholder-[#718096] focus:outline-hidden focus:ring-2 focus:ring-[#1976D2]/20 focus:border-[#1976D2] font-mono transition-colors"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowPassword(!showPassword)}
+                        className="absolute right-3 top-1/2 -translate-y-1/2 p-1 text-[#718096] hover:text-[#263445] dark:hover:text-slate-200 cursor-pointer"
+                        title={showPassword ? 'Ẩn mật khẩu' : 'Hiện mật khẩu'}
+                      >
+                        {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-semibold text-[#263445] dark:text-slate-200">
+                      Xác nhận mật khẩu
+                    </label>
+                    <div className="relative">
+                      <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type={showPassword ? 'text' : 'password'}
+                        required
+                        minLength={6}
+                        value={setupConfirm}
+                        onChange={(e) => {
+                          setSetupConfirm(e.target.value);
+                          if (errorMsg) setErrorMsg('');
+                        }}
+                        placeholder="Nhập lại mật khẩu vừa đặt"
+                        className="w-full h-10 pl-9 pr-3 text-sm bg-white dark:bg-slate-800/80 border border-[#DFE7F0] dark:border-slate-700 rounded-lg text-[#263445] dark:text-slate-100 placeholder-[#718096] focus:outline-hidden focus:ring-2 focus:ring-[#1976D2]/20 focus:border-[#1976D2] font-mono transition-colors"
+                      />
+                    </div>
+                  </div>
+
+                  {errorMsg && (
+                    <p className="text-xs font-medium text-rose-600 dark:text-rose-400 pt-0.5">
+                      {errorMsg}
+                    </p>
+                  )}
+
+                  <button
+                    type="submit"
+                    disabled={loading || isPostgresBlocked}
+                    className="w-full h-10 px-4 bg-[#1976D2] hover:bg-[#155A9C] text-white text-sm font-semibold rounded-lg transition-colors flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+                  >
+                    {loading ? (
+                      <RefreshCw className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <span>Lưu mật khẩu Admin &amp; Vào hệ thống</span>
+                    )}
+                  </button>
+                </form>
+              ) : (
               <form onSubmit={handleLogin} className="space-y-4">
                 {/* Staff Combobox / Inline Selected Row */}
                 <div className="space-y-1.5 relative" ref={pickerContainerRef}>
@@ -536,7 +654,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
 
                   {showHelpTip && (
                     <p className="text-xs text-[#718096] dark:text-slate-400 leading-relaxed pt-0.5">
-                      Mật khẩu khởi tạo mặc định: <span className="font-mono font-semibold text-[#263445] dark:text-slate-300">123456</span> (nhân viên) hoặc <span className="font-mono font-semibold text-[#263445] dark:text-slate-300">admin</span> (quản trị). Vui lòng đổi sau khi đăng nhập.
+                      Nhập mật khẩu do Quản trị viên cấp hoặc mật khẩu bạn đã tự thiết lập. Nếu quên mật khẩu, vui lòng liên hệ Quản trị viên để được cấp lại.
                     </p>
                   )}
 
@@ -560,6 +678,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                   )}
                 </button>
               </form>
+              )}
             </div>
 
             {/* Clean Database Synchronization Footer Row */}

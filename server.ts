@@ -11,14 +11,18 @@ import {
   generateLiveMorningBriefing,
   getGeminiClient,
 } from "./server/assistantEngine";
-import { telegramManager } from "./server/telegramBot";
+import { telegramManager, verifyTelegramWebhookRequest } from "./server/telegramBot";
 import {
+  canSessionUpdateGlobalContext,
+  consumeFixedWindowRateLimit,
   isSessionSystemAdmin,
   loadStoredTelegramSettingsFromDb,
   mergeSheetConfigIntoSettingsDbIfMissing,
   registerPostgresSyncRoutes,
   requireAdminAuth,
   requireAppAuth,
+  resolveTrustedClientIp,
+  sanitizePublicServerError,
   saveTelegramConfigToDb,
 } from "./server/postgresSync";
 import {
@@ -40,8 +44,43 @@ dotenv.config();
 const app = express();
 const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
 
+app.disable("x-powered-by");
 app.set("trust proxy", 1);
+app.use((req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+  res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+  res.setHeader("X-Permitted-Cross-Domain-Policies", "none");
+  if (
+    req.path.startsWith("/api/") &&
+    !req.path.startsWith("/api/files/") &&
+    req.path !== "/api/db/stream"
+  ) {
+    res.setHeader("Cache-Control", "no-store, private");
+    res.setHeader("Pragma", "no-cache");
+  }
+  next();
+});
 app.use(express.json({ limit: "24mb" }));
+
+const aiEndpointRateTracker = new Map<string, { count: number; resetAt: number }>();
+const AI_RATE_LIMIT_MAX = 30;
+const AI_RATE_LIMIT_WINDOW_MS = 60 * 1000;
+const aiRateLimitMiddleware: express.RequestHandler = (req, res, next) => {
+  const sessionUserId = String((req as { pgSession?: { userId?: string } }).pgSession?.userId || "").trim();
+  const actorKey = sessionUserId
+    ? `ai_u::${sessionUserId}`
+    : `ai_ip::${resolveTrustedClientIp(req)}`;
+  if (!consumeFixedWindowRateLimit(aiEndpointRateTracker, actorKey, AI_RATE_LIMIT_MAX, AI_RATE_LIMIT_WINDOW_MS)) {
+    return res.status(429).json({
+      success: false,
+      error: "Bạn đang gửi yêu cầu AI quá nhanh. Vui lòng chờ giây lát rồi thử lại.",
+    });
+  }
+  next();
+};
+app.use("/api/ai/", requireAppAuth, aiRateLimitMiddleware);
+
 registerPostgresSyncRoutes(app);
 registerScheduledAlertRoutes(app);
 registerAttendanceRoutes(app);
@@ -63,14 +102,19 @@ app.post("/api/assistant/sync-context", requireAppAuth, async (req, res) => {
   try {
     telegramManager.updateHostLabel(getRequestHostLabel(req));
     const { liveContext, telegramConfig } = req.body || {};
-    if (liveContext) {
+    const [callerIsAdmin, canSyncGlobal] = await Promise.all([
+      isSessionSystemAdmin(req),
+      canSessionUpdateGlobalContext(req),
+    ]);
+    let syncedGlobalContext = false;
+    if (canSyncGlobal && liveContext && typeof liveContext === "object") {
       telegramManager.updateLiveContext(liveContext);
+      syncedGlobalContext = true;
       if (liveContext.settings && typeof liveContext.settings === "object") {
         void mergeSheetConfigIntoSettingsDbIfMissing(liveContext.settings);
       }
     }
 
-    const callerIsAdmin = await isSessionSystemAdmin(req);
     if (callerIsAdmin && telegramConfig && typeof telegramConfig === "object") {
       const existingDelivery = telegramManager.getDeliveryConfig();
       const incomingToken = String(telegramConfig.botToken || "").trim();
@@ -95,13 +139,14 @@ app.post("/api/assistant/sync-context", requireAppAuth, async (req, res) => {
     triggerScheduledAlertsCatchUp();
     res.json({
       success: true,
+      syncedGlobalContext,
       telegram: telegramManager.getStatus(),
       telegramLearnedMemories: telegramManager.getLearnedMemories(),
     });
   } catch (error: any) {
     res.status(500).json({
       success: false,
-      error: error?.message || "Failed to sync context",
+      error: sanitizePublicServerError(error, "Failed to sync context"),
     });
   }
 });
@@ -148,7 +193,7 @@ app.post("/api/telegram/config", requireAdminAuth, async (req, res) => {
   } catch (error: any) {
     res.status(500).json({
       success: false,
-      error: error?.message || "Không thể lưu cấu hình Telegram Bot",
+      error: sanitizePublicServerError(error, "Không thể lưu cấu hình Telegram Bot"),
     });
   }
 });
@@ -208,7 +253,7 @@ app.post("/api/telegram/pause", requireAdminAuth, async (req, res) => {
   } catch (error: any) {
     res.status(500).json({
       success: false,
-      error: error?.message || "Không thể tạm dừng lắng nghe Telegram",
+      error: sanitizePublicServerError(error, "Không thể tạm dừng lắng nghe Telegram"),
     });
   }
 });
@@ -283,14 +328,12 @@ app.post("/api/telegram/detect-chats", requireAdminAuth, async (req, res) => {
 
 app.post("/api/telegram/webhook", async (req, res) => {
   try {
-    const expectedSecret = (process.env.TELEGRAM_WEBHOOK_SECRET || "").trim();
-    if (expectedSecret) {
-      const provided = String(req.headers["x-telegram-bot-api-secret-token"] || "").trim();
-      const expectedDigest = crypto.createHash("sha256").update(expectedSecret, "utf8").digest();
-      const providedDigest = crypto.createHash("sha256").update(provided, "utf8").digest();
-      if (!provided || !crypto.timingSafeEqual(expectedDigest, providedDigest)) {
-        return res.status(401).json({ ok: false, error: "Invalid webhook secret" });
-      }
+    const webhookAuth = verifyTelegramWebhookRequest({
+      configuredSecret: process.env.TELEGRAM_WEBHOOK_SECRET,
+      providedHeader: String(req.headers["x-telegram-bot-api-secret-token"] || ""),
+    });
+    if (!webhookAuth.valid && "status" in webhookAuth) {
+      return res.status(webhookAuth.status).json({ ok: false, error: webhookAuth.error });
     }
 
     const body = req.body;
@@ -326,14 +369,21 @@ app.post("/api/ai/assistant-chat", requireAppAuth, async (req, res) => {
     if (!question || !String(question).trim()) {
       return res.status(400).json({ success: false, error: "Vui lòng nhập câu hỏi." });
     }
+    const cleanQuestion = String(question).trim();
+    if (cleanQuestion.length > 4000) {
+      return res.status(400).json({
+        success: false,
+        error: "Nội dung câu hỏi vượt quá giới hạn cho phép (tối đa 4.000 ký tự).",
+      });
+    }
     const effectiveContext = liveContext || telegramManager.getLiveContext();
-    if (liveContext) {
+    if (liveContext && (await canSessionUpdateGlobalContext(req))) {
       telegramManager.updateLiveContext(liveContext);
     }
 
     const result = await askHospitalAssistant({
-      question: String(question).trim(),
-      history: Array.isArray(history) ? history : [],
+      question: cleanQuestion,
+      history: Array.isArray(history) ? history.slice(-20) : [],
       liveContext: effectiveContext,
       learnedMemories: Array.isArray(learnedMemories) ? learnedMemories : undefined,
       useWebSearch: typeof useWebSearch === "boolean" ? useWebSearch : undefined,
@@ -350,7 +400,7 @@ app.post("/api/ai/assistant-chat", requireAppAuth, async (req, res) => {
     console.error("Error in /api/ai/assistant-chat:", error);
     res.status(500).json({
       success: false,
-      error: error?.message || "Lỗi xử lý Trợ lý Ảo AI",
+      error: sanitizePublicServerError(error, "Lỗi xử lý Trợ lý Ảo AI"),
     });
   }
 });
@@ -362,7 +412,7 @@ app.post("/api/ai/morning-briefing", requireAppAuth, async (req, res) => {
   try {
     const { reportDate, yesterdayStats, liveContext } = req.body || {};
     const effectiveContext = liveContext || telegramManager.getLiveContext();
-    if (liveContext) {
+    if (liveContext && (await canSessionUpdateGlobalContext(req))) {
       telegramManager.updateLiveContext(liveContext);
     }
 
@@ -379,7 +429,7 @@ app.post("/api/ai/morning-briefing", requireAppAuth, async (req, res) => {
     });
   } catch (error: any) {
     console.error("Error in /api/ai/morning-briefing:", error);
-    res.status(500).json({ success: false, error: error?.message || "Internal AI Error" });
+    res.status(500).json({ success: false, error: sanitizePublicServerError(error, "Internal AI Error") });
   }
 });
 
@@ -390,7 +440,7 @@ app.post("/api/ai/workload-forecast", requireAppAuth, async (req, res) => {
   try {
     const { liveContext } = req.body || {};
     const effectiveContext = liveContext || telegramManager.getLiveContext();
-    if (liveContext) {
+    if (liveContext && (await canSessionUpdateGlobalContext(req))) {
       telegramManager.updateLiveContext(liveContext);
     }
 
@@ -601,7 +651,7 @@ Trả về JSON: { "tatOptimizationInsights": ["...", "..."] }`;
     });
   } catch (error: any) {
     console.error("Error in /api/ai/workload-forecast:", error);
-    res.status(500).json({ success: false, error: error?.message || "Internal AI Error" });
+    res.status(500).json({ success: false, error: sanitizePublicServerError(error, "Internal AI Error") });
   }
 });
 
@@ -610,9 +660,20 @@ Trả về JSON: { "tatOptimizationInsights": ["...", "..."] }`;
 // ==========================================
 app.post("/api/ai/iso-copilot", requireAppAuth, async (req, res) => {
   try {
-    const { question, liveContext } = req.body || {};
+    const rawQuestion = String(req.body?.question || "").trim();
+    if (!rawQuestion) {
+      return res.status(400).json({ success: false, error: "Vui lòng nhập nội dung tra cứu ISO/SOP." });
+    }
+    if (rawQuestion.length > 4000) {
+      return res.status(400).json({
+        success: false,
+        error: "Nội dung câu hỏi vượt quá giới hạn cho phép (tối đa 4.000 ký tự).",
+      });
+    }
+    const question = rawQuestion;
+    const { liveContext } = req.body || {};
     const effectiveContext = liveContext || telegramManager.getLiveContext();
-    if (liveContext) {
+    if (liveContext && (await canSessionUpdateGlobalContext(req))) {
       telegramManager.updateLiveContext(liveContext);
     }
 
@@ -717,7 +778,7 @@ Trả về JSON:
     return res.json({ success: true, source: "live-data-engine", data: sampleResp });
   } catch (error: any) {
     console.error("Error in /api/ai/iso-copilot:", error);
-    res.status(500).json({ success: false, error: error?.message || "Internal AI Error" });
+    res.status(500).json({ success: false, error: sanitizePublicServerError(error, "Internal AI Error") });
   }
 });
 
@@ -728,7 +789,7 @@ app.post("/api/ai/predictive-maintenance", requireAppAuth, async (req, res) => {
   try {
     const { equipmentItems, liveContext } = req.body || {};
     const effectiveContext = liveContext || telegramManager.getLiveContext();
-    if (liveContext) {
+    if (liveContext && (await canSessionUpdateGlobalContext(req))) {
       telegramManager.updateLiveContext(liveContext);
     }
 
@@ -834,7 +895,7 @@ app.post("/api/ai/predictive-maintenance", requireAppAuth, async (req, res) => {
     });
   } catch (error: any) {
     console.error("Error in /api/ai/predictive-maintenance:", error);
-    res.status(500).json({ success: false, error: error?.message || "Internal AI Error" });
+    res.status(500).json({ success: false, error: sanitizePublicServerError(error, "Internal AI Error") });
   }
 });
 

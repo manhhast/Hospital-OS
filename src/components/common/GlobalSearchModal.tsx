@@ -7,6 +7,7 @@ import {
 import { medicalSearchEngine, SearchResultItem, SearchCategory, removeVietnameseTones } from '../../services/searchService';
 
 import { postgresSyncService } from '../../services/postgresSyncService';
+import { sanitizeExternalUrl } from '../../utils/safeUrl';
 
 interface GlobalSearchModalProps {
   isOpen: boolean;
@@ -485,9 +486,9 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
                   >
                     <ArrowRight className="w-4 h-4" /> Chuyển đến phân hệ này
                   </button>
-                  {activeResult.actionUrl && (
+                  {sanitizeExternalUrl(activeResult.actionUrl, { fallback: '' }) && (
                     <a
-                      href={activeResult.actionUrl}
+                      href={sanitizeExternalUrl(activeResult.actionUrl, { fallback: '#' })}
                       target="_blank"
                       rel="noopener noreferrer"
                       className="w-full py-2 px-4 bg-white dark:bg-slate-800 hover:bg-[#EAF4FF] dark:hover:bg-slate-700 text-[#263445] dark:text-slate-200 border border-[#DFE7F0] dark:border-slate-700 rounded-lg font-semibold text-xs transition-colors flex items-center justify-center gap-1.5"

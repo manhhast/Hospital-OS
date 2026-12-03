@@ -107,7 +107,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       return;
     }
     if (!password) {
-      onShowToast('Thiếu mật khẩu', 'Vui lòng nhập mật khẩu (mặc định: 123456)', 'warning');
+      onShowToast('Thiếu mật khẩu', 'Vui lòng nhập mật khẩu truy cập của bạn', 'warning');
       return;
     }
 
@@ -386,15 +386,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   <Lock className="w-3.5 h-3.5 text-[#1976D2]" />
                   <span>Mật khẩu truy cập *</span>
                 </label>
-                <button
-                  type="button"
-                  onClick={() => setPassword('123456')}
-                  className="text-[11px] font-semibold text-[#1976D2] hover:text-[#155A9C] dark:text-sky-400 hover:underline flex items-center gap-1"
-                  title="Tự động điền mật khẩu mặc định 123456"
-                >
-                  <Sparkles className="w-3 h-3 text-amber-500" />
-                  <span>Điền 123456</span>
-                </button>
               </div>
 
               <div className="relative">
@@ -402,7 +393,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 <input
                   type={showPassword ? 'text' : 'password'}
                   required
-                  placeholder="Nhập mật khẩu (mặc định: 123456)"
+                  placeholder="Nhập mật khẩu truy cập"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   className="w-full pl-9 pr-10 py-2 bg-[#F4F7FB] dark:bg-slate-800 border border-[#DFE7F0] dark:border-slate-700 rounded-lg focus:ring-2 focus:ring-[#1976D2]/20 focus:border-[#1976D2] outline-hidden font-mono text-xs"
@@ -418,15 +409,11 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               </div>
             </div>
 
-            {/* Default Password Hint Notice */}
-            <div className="flex items-center justify-between bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/50 rounded-lg px-3 py-2 text-[11px] text-amber-800 dark:text-amber-300">
+            <div className="flex items-center justify-between bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-lg px-3 py-2 text-[11px] text-slate-600 dark:text-slate-300">
               <div className="flex items-center space-x-1.5">
-                <HelpCircle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-                <span>Mật khẩu mặc định: <strong className="font-mono text-amber-900 dark:text-amber-200 font-bold">123456</strong></span>
+                <HelpCircle className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                <span>Dùng mật khẩu do Quản trị viên cấp hoặc mật khẩu đã tự đổi.</span>
               </div>
-              <span className="text-[10px] text-amber-700/80 dark:text-amber-400/80 italic">
-                (Đổi mật khẩu tại menu sau khi đăng nhập)
-              </span>
             </div>
 
             {/* Login Action Button */}
@@ -505,20 +492,12 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 <label className="font-semibold text-slate-700 dark:text-slate-200">
                   Mật khẩu hiện tại *
                 </label>
-                <button
-                  type="button"
-                  onClick={() => setOldPassword('123456')}
-                  className="text-[11px] font-semibold text-blue-600 hover:text-blue-700 dark:text-blue-400 hover:underline flex items-center gap-1"
-                >
-                  <Sparkles className="w-3 h-3 text-amber-500" />
-                  <span>Điền mặc định 123456</span>
-                </button>
               </div>
               <div className="relative">
                 <input
                   type={showOldPassword ? 'text' : 'password'}
                   required
-                  placeholder="Mật khẩu cũ (mặc định: 123456)"
+                  placeholder="Nhập mật khẩu hiện tại"
                   value={oldPassword}
                   onChange={(e) => setOldPassword(e.target.value)}
                   className="w-full px-3 pr-10 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl font-mono text-xs"
@@ -603,7 +582,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         {mode === 'forgot-password' && (
           <form onSubmit={handleRequestReset} className="space-y-4 text-xs">
             <div className="p-3 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/40 rounded-lg text-amber-800 dark:text-amber-300 text-xs">
-              Mật khẩu mặc định hệ thống luôn là <strong>123456</strong>. Nếu bạn quên mật khẩu tự đặt, hãy gửi yêu cầu dưới đây để Quản trị viên reset về mặc định.
+              Nếu bạn quên mật khẩu tự đặt, hãy gửi yêu cầu dưới đây để Quản trị viên cấp lại mật khẩu mới cho tài khoản của bạn.
             </div>
 
             <div>
@@ -629,7 +608,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               </label>
               <textarea
                 rows={3}
-                placeholder="Tôi quên mật khẩu truy cập hệ thống, nhờ Admin reset giúp về mật khẩu mặc định 123456."
+                placeholder="Tôi quên mật khẩu truy cập hệ thống, nhờ Admin hỗ trợ cấp lại mật khẩu mới."
                 value={resetNote}
                 onChange={(e) => setResetNote(e.target.value)}
                 className="w-full p-2.5 bg-[#F4F7FB] dark:bg-slate-800 border border-[#DFE7F0] dark:border-slate-700 rounded-lg"

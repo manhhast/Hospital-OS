@@ -338,6 +338,16 @@ export default function App() {
       startupThreeDayDoneRef.current = true;
       if (fallbackTimer) window.clearTimeout(fallbackTimer);
 
+      const startupAccess = resolveEffectiveUserAccess(
+        storageService.getCurrentUser(),
+        storageService.getStaffProfiles(),
+        storageService.getDepartments(),
+        storageService.getRooms()
+      );
+      if (postgresSyncService.isActiveBackend() && startupAccess.tier === 'staff') {
+        return;
+      }
+
       const outcome = await runThreeDaySmartSync('startup_3d_auto');
       if (cancelled || !outcome.ran) return;
 

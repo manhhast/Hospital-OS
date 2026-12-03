@@ -74,6 +74,13 @@ export interface PgSessionPayload {
   role: string;
   name: string;
   exp: number;
+  iat?: number;
+  jti?: string;
+}
+
+export interface SessionRevocationState {
+  revokedJtis: Record<string, number>;
+  userMinIatMs: Record<string, number>;
 }
 
 interface AuthedRequest extends Request {
@@ -98,7 +105,6 @@ const FALLBACK_ADMIN_RECORD: StaffLoginRecord = {
   id: "USR-ADMIN",
   name: "Quản trị Hệ thống",
   email: "admin@hospital.vn",
-  password: "admin",
   role: "Admin",
   department: "Bộ phận CNTT & Quản trị Hệ thống",
   title: "Quản trị ứng dụng",
@@ -129,11 +135,42 @@ interface PostgresLiveChangeEvent {
 const SERVER_EMITTER_ID = crypto.randomUUID().slice(0, 8);
 const memoryFileBlobFallback = new Map<string, { meta: StoredFileMeta; content: Buffer }>();
 const syncStreamClients = new Set<(evt: PostgresLiveChangeEvent) => void>();
+const activeSseStreamsByUser = new Map<string, Set<() => void>>();
 const telegramTakeoverSubscribers = new Set<
   (evt: { tokenHash: string; winnerInstanceId: string; winnerHost?: string }) => void
 >();
 let notifyListenerClient: PoolClient | null = null;
 let notifyListenerStarting = false;
+
+function registerActiveSseStream(userId: string, closeFn: () => void): () => void {
+  if (!userId) return () => {};
+  let set = activeSseStreamsByUser.get(userId);
+  if (!set) {
+    set = new Set();
+    activeSseStreamsByUser.set(userId, set);
+  }
+  set.add(closeFn);
+  return () => {
+    const cur = activeSseStreamsByUser.get(userId);
+    if (!cur) return;
+    cur.delete(closeFn);
+    if (cur.size === 0) activeSseStreamsByUser.delete(userId);
+  };
+}
+
+export function closeActiveStreamsForUser(userId: string): void {
+  if (!userId) return;
+  const set = activeSseStreamsByUser.get(userId);
+  if (!set) return;
+  for (const closeFn of Array.from(set)) {
+    try {
+      closeFn();
+    } catch {
+      // ignore stream close error
+    }
+  }
+  activeSseStreamsByUser.delete(userId);
+}
 
 async function ensurePgNotifyListener(pool: Pool): Promise<void> {
   if (notifyListenerClient || notifyListenerStarting) return;
@@ -733,6 +770,188 @@ function verifySessionToken(token: string, secret: string): PgSessionPayload | n
   }
 }
 
+const SESSION_REVOCATION_META_KEY = "session_revocation_state_v1";
+
+export function getTokenRevocationKey(session: Pick<PgSessionPayload, "jti">, rawToken: string): string {
+  if (typeof session.jti === "string" && session.jti.trim()) {
+    return session.jti.trim();
+  }
+  return `legacy_${crypto.createHash("sha256").update(rawToken, "utf8").digest("hex").slice(0, 32)}`;
+}
+
+export function pruneRevocationState(
+  state: Partial<SessionRevocationState> | null | undefined,
+  nowMs = Date.now()
+): SessionRevocationState {
+  const revokedJtis: Record<string, number> = {};
+  const rawRevoked = state?.revokedJtis && typeof state.revokedJtis === "object" ? state.revokedJtis : {};
+  const activeEntries = Object.entries(rawRevoked)
+    .filter(([, exp]) => typeof exp === "number" && exp > nowMs)
+    .sort((a, b) => a[1] - b[1])
+    .slice(-1000);
+  for (const [k, exp] of activeEntries) {
+    revokedJtis[k] = exp;
+  }
+
+  const userMinIatMs: Record<string, number> = {};
+  const rawMin = state?.userMinIatMs && typeof state.userMinIatMs === "object" ? state.userMinIatMs : {};
+  for (const [uid, minIat] of Object.entries(rawMin)) {
+    if (uid && typeof minIat === "number" && minIat > 0) {
+      userMinIatMs[uid] = minIat;
+    }
+  }
+  return { revokedJtis, userMinIatMs };
+}
+
+export function evaluateSessionValidity(params: {
+  token: string;
+  session: PgSessionPayload | null;
+  state: SessionRevocationState;
+  users: StaffLoginRecord[];
+  usersExistInDb: boolean;
+  staffProfiles: StaffProfile[];
+  nowMs?: number;
+}):
+  | { valid: true; session: PgSessionPayload }
+  | { valid: false; reason: string } {
+  const nowMs = params.nowMs ?? Date.now();
+  const { token, session, state, users, usersExistInDb, staffProfiles } = params;
+  if (!session || !session.userId || !session.exp || session.exp < nowMs) {
+    return { valid: false, reason: "Phiên đăng nhập đã hết hạn, vui lòng đăng nhập lại." };
+  }
+
+  const tokenKey = getTokenRevocationKey(session, token);
+  const revokedUntil = state.revokedJtis[tokenKey];
+  if (typeof revokedUntil === "number" && revokedUntil > nowMs) {
+    return { valid: false, reason: "Phiên đăng nhập đã đăng xuất hoặc bị thu hồi." };
+  }
+
+  const minIat = state.userMinIatMs[session.userId];
+  const tokenIat = typeof session.iat === "number" && Number.isFinite(session.iat) ? session.iat : 0;
+  if (typeof minIat === "number" && minIat > 0 && tokenIat < minIat) {
+    return {
+      valid: false,
+      reason: "Phiên đăng nhập không còn hiệu lực do thay đổi mật khẩu hoặc trạng thái tài khoản.",
+    };
+  }
+
+  if (usersExistInDb) {
+    const matched = users.find((u) => u.id === session.userId);
+    if (!matched) {
+      return { valid: false, reason: "Tài khoản không còn tồn tại trong hệ thống." };
+    }
+    if (
+      isUserAccountBlockedOrResigned(
+        {
+          id: matched.id,
+          name: matched.name,
+          role: matched.role as User["role"],
+          status: typeof matched.status === "string" ? matched.status : undefined,
+        },
+        staffProfiles
+      )
+    ) {
+      return {
+        valid: false,
+        reason: "Tài khoản nhân viên đã nghỉ việc hoặc ngừng hoạt động.",
+      };
+    }
+    return {
+      valid: true,
+      session: {
+        ...session,
+        role: matched.role || session.role,
+        name: matched.name || session.name,
+      },
+    };
+  }
+
+  if (session.userId !== "USR-ADMIN" && session.role !== "Admin") {
+    return { valid: false, reason: "Phiên làm việc chưa được kích hoạt hợp lệ." };
+  }
+  return { valid: true, session };
+}
+
+async function loadSessionRevocationState(pool: Pool): Promise<SessionRevocationState> {
+  await ensureSchema(pool);
+  const res = await pool.query<{ meta_value: string }>(
+    `SELECT meta_value FROM app_meta WHERE meta_key = $1 LIMIT 1`,
+    [SESSION_REVOCATION_META_KEY]
+  );
+  if (!res.rows[0]?.meta_value) {
+    return { revokedJtis: {}, userMinIatMs: {} };
+  }
+  try {
+    return pruneRevocationState(JSON.parse(res.rows[0].meta_value) as SessionRevocationState);
+  } catch {
+    return { revokedJtis: {}, userMinIatMs: {} };
+  }
+}
+
+async function mutateSessionRevocationState(
+  pool: Pool,
+  mutator: (state: SessionRevocationState, nowMs: number) => void
+): Promise<SessionRevocationState> {
+  await ensureSchema(pool);
+  const nowMs = Date.now();
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const existingRes = await client.query<{ meta_value: string }>(
+      `SELECT meta_value FROM app_meta WHERE meta_key = $1 FOR UPDATE`,
+      [SESSION_REVOCATION_META_KEY]
+    );
+    let parsed: SessionRevocationState = { revokedJtis: {}, userMinIatMs: {} };
+    if (existingRes.rows[0]?.meta_value) {
+      try {
+        parsed = pruneRevocationState(JSON.parse(existingRes.rows[0].meta_value), nowMs);
+      } catch {
+        parsed = { revokedJtis: {}, userMinIatMs: {} };
+      }
+    }
+    mutator(parsed, nowMs);
+    const cleaned = pruneRevocationState(parsed, nowMs);
+    await client.query(
+      `INSERT INTO app_meta (meta_key, meta_value, updated_at)
+       VALUES ($1, $2, NOW())
+       ON CONFLICT (meta_key)
+       DO UPDATE SET meta_value = EXCLUDED.meta_value, updated_at = NOW()`,
+      [SESSION_REVOCATION_META_KEY, JSON.stringify(cleaned)]
+    );
+    await client.query("COMMIT");
+    return cleaned;
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+async function recordRevokedTokenInDb(pool: Pool, tokenKey: string, expMs: number): Promise<void> {
+  if (!tokenKey) return;
+  await mutateSessionRevocationState(pool, (state, nowMs) => {
+    state.revokedJtis[tokenKey] = Math.max(expMs || 0, nowMs + SESSION_TTL_MS);
+  });
+}
+
+async function revokeUserSessionsInDb(pool: Pool, userIds: string[]): Promise<number> {
+  const uniqueIds = Array.from(new Set(userIds.map((u) => u.trim()).filter(Boolean)));
+  if (uniqueIds.length === 0) return Date.now() + 1;
+  let cutoffMs = Date.now() + 1;
+  await mutateSessionRevocationState(pool, (state, nowMs) => {
+    const maxPrev = uniqueIds.reduce(
+      (maxVal, uid) => Math.max(maxVal, state.userMinIatMs[uid] || 0),
+      0
+    );
+    cutoffMs = Math.max(nowMs + 1, maxPrev + 1);
+    for (const uid of uniqueIds) {
+      state.userMinIatMs[uid] = cutoffMs;
+    }
+  });
+  return cutoffMs;
+}
+
 function parseCookies(req: Request): Record<string, string> {
   const raw = req.headers.cookie;
   if (!raw) return {};
@@ -753,44 +972,134 @@ function parseCookies(req: Request): Record<string, string> {
 
 const SCRYPT_PREFIX = "scrypt$";
 const LOGIN_RATE_WINDOW_MS = 2 * 60 * 1000;
-const LOGIN_RATE_MAX_FAILURES = 12;
+const LOGIN_RATE_MAX_PAIR = 10;
+const LOGIN_RATE_MAX_IP = 30;
+const LOGIN_RATE_MAX_ID = 20;
 const authFailureTracker = new Map<string, { count: number; resetAt: number }>();
 
-function getAuthRateKey(req: Request, identifier: string): string {
-  const fwd = String(req.headers["x-forwarded-for"] || "").split(",")[0].trim();
-  const ip = fwd || req.ip || "unknown";
-  return `${ip}::${identifier.toLowerCase().slice(0, 80)}`;
+export interface AuthRateDescriptor {
+  pairKey: string;
+  ipKey: string;
+  idKey: string;
 }
 
-function checkAuthRateLimited(rateKey: string): boolean {
-  const now = Date.now();
-  const entry = authFailureTracker.get(rateKey);
-  if (!entry) return false;
-  if (entry.resetAt <= now) {
-    authFailureTracker.delete(rateKey);
+export function resolveTrustedClientIp(req: Pick<Request, "ip" | "socket">): string {
+  const raw = String(req.ip || req.socket?.remoteAddress || "").trim();
+  const normalized = raw.replace(/^::ffff:/i, "").slice(0, 64);
+  return normalized || "unknown";
+}
+
+export function buildAuthRateKeys(ip: string, identifier: string): AuthRateDescriptor {
+  const safeIp = String(ip || "unknown").trim().slice(0, 64) || "unknown";
+  const safeId = String(identifier || "unknown").trim().toLowerCase().slice(0, 80) || "unknown";
+  return {
+    pairKey: `pair::${safeIp}::${safeId}`,
+    ipKey: `ip::${safeIp}`,
+    idKey: `id::${safeId}`,
+  };
+}
+
+function getAuthRateKey(req: Request, identifier: string): AuthRateDescriptor {
+  return buildAuthRateKeys(resolveTrustedClientIp(req), identifier);
+}
+
+export function consumeFixedWindowRateLimit(
+  tracker: Map<string, { count: number; resetAt: number }>,
+  key: string,
+  limit: number,
+  windowMs: number,
+  now = Date.now()
+): boolean {
+  if (tracker.size > 4000) {
+    for (const [k, v] of tracker.entries()) {
+      if (v.resetAt <= now) tracker.delete(k);
+    }
+    if (tracker.size > 4000) tracker.clear();
+  }
+  const existing = tracker.get(key);
+  if (!existing || existing.resetAt <= now) {
+    tracker.set(key, { count: 1, resetAt: now + windowMs });
+    return true;
+  }
+  if (existing.count >= limit) {
     return false;
   }
-  return entry.count >= LOGIN_RATE_MAX_FAILURES;
+  existing.count += 1;
+  return true;
 }
 
-function recordAuthFailure(rateKey: string): void {
-  const now = Date.now();
-  if (authFailureTracker.size > 2000) {
+function isTrackerOverLimit(key: string, limit: number, now = Date.now()): boolean {
+  const entry = authFailureTracker.get(key);
+  if (!entry) return false;
+  if (entry.resetAt <= now) {
+    authFailureTracker.delete(key);
+    return false;
+  }
+  return entry.count >= limit;
+}
+
+export function checkAuthRateLimited(
+  rateKey: AuthRateDescriptor,
+  now = Date.now()
+): boolean {
+  return (
+    isTrackerOverLimit(rateKey.pairKey, LOGIN_RATE_MAX_PAIR, now) ||
+    isTrackerOverLimit(rateKey.ipKey, LOGIN_RATE_MAX_IP, now) ||
+    isTrackerOverLimit(rateKey.idKey, LOGIN_RATE_MAX_ID, now)
+  );
+}
+
+function incrementFailureKey(key: string, now = Date.now()): void {
+  if (authFailureTracker.size > 4000) {
     for (const [k, v] of authFailureTracker.entries()) {
       if (v.resetAt <= now) authFailureTracker.delete(k);
     }
-    if (authFailureTracker.size > 2000) authFailureTracker.clear();
+    if (authFailureTracker.size > 4000) authFailureTracker.clear();
   }
-  const existing = authFailureTracker.get(rateKey);
+  const existing = authFailureTracker.get(key);
   if (!existing || existing.resetAt <= now) {
-    authFailureTracker.set(rateKey, { count: 1, resetAt: now + LOGIN_RATE_WINDOW_MS });
+    authFailureTracker.set(key, { count: 1, resetAt: now + LOGIN_RATE_WINDOW_MS });
   } else {
     existing.count += 1;
   }
 }
 
-function clearAuthFailures(rateKey: string): void {
-  authFailureTracker.delete(rateKey);
+export function recordAuthFailure(rateKey: AuthRateDescriptor, now = Date.now()): void {
+  incrementFailureKey(rateKey.pairKey, now);
+  incrementFailureKey(rateKey.ipKey, now);
+  incrementFailureKey(rateKey.idKey, now);
+}
+
+export function clearAuthFailures(rateKey: AuthRateDescriptor): void {
+  authFailureTracker.delete(rateKey.pairKey);
+}
+
+export function sanitizePublicServerError(
+  err: unknown,
+  fallback = "Đã xảy ra lỗi xử lý trên máy chủ."
+): string {
+  const explicitStatus = Number((err as { statusCode?: number; status?: number })?.statusCode ?? (err as { status?: number })?.status);
+  const rawMessage = typeof (err as { message?: unknown })?.message === "string"
+    ? (err as { message: string }).message.trim()
+    : "";
+
+  if (!rawMessage) return fallback;
+
+  // Never leak SQL schema/driver internals, file paths, or connection strings on 5xx errors
+  const looksInternalOrSql =
+    /(SELECT|INSERT|UPDATE|DELETE|FROM|WHERE|JOIN|CONSTRAINT|PG_|SQL|ECONN|ETIMEDOUT|ENOTFOUND|relation\s+"|column\s+"|syntax error|duplicate key|violates|postgres|scrypt|stack|\bat\s+\S+\.(ts|js|cjs):\d+)/i.test(
+      rawMessage
+    );
+
+  if (looksInternalOrSql) {
+    return fallback;
+  }
+
+  if (Number.isFinite(explicitStatus) && explicitStatus >= 400 && explicitStatus < 500) {
+    return rawMessage.slice(0, 240);
+  }
+
+  return fallback;
 }
 
 export function isHashedPassword(stored?: unknown): stored is string {
@@ -820,6 +1129,45 @@ export function verifyPasswordConstantTime(plain: string, stored: string): boole
   const plainDigest = crypto.createHash("sha256").update(plain, "utf8").digest();
   const storedDigest = crypto.createHash("sha256").update(stored, "utf8").digest();
   return crypto.timingSafeEqual(plainDigest, storedDigest);
+}
+
+export function verifyStoredCredentialStrict(
+  storedPassword: unknown,
+  inputPassword: string
+): { valid: boolean; reason?: "MISSING_PASSWORD" | "MISMATCH" } {
+  const stored = typeof storedPassword === "string" ? storedPassword.trim() : "";
+  if (!stored) {
+    return { valid: false, reason: "MISSING_PASSWORD" };
+  }
+  if (!inputPassword || !verifyPasswordConstantTime(inputPassword, stored)) {
+    return { valid: false, reason: "MISMATCH" };
+  }
+  return { valid: true };
+}
+
+export function verifyBootstrapAdminCredential(
+  inputPassword: string,
+  envInitialPassword?: string
+): { valid: boolean; reason?: "BOOTSTRAP_PASSWORD_NOT_SET" | "MISMATCH" } {
+  const configured = (envInitialPassword || "").trim();
+  if (configured.length < 6) {
+    return { valid: false, reason: "BOOTSTRAP_PASSWORD_NOT_SET" };
+  }
+  if (!inputPassword || !verifyPasswordConstantTime(inputPassword, configured)) {
+    return { valid: false, reason: "MISMATCH" };
+  }
+  return { valid: true };
+}
+
+export function evaluateNonPgAccessPolicy(
+  nodeEnv: string | undefined,
+  hasPool: boolean
+): "use_pg_auth" | "fail_closed" | "dev_preview" {
+  if (hasPool) return "use_pg_auth";
+  if (String(nodeEnv || "").trim().toLowerCase() === "production") {
+    return "fail_closed";
+  }
+  return "dev_preview";
 }
 
 function scrubBucketItemsForClient(
@@ -955,7 +1303,25 @@ const RBAC_GUARDED_BUCKETS = new Set<string>([
   "equipment",
   "departments",
   "rooms",
+  "settings",
+  "leave_requests",
+  "audit_logs",
+  "sync_history",
+  "integration_endpoints",
+  "integration_payloads",
 ]);
+
+const SETTINGS_NON_PRIVILEGED_KEYS = [
+  "theme",
+  "aiWebSearchEnabled",
+  "assistantMemories",
+  "telegramBotToken",
+  "hasTelegramBotToken",
+  "telegramBotTokenHint",
+];
+
+const AUDIT_LOG_CAP = 250;
+const SYNC_HISTORY_CAP = 80;
 
 function stableStringify(val: unknown): string {
   if (val === null || val === undefined) return String(val);
@@ -1068,18 +1434,36 @@ async function resolveServerRbacContext(
   };
 }
 
-async function enforceServerBucketRbac(
-  pool: Pool,
-  session: PgSessionPayload,
-  bucketKey: string,
-  safeItems: Record<string, unknown>[]
-): Promise<{ allowed: true } | { allowed: false; status: number; error: string }> {
+export function evaluateBucketRbacPolicy(params: {
+  sessionUserId: string;
+  actorAccess: ReturnType<typeof resolveEffectiveUserAccess>;
+  matchedDbUser?: User | StaffLoginRecord;
+  bucketKey: string;
+  safeItems: Record<string, unknown>[];
+  prevItems: Record<string, unknown>[];
+  usersExistInDb: boolean;
+  users: User[];
+  staffProfiles: StaffProfile[];
+  departments: DepartmentUnit[];
+  rooms: ParaclinicalRoom[];
+}): { allowed: true } | { allowed: false; status: number; error: string } {
+  const {
+    sessionUserId,
+    actorAccess,
+    matchedDbUser,
+    bucketKey,
+    safeItems,
+    prevItems,
+    usersExistInDb,
+    users,
+    staffProfiles,
+    rooms,
+    departments,
+  } = params;
+
   if (!RBAC_GUARDED_BUCKETS.has(bucketKey)) {
     return { allowed: true };
   }
-
-  const { rowMap, users, staffProfiles, departments, rooms, matchedDbUser, actorAccess } =
-    await resolveServerRbacContext(pool, session, bucketKey);
 
   if (!actorAccess.userId) {
     return {
@@ -1089,7 +1473,7 @@ async function enforceServerBucketRbac(
     };
   }
 
-  if (matchedDbUser?.status === "Inactive") {
+  if (matchedDbUser && String(matchedDbUser.status || "").trim().toLowerCase() === "inactive") {
     return {
       allowed: false,
       status: 403,
@@ -1102,7 +1486,7 @@ async function enforceServerBucketRbac(
   }
 
   // Initial empty DB migration must be done by Admin
-  if (!rowMap.has("users") || users.length === 0) {
+  if (!usersExistInDb || users.length === 0) {
     return {
       allowed: false,
       status: 403,
@@ -1110,7 +1494,226 @@ async function enforceServerBucketRbac(
     };
   }
 
-  const prevItems = rowMap.get(bucketKey) || [];
+  if (bucketKey === "settings") {
+    if (actorAccess.isDepartmentWide) {
+      return { allowed: true };
+    }
+    const prevFirst =
+      prevItems[0] && typeof prevItems[0] === "object" ? (prevItems[0] as Record<string, unknown>) : {};
+    const nextFirst =
+      safeItems[0] && typeof safeItems[0] === "object" ? (safeItems[0] as Record<string, unknown>) : {};
+    if (prevItems.length > 0 && safeItems.length === 0) {
+      return {
+        allowed: false,
+        status: 403,
+        error: "Chỉ Quản trị viên (Admin) hoặc Trưởng khoa mới có quyền xóa cấu hình hệ thống.",
+      };
+    }
+    const prevSystemOnly = stripObjectKeys(prevFirst, SETTINGS_NON_PRIVILEGED_KEYS);
+    const nextSystemOnly = stripObjectKeys(nextFirst, SETTINGS_NON_PRIVILEGED_KEYS);
+    if (stableStringify(prevSystemOnly) !== stableStringify(nextSystemOnly)) {
+      return {
+        allowed: false,
+        status: 403,
+        error: "Chỉ Quản trị viên (Admin) hoặc Trưởng khoa mới có quyền thay đổi cấu hình hệ thống.",
+      };
+    }
+    return { allowed: true };
+  }
+
+  if (bucketKey === "leave_requests") {
+    const canApproveLeave =
+      actorAccess.isDepartmentWide ||
+      Boolean(actorAccess.permissions.canApproveLeave || actorAccess.permissions.canApproveAttendanceLeave);
+    if (canApproveLeave) {
+      return { allowed: true };
+    }
+    if (stableStringify(prevItems) === stableStringify(safeItems)) {
+      return { allowed: true };
+    }
+
+    const prevById = new Map<string, Record<string, unknown>>();
+    for (const item of prevItems) {
+      const id = typeof item?.id === "string" ? item.id.trim() : "";
+      if (id) prevById.set(id, item);
+    }
+    const nextIds = new Set<string>();
+
+    for (const nextReq of safeItems) {
+      const id = typeof nextReq?.id === "string" ? nextReq.id.trim() : "";
+      if (!id) continue;
+      nextIds.add(id);
+      const prevReq = prevById.get(id);
+      if (prevReq && stableStringify(prevReq) === stableStringify(nextReq)) {
+        continue;
+      }
+
+      const nextUserId = typeof nextReq.userId === "string" ? nextReq.userId.trim() : "";
+      if (!nextUserId || nextUserId !== sessionUserId) {
+        return {
+          allowed: false,
+          status: 403,
+          error: "Bạn chỉ có quyền tạo hoặc chỉnh sửa đơn nghỉ phép của chính mình.",
+        };
+      }
+      if (prevReq) {
+        const prevUserId = typeof prevReq.userId === "string" ? prevReq.userId.trim() : "";
+        if (prevUserId && prevUserId !== sessionUserId) {
+          return {
+            allowed: false,
+            status: 403,
+            error: "Bạn không có quyền chỉnh sửa đơn nghỉ phép của nhân sự khác.",
+          };
+        }
+        const prevStatus = String(prevReq.status || "").trim();
+        if (prevStatus === "Đã phê duyệt" || prevStatus === "Từ chối") {
+          return {
+            allowed: false,
+            status: 403,
+            error: "Không thể chỉnh sửa đơn nghỉ phép đã được phê duyệt hoặc từ chối.",
+          };
+        }
+      }
+
+      const nextStatus = String(nextReq.status || "Chờ duyệt").trim();
+      if (nextStatus === "Đã phê duyệt" || nextStatus === "Từ chối" || String(nextReq.approvedBy || "").trim()) {
+        return {
+          allowed: false,
+          status: 403,
+          error: "Chỉ Admin hoặc Trưởng / Phó khoa mới có quyền phê duyệt hoặc từ chối đơn nghỉ phép.",
+        };
+      }
+    }
+
+    for (const [prevId, prevReq] of prevById.entries()) {
+      if (!nextIds.has(prevId)) {
+        const prevUserId = typeof prevReq.userId === "string" ? prevReq.userId.trim() : "";
+        const prevStatus = String(prevReq.status || "").trim();
+        if (prevUserId !== sessionUserId) {
+          return {
+            allowed: false,
+            status: 403,
+            error: "Bạn không có quyền xóa đơn nghỉ phép của nhân sự khác.",
+          };
+        }
+        if (prevStatus === "Đã phê duyệt") {
+          return {
+            allowed: false,
+            status: 403,
+            error: "Không thể xóa đơn nghỉ phép đã được phê duyệt.",
+          };
+        }
+      }
+    }
+    return { allowed: true };
+  }
+
+  if (bucketKey === "audit_logs") {
+    if (stableStringify(prevItems) === stableStringify(safeItems)) {
+      return { allowed: true };
+    }
+    const prevById = new Map<string, Record<string, unknown>>();
+    const prevIdOrder: string[] = [];
+    for (let i = 0; i < prevItems.length; i++) {
+      const item = prevItems[i];
+      const id = extractEntityRecordId("audit_logs", item, i);
+      if (!prevById.has(id)) {
+        prevById.set(id, item);
+        prevIdOrder.push(id);
+      }
+    }
+    const nextIds = new Set<string>();
+    let addedCount = 0;
+    for (let i = 0; i < safeItems.length; i++) {
+      const nextLog = safeItems[i];
+      const id = extractEntityRecordId("audit_logs", nextLog, i);
+      nextIds.add(id);
+      const prevLog = prevById.get(id);
+      if (prevLog) {
+        if (stableStringify(prevLog) !== stableStringify(nextLog)) {
+          return {
+            allowed: false,
+            status: 403,
+            error: "Chỉ Quản trị viên hệ thống mới có quyền chỉnh sửa nhật ký kiểm toán.",
+          };
+        }
+      } else {
+        addedCount++;
+      }
+    }
+
+    const deletedIds = prevIdOrder.filter((id) => !nextIds.has(id));
+    if (deletedIds.length > 0) {
+      const tailAllowed = new Set(prevIdOrder.slice(-deletedIds.length));
+      const isNaturalRollingEviction =
+        safeItems.length >= AUDIT_LOG_CAP &&
+        deletedIds.length <= addedCount &&
+        deletedIds.every((id) => tailAllowed.has(id));
+      if (!isNaturalRollingEviction) {
+        return {
+          allowed: false,
+          status: 403,
+          error: "Chỉ Quản trị viên hệ thống mới có quyền xóa nhật ký kiểm toán.",
+        };
+      }
+    }
+    return { allowed: true };
+  }
+
+  if (bucketKey === "sync_history") {
+    if (actorAccess.isDepartmentWide) {
+      return { allowed: true };
+    }
+    if (stableStringify(prevItems) === stableStringify(safeItems)) {
+      return { allowed: true };
+    }
+    const prevIdOrder: string[] = [];
+    const prevIdSet = new Set<string>();
+    for (let i = 0; i < prevItems.length; i++) {
+      const id = extractEntityRecordId("sync_history", prevItems[i], i);
+      if (!prevIdSet.has(id)) {
+        prevIdSet.add(id);
+        prevIdOrder.push(id);
+      }
+    }
+    const nextIds = new Set<string>();
+    let addedCount = 0;
+    for (let i = 0; i < safeItems.length; i++) {
+      const id = extractEntityRecordId("sync_history", safeItems[i], i);
+      nextIds.add(id);
+      if (!prevIdSet.has(id)) addedCount++;
+    }
+    const deletedIds = prevIdOrder.filter((id) => !nextIds.has(id));
+    if (deletedIds.length > 0) {
+      const tailAllowed = new Set(prevIdOrder.slice(-deletedIds.length));
+      const isNaturalRollingEviction =
+        safeItems.length >= SYNC_HISTORY_CAP &&
+        deletedIds.length <= addedCount &&
+        deletedIds.every((id) => tailAllowed.has(id));
+      if (!isNaturalRollingEviction) {
+        return {
+          allowed: false,
+          status: 403,
+          error: "Chỉ Admin hoặc Trưởng khoa mới có quyền xóa lịch sử đồng bộ.",
+        };
+      }
+    }
+    return { allowed: true };
+  }
+
+  if (bucketKey === "integration_endpoints" || bucketKey === "integration_payloads") {
+    if (stableStringify(prevItems) === stableStringify(safeItems)) {
+      return { allowed: true };
+    }
+    if (!actorAccess.isDepartmentWide && !actorAccess.permissions.canConfigureRBAC) {
+      return {
+        allowed: false,
+        status: 403,
+        error: "Chỉ Admin hoặc Trưởng khoa mới có quyền cấu hình hoặc chỉnh sửa dữ liệu tích hợp HIS/LIS.",
+      };
+    }
+    return { allowed: true };
+  }
 
   if (bucketKey === "departments") {
     if (stableStringify(prevItems) === stableStringify(safeItems)) {
@@ -1494,7 +2097,7 @@ async function enforceServerBucketRbac(
       const prevRaw = prevUser as unknown as Record<string, unknown>;
 
       // Allow own safe profile updates (passwords should use /api/auth/change-password)
-      if (prevUser.id === session.userId) {
+      if (prevUser.id === sessionUserId) {
         const onlySelfSafeChanged =
           stableStringify(stripObjectKeys(prevRaw, SELF_SAFE_KEYS)) ===
           stableStringify(stripObjectKeys(rawNext, SELF_SAFE_KEYS));
@@ -1547,7 +2150,7 @@ async function enforceServerBucketRbac(
     for (const prevUser of prevById.values()) {
       if (!nextIds.has(prevUser.id)) {
         if (
-          prevUser.id === session.userId ||
+          prevUser.id === sessionUserId ||
           isAdminIdentity(prevUser) ||
           !canConfigureRBAC
         ) {
@@ -1566,35 +2169,121 @@ async function enforceServerBucketRbac(
   return { allowed: true };
 }
 
-function verifyMutationOriginOrHeader(req: Request): boolean {
-  const method = req.method.toUpperCase();
+async function enforceServerBucketRbac(
+  pool: Pool,
+  session: PgSessionPayload,
+  bucketKey: string,
+  safeItems: Record<string, unknown>[]
+): Promise<{ allowed: true } | { allowed: false; status: number; error: string }> {
+  if (!RBAC_GUARDED_BUCKETS.has(bucketKey)) {
+    return { allowed: true };
+  }
+
+  const { rowMap, users, staffProfiles, departments, rooms, matchedDbUser, actorAccess } =
+    await resolveServerRbacContext(pool, session, bucketKey);
+
+  return evaluateBucketRbacPolicy({
+    sessionUserId: session.userId,
+    actorAccess,
+    matchedDbUser,
+    bucketKey,
+    safeItems,
+    prevItems: rowMap.get(bucketKey) || [],
+    usersExistInDb: rowMap.has("users") && users.length > 0,
+    users,
+    staffProfiles,
+    departments,
+    rooms,
+  });
+}
+
+export function evaluateMutationCsrfCheck(input: {
+  method?: string;
+  authorization?: string;
+  xRequestedWith?: string;
+  origin?: string;
+  referer?: string;
+  host?: string;
+}): boolean {
+  const method = String(input.method || "GET").toUpperCase();
   if (method === "GET" || method === "HEAD" || method === "OPTIONS") {
     return true;
   }
-  const authHeader = req.headers.authorization;
-  if (authHeader && authHeader.startsWith("Bearer ") && authHeader.slice(7).trim().length > 10) {
+  const authHeader = String(input.authorization || "").trim();
+  if (authHeader.startsWith("Bearer ") && authHeader.slice(7).trim().length > 10) {
     return true;
   }
-  if (req.headers["x-requested-with"]) {
+  if (String(input.xRequestedWith || "").trim() === "CLSWorkHub") {
     return true;
   }
-  const origin = String(req.headers.origin || "").trim();
-  if (!origin) return true;
-  const host = String(req.headers["x-forwarded-host"] || req.get("host") || "")
+
+  const expectedHost = String(input.host || "")
     .split(",")[0]
     .trim()
     .toLowerCase();
-  if (!host) return false;
-  try {
-    return new URL(origin).host.toLowerCase() === host;
-  } catch {
-    return false;
+  if (!expectedHost) return false;
+
+  const origin = String(input.origin || "").trim();
+  if (origin) {
+    if (origin.toLowerCase() === "null") return false;
+    try {
+      return new URL(origin).host.toLowerCase() === expectedHost;
+    } catch {
+      return false;
+    }
   }
+
+  const referer = String(input.referer || "").trim();
+  if (referer) {
+    try {
+      return new URL(referer).host.toLowerCase() === expectedHost;
+    } catch {
+      return false;
+    }
+  }
+
+  return false;
+}
+
+function verifyMutationOriginOrHeader(req: Request): boolean {
+  const rawXrw = req.headers["x-requested-with"];
+  const xrw = Array.isArray(rawXrw) ? rawXrw[0] : rawXrw;
+  const rawHost = req.headers["x-forwarded-host"] || req.get("host") || "";
+  const host = Array.isArray(rawHost) ? rawHost[0] : rawHost;
+  return evaluateMutationCsrfCheck({
+    method: req.method,
+    authorization: req.headers.authorization,
+    xRequestedWith: xrw,
+    origin: String(req.headers.origin || ""),
+    referer: String(req.headers.referer || ""),
+    host: String(host || ""),
+  });
+}
+
+async function verifySessionAgainstDb(
+  pool: Pool,
+  session: PgSessionPayload,
+  rawToken: string
+): Promise<{ valid: true; session: PgSessionPayload } | { valid: false; reason: string }> {
+  const [{ users, existsInDb }, staffProfiles, revocationState] = await Promise.all([
+    getStoredUsers(pool),
+    getStoredStaffProfiles(pool),
+    loadSessionRevocationState(pool),
+  ]);
+  return evaluateSessionValidity({
+    token: rawToken,
+    session,
+    state: revocationState,
+    users,
+    usersExistInDb: existsInDb,
+    staffProfiles,
+  });
 }
 
 async function resolveSession(req: Request): Promise<{
   pool: Pool | null;
   session: PgSessionPayload | null;
+  revocationState?: SessionRevocationState;
 }> {
   const pool = getPool();
   if (!pool) return { pool: null, session: null };
@@ -1603,36 +2292,18 @@ async function resolveSession(req: Request): Promise<{
   if (!token) return { pool, session: null };
 
   const secret = await getSessionSecret(pool);
-  const session = verifySessionToken(token, secret);
-  if (!session) return { pool, session: null };
+  const parsedSession = verifySessionToken(token, secret);
+  if (!parsedSession) return { pool, session: null };
 
   try {
-    const [{ users, existsInDb }, staffProfiles] = await Promise.all([
-      getStoredUsers(pool),
-      getStoredStaffProfiles(pool),
-    ]);
-    if (existsInDb) {
-      const matched = users.find((u) => u.id === session.userId);
-      if (
-        matched &&
-        isUserAccountBlockedOrResigned(
-          {
-            id: matched.id,
-            name: matched.name,
-            role: matched.role as User["role"],
-            status: typeof matched.status === "string" ? matched.status : undefined,
-          },
-          staffProfiles
-        )
-      ) {
-        return { pool, session: null };
-      }
+    const check = await verifySessionAgainstDb(pool, parsedSession, token);
+    if (check.valid === false) {
+      return { pool, session: null };
     }
+    return { pool, session: check.session };
   } catch {
-    // Allow token verification fallback if table lookup transiently fails
+    return { pool, session: null };
   }
-
-  return { pool, session };
 }
 
 async function requirePgAuth(req: AuthedRequest, res: Response, next: NextFunction) {
@@ -1658,34 +2329,177 @@ async function requirePgAuth(req: AuthedRequest, res: Response, next: NextFuncti
       });
     }
     const secret = await getSessionSecret(pool);
-    const session = verifySessionToken(token, secret);
-    if (!session) {
+    const parsedSession = verifySessionToken(token, secret);
+    if (!parsedSession) {
+      clearSessionCookie(req, res);
       return res.status(401).json({
         success: false,
         error: "Phiên đăng nhập đã hết hạn, vui lòng đăng nhập lại.",
       });
     }
-    req.pgSession = session;
+
+    const dbCheck = await verifySessionAgainstDb(pool, parsedSession, token);
+    if (dbCheck.valid === false) {
+      clearSessionCookie(req, res);
+      return res.status(401).json({
+        success: false,
+        error: dbCheck.reason,
+      });
+    }
+
+    req.pgSession = dbCheck.session;
     next();
   } catch (err: any) {
     console.error("[PostgresSync] Auth error:", err);
     res.status(500).json({
       success: false,
-      error: err?.message || "Lỗi xác thực phiên PostgreSQL.",
+      error: sanitizePublicServerError(err, "Lỗi xác thực phiên PostgreSQL."),
     });
   }
 }
 
 export async function requireAppAuth(req: Request, res: Response, next: NextFunction) {
-  if (!getPool()) {
+  const pool = getPool();
+  const policy = evaluateNonPgAccessPolicy(process.env.NODE_ENV, Boolean(pool));
+  if (policy === "fail_closed") {
+    return res.status(503).json({
+      success: false,
+      error: "Hệ thống yêu cầu cấu hình PostgreSQL (EXTERNAL_DATABASE_URL) trong môi trường vận hành.",
+    });
+  }
+  if (policy === "dev_preview") {
+    const method = (req.method || "GET").toUpperCase();
+    const isMutating = method !== "GET" && method !== "HEAD" && method !== "OPTIONS";
+    if (isMutating && String(req.headers["x-requested-with"] || "").trim() !== "CLSWorkHub") {
+      return res.status(403).json({
+        success: false,
+        error: "Thiếu header xác thực yêu cầu nội bộ (X-Requested-With).",
+      });
+    }
     return next();
   }
   return requirePgAuth(req as AuthedRequest, res, next);
 }
 
+export function canUpdateGlobalContextPolicy(
+  actorAccess: Pick<ReturnType<typeof resolveEffectiveUserAccess>, "userId" | "isSystemAdmin" | "isDepartmentWide">,
+  matchedDbUser?: Pick<StaffLoginRecord, "status"> | null
+): boolean {
+  if (!actorAccess.userId) return false;
+  if (matchedDbUser && String(matchedDbUser.status || "").trim().toLowerCase() === "inactive") {
+    return false;
+  }
+  return Boolean(actorAccess.isSystemAdmin || actorAccess.isDepartmentWide);
+}
+
+export async function canSessionUpdateGlobalContext(req: Request): Promise<boolean> {
+  const pool = getPool();
+  const policy = evaluateNonPgAccessPolicy(process.env.NODE_ENV, Boolean(pool));
+  if (policy === "fail_closed") return false;
+  if (policy === "dev_preview") return true;
+  if (!pool) return false;
+  const session = (req as AuthedRequest).pgSession;
+  if (!session) return false;
+  try {
+    const { actorAccess, matchedDbUser } = await resolveServerRbacContext(pool, session);
+    return canUpdateGlobalContextPolicy(actorAccess, matchedDbUser);
+  } catch {
+    return false;
+  }
+}
+
+export function evaluateReportArchiveWritePolicy(
+  actorAccess: Pick<ReturnType<typeof resolveEffectiveUserAccess>, "userId" | "isSystemAdmin" | "isDepartmentWide" | "tier">,
+  matchedDbUser?: Pick<StaffLoginRecord, "status"> | null
+): { allowed: true } | { allowed: false; status: number; error: string } {
+  if (!actorAccess.userId) {
+    return {
+      allowed: false,
+      status: 403,
+      error: "Tài khoản không tồn tại trong hệ thống hoặc không có quyền cập nhật báo cáo.",
+    };
+  }
+  if (matchedDbUser && String(matchedDbUser.status || "").trim().toLowerCase() === "inactive") {
+    return {
+      allowed: false,
+      status: 403,
+      error: "Tài khoản đã ngừng hoạt động, không thể cập nhật số liệu báo cáo.",
+    };
+  }
+  if (actorAccess.isSystemAdmin || actorAccess.isDepartmentWide || actorAccess.tier !== "staff") {
+    return { allowed: true };
+  }
+  return {
+    allowed: false,
+    status: 403,
+    error: "Chỉ Quản trị viên hoặc Quản lý khoa/bộ phận/phòng mới có quyền chỉnh sửa hoặc ghi đè số liệu báo cáo.",
+  };
+}
+
+function sanitizeReportCellValue(val: unknown): number | "LT" {
+  if (val === "LT") return "LT";
+  const num = Number(val);
+  if (!Number.isFinite(num) || num < 0) return 0;
+  return Math.min(1_000_000, Math.round(num));
+}
+
+function sanitizeReportArchiveItems(rawItems: unknown): Record<string, unknown>[] {
+  if (!Array.isArray(rawItems)) return [];
+  return rawItems
+    .slice(0, 500)
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object" && !Array.isArray(item)))
+    .map((item, idx) => {
+      const id = String(item.id || `SRV-${idx + 1}`).trim().slice(0, 120);
+      const category = String(item.category || "Khác").trim().slice(0, 120);
+      const name = String(item.name || id).trim().slice(0, 200);
+      const cleanDaily: Record<string, { bh: number | "LT"; nd: number | "LT" }> = {};
+      if (item.dailyData && typeof item.dailyData === "object" && !Array.isArray(item.dailyData)) {
+        for (const [k, v] of Object.entries(item.dailyData as Record<string, unknown>)) {
+          const dayNum = Number(k);
+          if (!Number.isInteger(dayNum) || dayNum < 1 || dayNum > 31) continue;
+          if (!v || typeof v !== "object" || Array.isArray(v)) continue;
+          const cellObj = v as Record<string, unknown>;
+          cleanDaily[String(dayNum)] = {
+            bh: sanitizeReportCellValue(cellObj.bh),
+            nd: sanitizeReportCellValue(cellObj.nd),
+          };
+        }
+      }
+      const cleanManual: Record<string, { updatedAt: string; updatedBy: string }> = {};
+      if (item.manualDays && typeof item.manualDays === "object" && !Array.isArray(item.manualDays)) {
+        for (const [k, v] of Object.entries(item.manualDays as Record<string, unknown>)) {
+          const dayNum = Number(k);
+          if (!Number.isInteger(dayNum) || dayNum < 1 || dayNum > 31) continue;
+          if (!v || typeof v !== "object" || Array.isArray(v)) continue;
+          const m = v as Record<string, unknown>;
+          cleanManual[String(dayNum)] = {
+            updatedAt: String(m.updatedAt || "").trim().slice(0, 48),
+            updatedBy: String(m.updatedBy || "").trim().slice(0, 120),
+          };
+        }
+      }
+      const out: Record<string, unknown> = {
+        id,
+        category,
+        name,
+        dailyData: cleanDaily,
+      };
+      if (Object.keys(cleanManual).length > 0) {
+        out.manualDays = cleanManual;
+      }
+      if (typeof item.lastSyncedAt === "string" && item.lastSyncedAt.trim()) {
+        out.lastSyncedAt = item.lastSyncedAt.trim().slice(0, 48);
+      }
+      return out;
+    });
+}
+
 export async function isSessionSystemAdmin(req: Request): Promise<boolean> {
   const pool = getPool();
-  if (!pool) return true;
+  const policy = evaluateNonPgAccessPolicy(process.env.NODE_ENV, Boolean(pool));
+  if (policy === "fail_closed") return false;
+  if (policy === "dev_preview") return true;
+  if (!pool) return false;
   const session = (req as AuthedRequest).pgSession;
   if (!session) return false;
   try {
@@ -1699,9 +2513,23 @@ export async function isSessionSystemAdmin(req: Request): Promise<boolean> {
 
 export async function requireAdminAuth(req: Request, res: Response, next: NextFunction) {
   const pool = getPool();
-  if (!pool) {
+  const policy = evaluateNonPgAccessPolicy(process.env.NODE_ENV, Boolean(pool));
+  if (policy === "fail_closed") {
+    return res.status(503).json({
+      success: false,
+      error: "Hệ thống yêu cầu cấu hình PostgreSQL (EXTERNAL_DATABASE_URL) trong môi trường vận hành.",
+    });
+  }
+  if (policy === "dev_preview") {
+    if (String(req.headers["x-requested-with"] || "").trim() !== "CLSWorkHub") {
+      return res.status(403).json({
+        success: false,
+        error: "Thiếu header xác thực yêu cầu nội bộ (X-Requested-With).",
+      });
+    }
     return next();
   }
+  if (!pool) return;
   return requirePgAuth(req as AuthedRequest, res, async () => {
     try {
       const session = (req as AuthedRequest).pgSession!;
@@ -1716,7 +2544,7 @@ export async function requireAdminAuth(req: Request, res: Response, next: NextFu
     } catch (err: any) {
       res.status(500).json({
         success: false,
-        error: err?.message || "Lỗi kiểm tra phân quyền Admin.",
+        error: sanitizePublicServerError(err, "Lỗi kiểm tra phân quyền Admin."),
       });
     }
   });
@@ -1775,8 +2603,8 @@ function reconcileSensitiveBucketOnSave(
             ? prevPass
             : hashPasswordScrypt(prevPass);
         } else {
-          const defaultPlain = uid === "USR-ADMIN" ? "admin" : "123456";
-          copy.password = hashPasswordScrypt(defaultPlain);
+          const randomSecret = crypto.randomBytes(24).toString("base64url");
+          copy.password = hashPasswordScrypt(randomSecret);
         }
       }
       return copy;
@@ -1917,6 +2745,238 @@ export async function saveTelegramConfigToDb(params: {
   };
 }
 
+const MAX_UPLOAD_FILE_BYTES = 15 * 1024 * 1024;
+const ALLOWED_UPLOAD_SCOPES = new Set<string>([
+  "general",
+  "chat",
+  "documents",
+  "equipment",
+  "certificates",
+  "reports",
+  "avatar",
+]);
+const BLOCKED_UPLOAD_EXTENSIONS = new Set<string>([
+  "html",
+  "htm",
+  "xhtml",
+  "svg",
+  "svgz",
+  "js",
+  "mjs",
+  "cjs",
+  "ts",
+  "jsx",
+  "tsx",
+  "php",
+  "phtml",
+  "jsp",
+  "asp",
+  "aspx",
+  "exe",
+  "dll",
+  "bat",
+  "cmd",
+  "ps1",
+  "vbs",
+  "vbe",
+  "sh",
+  "bash",
+  "msi",
+  "scr",
+  "jar",
+  "hta",
+  "swf",
+  "xml",
+  "xsl",
+  "xslt",
+]);
+const BLOCKED_UPLOAD_MIMES = new Set<string>([
+  "text/html",
+  "application/xhtml+xml",
+  "image/svg+xml",
+  "application/javascript",
+  "text/javascript",
+  "application/x-javascript",
+  "application/ecmascript",
+  "application/x-msdownload",
+  "application/x-msdos-program",
+  "application/x-sh",
+  "application/x-csh",
+  "application/xml",
+  "text/xml",
+  "application/x-shockwave-flash",
+]);
+const SAFE_INLINE_PREVIEW_MIMES = new Set<string>([
+  "image/png",
+  "image/jpeg",
+  "image/jpg",
+  "image/gif",
+  "image/webp",
+  "application/pdf",
+  "text/plain",
+]);
+
+export function validatePreferenceValue(
+  prefKey: string,
+  rawValue: unknown
+): { valid: true; value: unknown } | { valid: false; error: string } {
+  if (prefKey === "theme_mode") {
+    if (rawValue === "light" || rawValue === "dark" || rawValue === "system") {
+      return { valid: true, value: rawValue };
+    }
+    return { valid: false, error: "Giá trị giao diện (theme_mode) không hợp lệ." };
+  }
+
+  if (prefKey === "known_report_years") {
+    if (!Array.isArray(rawValue)) {
+      return { valid: false, error: "Danh sách năm báo cáo không hợp lệ." };
+    }
+    const years = Array.from(
+      new Set(
+        rawValue
+          .map((y) => Number(y))
+          .filter((y) => Number.isInteger(y) && y >= 1900 && y <= 2100)
+      )
+    )
+      .sort((a, b) => a - b)
+      .slice(0, 30);
+    return { valid: true, value: years };
+  }
+
+  if (
+    prefKey === "quick_access_pins" ||
+    prefKey === "pinned_clinical_services" ||
+    prefKey === "recent_searches"
+  ) {
+    if (!Array.isArray(rawValue)) {
+      return { valid: false, error: `Giá trị tùy chọn "${prefKey}" phải là một danh sách.` };
+    }
+    const cap = prefKey === "pinned_clinical_services" ? 80 : prefKey === "quick_access_pins" ? 40 : 30;
+    const cleaned = rawValue
+      .slice(0, cap)
+      .map((item) => (typeof item === "string" ? item.trim().slice(0, 120) : ""))
+      .filter(Boolean);
+    return { valid: true, value: cleaned };
+  }
+
+  return { valid: false, error: "Preference key không hợp lệ." };
+}
+
+export function validateUploadFileInput(input: {
+  filename?: unknown;
+  mimeType?: unknown;
+  scope?: unknown;
+  dataBase64?: unknown;
+}):
+  | { valid: true; filename: string; mimeType: string; scope: string; content: Buffer }
+  | { valid: false; status: number; error: string } {
+  const rawName = String(input.filename || "attachment.bin").trim();
+  const baseName = rawName.split(/[\\/]/).pop() || "attachment.bin";
+  const filename =
+    baseName
+      .replace(/[\r\n\0"<>|:*?]+/g, "_")
+      .trim()
+      .slice(0, 180) || "attachment.bin";
+
+  const extMatch = filename.toLowerCase().match(/\.([a-z0-9]{1,12})$/);
+  const ext = extMatch ? extMatch[1] : "";
+  const cleanMime =
+    String(input.mimeType || "application/octet-stream")
+      .split(";")[0]
+      .trim()
+      .toLowerCase()
+      .slice(0, 120) || "application/octet-stream";
+
+  if (
+    (ext && BLOCKED_UPLOAD_EXTENSIONS.has(ext)) ||
+    BLOCKED_UPLOAD_MIMES.has(cleanMime) ||
+    cleanMime.includes("html") ||
+    cleanMime.includes("svg") ||
+    cleanMime.includes("javascript") ||
+    cleanMime.includes("xml")
+  ) {
+    return {
+      valid: false,
+      status: 400,
+      error: "Định dạng tệp chứa mã thực thi hoặc script không được phép tải lên hệ thống.",
+    };
+  }
+
+  const rawScope = String(input.scope || "general").trim().toLowerCase().slice(0, 40);
+  const scope = ALLOWED_UPLOAD_SCOPES.has(rawScope) ? rawScope : "general";
+
+  const rawBase64 = typeof input.dataBase64 === "string" ? input.dataBase64.trim() : "";
+  if (!rawBase64) {
+    return { valid: false, status: 400, error: "Thiếu dữ liệu tệp tải lên." };
+  }
+  const commaIdx = rawBase64.indexOf(",");
+  const cleanB64 = (
+    rawBase64.startsWith("data:") && commaIdx >= 0 ? rawBase64.slice(commaIdx + 1) : rawBase64
+  ).replace(/\s+/g, "");
+
+  if (!cleanB64 || cleanB64.length % 4 === 1 || !/^[A-Za-z0-9+/]+={0,2}$/.test(cleanB64)) {
+    return { valid: false, status: 400, error: "Dữ liệu mã hóa tệp (base64) không hợp lệ." };
+  }
+
+  const content = Buffer.from(cleanB64, "base64");
+  if (content.length === 0) {
+    return { valid: false, status: 400, error: "Tệp trống hoặc mã hóa không hợp lệ." };
+  }
+  if (content.length > MAX_UPLOAD_FILE_BYTES) {
+    return {
+      valid: false,
+      status: 413,
+      error: "Kích thước tệp vượt quá giới hạn 15MB cho lưu trữ trực tiếp trên máy chủ.",
+    };
+  }
+
+  return {
+    valid: true,
+    filename,
+    mimeType: cleanMime,
+    scope,
+    content,
+  };
+}
+
+export function resolveFileDownloadHeaders(params: {
+  filename: string;
+  mimeType: string;
+  forceDownload?: boolean;
+}): Record<string, string> {
+  const cleanName = (params.filename || "attachment.bin").replace(/[\r\n\0/\\]+/g, "_").slice(0, 180);
+  const asciiFallback = cleanName.replace(/[^\x20-\x7E]/g, "_").replace(/["\\]/g, "_") || "download";
+  const lowerMime = String(params.mimeType || "application/octet-stream")
+    .split(";")[0]
+    .trim()
+    .toLowerCase();
+
+  const isUnsafeActiveType =
+    lowerMime.includes("html") ||
+    lowerMime.includes("svg") ||
+    lowerMime.includes("xml") ||
+    lowerMime.includes("javascript") ||
+    /\.(html?|xhtml|svgz?|m?js|cjs|xml|xslt?|php|sh|bat|cmd|ps1|exe|dll)$/i.test(cleanName);
+
+  const canInlinePreview =
+    !params.forceDownload && !isUnsafeActiveType && SAFE_INLINE_PREVIEW_MIMES.has(lowerMime);
+
+  const safeContentType = isUnsafeActiveType
+    ? "application/octet-stream"
+    : lowerMime || "application/octet-stream";
+  const dispositionType = canInlinePreview ? "inline" : "attachment";
+  const encodedName = encodeURIComponent(cleanName);
+
+  return {
+    "Content-Type": safeContentType,
+    "Content-Disposition": `${dispositionType}; filename="${asciiFallback}"; filename*=UTF-8''${encodedName}`,
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": "default-src 'none'; sandbox",
+    "Cross-Origin-Resource-Policy": "same-origin",
+    "Cache-Control": "private, max-age=86400",
+  };
+}
+
 export function registerPostgresSyncRoutes(app: Express): void {
   // 1. Database configuration & health status (safe metadata only)
   app.get("/api/db/status", async (req, res) => {
@@ -2023,9 +3083,11 @@ export function registerPostgresSyncRoutes(app: Express): void {
         avatar: u.avatar || "",
       }));
 
+      const hasEnvBootstrapPassword = (process.env.INITIAL_ADMIN_PASSWORD || "").trim().length >= 6;
       return res.json({
         configured: true,
         hasCloudUsers: existsInDb,
+        requiresInitialSetup: !existsInDb && !hasEnvBootstrapPassword,
         authenticated: Boolean(session),
         sessionUser: session
           ? { id: session.userId, name: session.name, role: session.role }
@@ -2036,10 +3098,131 @@ export function registerPostgresSyncRoutes(app: Express): void {
       return res.status(500).json({
         configured: true,
         hasCloudUsers: false,
+        requiresInitialSetup: false,
         authenticated: false,
         staff: [],
-        error: err?.message || "Không thể đọc danh sách cán bộ từ PostgreSQL.",
+        error: sanitizePublicServerError(err, "Không thể đọc danh sách cán bộ từ PostgreSQL."),
       });
+    }
+  });
+
+  // 2B. One-Time Initial Admin Password Setup (ONLY allowed when PostgreSQL users bucket is empty)
+  app.post("/api/auth/setup-initial-admin", async (req, res) => {
+    const pool = getPool();
+    if (!pool) {
+      return res.status(503).json({
+        success: false,
+        error: "EXTERNAL_DATABASE_URL chưa được cấu hình trên server.",
+      });
+    }
+
+    const rateKey = getAuthRateKey(req, "initial_setup");
+    if (checkAuthRateLimited(rateKey)) {
+      return res.status(429).json({
+        success: false,
+        error: "Quá nhiều lần thử thiết lập mật khẩu ban đầu. Vui lòng thử lại sau ít phút.",
+      });
+    }
+
+    const cleanPass = String(req.body?.password || "");
+    if (cleanPass.length < 6 || cleanPass.length > 128) {
+      recordAuthFailure(rateKey);
+      return res.status(400).json({
+        success: false,
+        error: "Mật khẩu Quản trị viên ban đầu phải từ 6 đến 128 ký tự.",
+      });
+    }
+
+    const client = await pool.connect();
+    try {
+      await ensureSchema(pool);
+      await client.query("BEGIN");
+      const existingRes = await client.query<{ items: unknown }>(
+        `SELECT items FROM app_buckets WHERE bucket_key = 'users' FOR UPDATE`
+      );
+      const existingUsers = Array.isArray(existingRes.rows[0]?.items)
+        ? existingRes.rows[0].items
+        : [];
+      if (existingUsers.length > 0) {
+        recordAuthFailure(rateKey);
+        await client.query("ROLLBACK");
+        return res.status(409).json({
+          success: false,
+          error: "Hệ thống đã có tài khoản Quản trị viên. Vui lòng đăng nhập bằng mật khẩu hiện tại.",
+        });
+      }
+
+      const initialAdmin: Record<string, unknown> = {
+        ...FALLBACK_ADMIN_RECORD,
+        status: "Active",
+        managementLevel: "admin",
+        password: hashPasswordScrypt(cleanPass),
+      };
+      const nowMs = Date.now();
+      await client.query(
+        `INSERT INTO app_buckets (bucket_key, items, item_count, updated_by_id, updated_by_name, updated_at_ms, updated_at)
+         VALUES ('users', $1::jsonb, 1, $2, $3, $4, NOW())
+         ON CONFLICT (bucket_key)
+         DO UPDATE SET
+           items = EXCLUDED.items,
+           item_count = EXCLUDED.item_count,
+           updated_by_id = EXCLUDED.updated_by_id,
+           updated_by_name = EXCLUDED.updated_by_name,
+           updated_at_ms = EXCLUDED.updated_at_ms,
+           updated_at = NOW()`,
+        [JSON.stringify([initialAdmin]), FALLBACK_ADMIN_RECORD.id, FALLBACK_ADMIN_RECORD.name, nowMs]
+      );
+      await syncNormalizedRowsFromBucketInTx(
+        client,
+        "users",
+        [initialAdmin],
+        FALLBACK_ADMIN_RECORD.id,
+        FALLBACK_ADMIN_RECORD.name,
+        nowMs,
+        true
+      );
+      await client.query("COMMIT");
+      clearAuthFailures(rateKey);
+
+      const [secret, revocationState] = await Promise.all([
+        getSessionSecret(pool),
+        loadSessionRevocationState(pool),
+      ]);
+      const minUserIat = revocationState.userMinIatMs[FALLBACK_ADMIN_RECORD.id] || 0;
+      const issuedAtMs = Math.max(Date.now(), minUserIat);
+      const token = signSessionToken(
+        {
+          userId: FALLBACK_ADMIN_RECORD.id,
+          role: FALLBACK_ADMIN_RECORD.role,
+          name: FALLBACK_ADMIN_RECORD.name,
+          iat: issuedAtMs,
+          exp: Date.now() + SESSION_TTL_MS,
+          jti: crypto.randomUUID(),
+        },
+        secret
+      );
+      setSessionCookie(req, res, token);
+
+      return res.json({
+        success: true,
+        token,
+        user: {
+          id: FALLBACK_ADMIN_RECORD.id,
+          name: FALLBACK_ADMIN_RECORD.name,
+          role: FALLBACK_ADMIN_RECORD.role,
+          department: FALLBACK_ADMIN_RECORD.department,
+          title: FALLBACK_ADMIN_RECORD.title,
+          avatar: FALLBACK_ADMIN_RECORD.avatar,
+        },
+      });
+    } catch (err: any) {
+      await client.query("ROLLBACK").catch(() => {});
+      return res.status(500).json({
+        success: false,
+        error: sanitizePublicServerError(err, "Không thể khởi tạo mật khẩu Quản trị viên ban đầu."),
+      });
+    } finally {
+      client.release();
     }
   });
 
@@ -2112,29 +3295,46 @@ export function registerPostgresSyncRoutes(app: Express): void {
         });
       }
 
-      const expectedPass =
-        matched.password ||
-        (matched.id === "USR-ADMIN" || matched.role === "Admin" ? "admin" : "123456");
-
-      if (!verifyPasswordConstantTime(cleanPass, expectedPass)) {
-        recordAuthFailure(rateKey);
-        return res.status(401).json({
-          success: false,
-          error: "Mật khẩu không chính xác.",
-        });
+      if (existsInDb) {
+        const credCheck = verifyStoredCredentialStrict(matched.password, cleanPass);
+        if (!credCheck.valid) {
+          recordAuthFailure(rateKey);
+          return res.status(401).json({
+            success: false,
+            error:
+              credCheck.reason === "MISSING_PASSWORD"
+                ? "Tài khoản chưa được thiết lập mật khẩu. Vui lòng liên hệ Quản trị viên để cấp mật khẩu mới."
+                : "Mật khẩu không chính xác.",
+          });
+        }
+      } else {
+        const bootstrapCheck = verifyBootstrapAdminCredential(
+          cleanPass,
+          process.env.INITIAL_ADMIN_PASSWORD
+        );
+        if (!bootstrapCheck.valid) {
+          recordAuthFailure(rateKey);
+          return res.status(401).json({
+            success: false,
+            error:
+              bootstrapCheck.reason === "BOOTSTRAP_PASSWORD_NOT_SET"
+                ? "Hệ thống chưa thiết lập mật khẩu Quản trị viên ban đầu. Vui lòng thiết lập mật khẩu Admin lần đầu."
+                : "Mật khẩu không chính xác.",
+          });
+        }
       }
 
       clearAuthFailures(rateKey);
 
-      // Transparently upgrade legacy plaintext DB password to salted scrypt hash on successful login
-      if (existsInDb && !isHashedPassword(matched.password)) {
+      // Persist hashed scrypt password in DB (initial bootstrap or legacy plaintext upgrade)
+      if (!existsInDb || !isHashedPassword(matched.password)) {
         const client = await pool.connect();
         try {
           await client.query("BEGIN");
           const curRes = await client.query<{ items: unknown }>(
             `SELECT items FROM app_buckets WHERE bucket_key = 'users' FOR UPDATE`
           );
-          if (Array.isArray(curRes.rows[0]?.items)) {
+          if (Array.isArray(curRes.rows[0]?.items) && curRes.rows[0].items.length > 0) {
             const nextUsers = curRes.rows[0].items.map((item: any) =>
               item && item.id === matched!.id
                 ? { ...item, password: hashPasswordScrypt(cleanPass) }
@@ -2153,6 +3353,29 @@ export function registerPostgresSyncRoutes(app: Express): void {
               Date.now(),
               false
             );
+          } else if (!existsInDb) {
+            const seededAdmin: Record<string, unknown> = {
+              ...FALLBACK_ADMIN_RECORD,
+              status: "Active",
+              managementLevel: "admin",
+              password: hashPasswordScrypt(cleanPass),
+            };
+            const seedNow = Date.now();
+            await client.query(
+              `INSERT INTO app_buckets (bucket_key, items, item_count, updated_by_id, updated_by_name, updated_at_ms, updated_at)
+               VALUES ('users', $1::jsonb, 1, $2, $3, $4, NOW())
+               ON CONFLICT (bucket_key) DO NOTHING`,
+              [JSON.stringify([seededAdmin]), matched!.id, matched!.name || "Admin", seedNow]
+            );
+            await syncNormalizedRowsFromBucketInTx(
+              client,
+              "users",
+              [seededAdmin],
+              matched!.id,
+              matched!.name || "Admin",
+              seedNow,
+              false
+            );
           }
           await client.query("COMMIT");
         } catch {
@@ -2162,12 +3385,20 @@ export function registerPostgresSyncRoutes(app: Express): void {
         }
       }
 
-      const secret = await getSessionSecret(pool);
+      const [secret, revocationState] = await Promise.all([
+        getSessionSecret(pool),
+        loadSessionRevocationState(pool),
+      ]);
+      const nowMs = Date.now();
+      const minUserIat = revocationState.userMinIatMs[matched.id] || 0;
+      const issuedAtMs = Math.max(nowMs, minUserIat);
       const sessionPayload: PgSessionPayload = {
         userId: matched.id,
         role: matched.role || "Staff",
         name: matched.name || "Cán bộ CLS",
-        exp: Date.now() + SESSION_TTL_MS,
+        iat: issuedAtMs,
+        exp: nowMs + SESSION_TTL_MS,
+        jti: crypto.randomUUID(),
       };
       const token = signSessionToken(sessionPayload, secret);
       setSessionCookie(req, res, token);
@@ -2189,7 +3420,7 @@ export function registerPostgresSyncRoutes(app: Express): void {
       console.error("[PostgresSync] Login error:", err);
       return res.status(500).json({
         success: false,
-        error: err?.message || "Lỗi đăng nhập với PostgreSQL.",
+        error: sanitizePublicServerError(err, "Lỗi đăng nhập với PostgreSQL."),
       });
     }
   });
@@ -2237,16 +3468,17 @@ export function registerPostgresSyncRoutes(app: Express): void {
       }
 
       const target = list[idx];
-      const expectedPass =
-        target.password ||
-        (target.id === "USR-ADMIN" || target.role === "Admin" ? "admin" : "123456");
+      const credCheck = verifyStoredCredentialStrict(target.password, cleanOld);
 
-      if (!verifyPasswordConstantTime(cleanOld, expectedPass)) {
+      if (!credCheck.valid) {
         recordAuthFailure(rateKey);
         await client.query("ROLLBACK");
         return res.status(401).json({
           success: false,
-          error: "Mật khẩu hiện tại không đúng.",
+          error:
+            credCheck.reason === "MISSING_PASSWORD"
+              ? "Tài khoản chưa có mật khẩu hiện tại hợp lệ. Vui lòng liên hệ Quản trị viên để đặt lại mật khẩu."
+              : "Mật khẩu hiện tại không đúng.",
         });
       }
 
@@ -2276,6 +3508,21 @@ export function registerPostgresSyncRoutes(app: Express): void {
       );
       await client.query("COMMIT");
 
+      const cutoffMs = await revokeUserSessionsInDb(pool, [session.userId]);
+      const secret = await getSessionSecret(pool);
+      const rotatedToken = signSessionToken(
+        {
+          userId: session.userId,
+          role: session.role,
+          name: session.name,
+          iat: cutoffMs,
+          exp: Date.now() + SESSION_TTL_MS,
+          jti: crypto.randomUUID(),
+        },
+        secret
+      );
+      setSessionCookie(req, res, rotatedToken);
+
       broadcastPostgresChange(pool, {
         type: "bucket",
         key: "users",
@@ -2286,6 +3533,7 @@ export function registerPostgresSyncRoutes(app: Express): void {
       return res.json({
         success: true,
         message: "Đổi mật khẩu thành công!",
+        token: rotatedToken,
         updatedAtMs: nowMs,
       });
     } catch (err: any) {
@@ -2293,7 +3541,7 @@ export function registerPostgresSyncRoutes(app: Express): void {
       console.error("[PostgresSync] change-password error:", err);
       return res.status(500).json({
         success: false,
-        error: err?.message || "Lỗi cập nhật mật khẩu.",
+        error: sanitizePublicServerError(err, "Lỗi cập nhật mật khẩu."),
       });
     } finally {
       client.release();
@@ -2381,6 +3629,9 @@ export function registerPostgresSyncRoutes(app: Express): void {
       );
       await client.query("COMMIT");
 
+      await revokeUserSessionsInDb(pool, [targetId]);
+      closeActiveStreamsForUser(targetId);
+
       broadcastPostgresChange(pool, {
         type: "bucket",
         key: "users",
@@ -2398,7 +3649,7 @@ export function registerPostgresSyncRoutes(app: Express): void {
       console.error("[PostgresSync] reset-password error:", err);
       return res.status(500).json({
         success: false,
-        error: err?.message || "Lỗi đặt lại mật khẩu.",
+        error: sanitizePublicServerError(err, "Lỗi đặt lại mật khẩu."),
       });
     } finally {
       client.release();
@@ -2481,7 +3732,7 @@ export function registerPostgresSyncRoutes(app: Express): void {
       await client.query("ROLLBACK").catch(() => {});
       return res.status(500).json({
         success: false,
-        error: err?.message || "Không thể ghi nhận yêu cầu khôi phục mật khẩu.",
+        error: sanitizePublicServerError(err, "Không thể ghi nhận yêu cầu khôi phục mật khẩu."),
       });
     } finally {
       client.release();
@@ -2496,14 +3747,22 @@ export function registerPostgresSyncRoutes(app: Express): void {
     }
     const { session } = await resolveSession(req);
     if (!session) {
+      clearSessionCookie(req, res);
       return res.json({ configured: true, authenticated: false, sessionUser: null });
     }
-    const secret = await getSessionSecret(pool);
+    const [secret, revocationState] = await Promise.all([
+      getSessionSecret(pool),
+      loadSessionRevocationState(pool),
+    ]);
+    const nowMs = Date.now();
+    const minUserIat = revocationState.userMinIatMs[session.userId] || 0;
     const refreshedPayload: PgSessionPayload = {
       userId: session.userId,
       role: session.role,
       name: session.name,
-      exp: Date.now() + SESSION_TTL_MS,
+      iat: Math.max(nowMs, minUserIat),
+      exp: nowMs + SESSION_TTL_MS,
+      jti: crypto.randomUUID(),
     };
     const token = signSessionToken(refreshedPayload, secret);
     setSessionCookie(req, res, token);
@@ -2515,8 +3774,27 @@ export function registerPostgresSyncRoutes(app: Express): void {
     });
   });
 
-  // 4. Logout
-  app.post("/api/auth/logout", (req, res) => {
+  // 4. Logout (revokes current session token server-side & clears cookie)
+  app.post("/api/auth/logout", async (req, res) => {
+    if (!verifyMutationOriginOrHeader(req)) {
+      return res.status(403).json({
+        success: false,
+        error: "Yêu cầu đăng xuất không hợp lệ (Origin CSRF check).",
+      });
+    }
+    const pool = getPool();
+    const rawToken = extractTokenFromRequest(req);
+    if (pool && rawToken) {
+      try {
+        const secret = await getSessionSecret(pool);
+        const parsed = verifySessionToken(rawToken, secret);
+        if (parsed) {
+          await recordRevokedTokenInDb(pool, getTokenRevocationKey(parsed, rawToken), parsed.exp);
+        }
+      } catch {
+        // ignore revocation lookup error during logout cleanup
+      }
+    }
     clearSessionCookie(req, res);
     res.json({ success: true });
   });
@@ -2617,7 +3895,7 @@ export function registerPostgresSyncRoutes(app: Express): void {
       console.error("[PostgresSync] /api/db/state error:", err);
       res.status(500).json({
         success: false,
-        error: err?.message || "Không thể tải dữ liệu từ PostgreSQL.",
+        error: sanitizePublicServerError(err, "Không thể tải dữ liệu từ PostgreSQL."),
       });
     }
   });
@@ -2677,7 +3955,7 @@ export function registerPostgresSyncRoutes(app: Express): void {
       console.error("[PostgresSync] /api/db/changes error:", err);
       res.status(500).json({
         success: false,
-        error: err?.message || "Lỗi kiểm tra đồng bộ PostgreSQL.",
+        error: sanitizePublicServerError(err, "Lỗi kiểm tra đồng bộ PostgreSQL."),
       });
     }
   });
@@ -2775,6 +4053,35 @@ export function registerPostgresSyncRoutes(app: Express): void {
         );
         await client.query("COMMIT");
 
+        if (bucketKey === "users" || bucketKey === "staff_profiles") {
+          const [{ users, existsInDb }, staffProfiles] = await Promise.all([
+            getStoredUsers(pool),
+            getStoredStaffProfiles(pool),
+          ]);
+          const blockedUserIds: string[] = [];
+          if (bucketKey === "users" && existsInDb) {
+            const nextIdSet = new Set(users.map((u) => u.id));
+            for (const prev of existingItems) {
+              const pid = typeof prev?.id === "string" ? prev.id.trim() : "";
+              if (pid && !nextIdSet.has(pid)) blockedUserIds.push(pid);
+            }
+          }
+          for (const u of users) {
+            if (
+              isUserAccountBlockedOrResigned(
+                { id: u.id, name: u.name, role: u.role as User["role"], status: typeof u.status === "string" ? u.status : undefined },
+                staffProfiles
+              )
+            ) {
+              blockedUserIds.push(u.id);
+            }
+          }
+          if (blockedUserIds.length > 0) {
+            await revokeUserSessionsInDb(pool, blockedUserIds);
+            blockedUserIds.forEach((uid) => closeActiveStreamsForUser(uid));
+          }
+        }
+
         res.json({
           success: true,
           bucketKey,
@@ -2798,12 +4105,12 @@ export function registerPostgresSyncRoutes(app: Express): void {
       console.error("[PostgresSync] PUT bucket error:", err);
       res.status(500).json({
         success: false,
-        error: err?.message || "Không thể lưu dữ liệu vào PostgreSQL.",
+        error: sanitizePublicServerError(err, "Không thể lưu dữ liệu vào PostgreSQL."),
       });
     }
   });
 
-  // 8. Upsert Single Report Archive Month (authenticated + optimistic concurrency)
+  // 8. Upsert Single Report Archive Month (authenticated + RBAC + optimistic concurrency)
   app.put("/api/db/report-archive/:archiveKey", requirePgAuth, async (req: AuthedRequest, res) => {
     try {
       const archiveKey = String(req.params.archiveKey || "").trim();
@@ -2813,7 +4120,7 @@ export function registerPostgresSyncRoutes(app: Express): void {
 
       const year = Number(req.body?.year);
       const monthKey = String(req.body?.monthKey || "").trim().slice(0, 24);
-      const safeItems = Array.isArray(req.body?.items) ? req.body.items.slice(0, 500) : [];
+      const safeItems = sanitizeReportArchiveItems(req.body?.items);
       const expectedUpdatedAtMs = Number(req.body?.expectedUpdatedAtMs || 0) || 0;
       const forceOverwrite = Boolean(req.body?.forceOverwrite);
       if (!Number.isInteger(year) || year < 1900 || year > 2100 || !monthKey) {
@@ -2823,6 +4130,14 @@ export function registerPostgresSyncRoutes(app: Express): void {
       const pool = getPool()!;
       await ensureSchema(pool);
       const session = req.pgSession!;
+      const { actorAccess, matchedDbUser } = await resolveServerRbacContext(pool, session);
+      const reportRbac = evaluateReportArchiveWritePolicy(actorAccess, matchedDbUser);
+      if (reportRbac.allowed === false) {
+        return res.status(reportRbac.status).json({
+          success: false,
+          error: reportRbac.error,
+        });
+      }
 
       const client = await pool.connect();
       try {
@@ -2897,7 +4212,7 @@ export function registerPostgresSyncRoutes(app: Express): void {
       console.error("[PostgresSync] PUT report archive error:", err);
       res.status(500).json({
         success: false,
-        error: err?.message || "Không thể lưu báo cáo tháng lên PostgreSQL.",
+        error: sanitizePublicServerError(err, "Không thể lưu báo cáo tháng lên PostgreSQL."),
       });
     }
   });
@@ -2909,16 +4224,15 @@ export function registerPostgresSyncRoutes(app: Express): void {
       await ensureSchema(pool);
       const session = req.pgSession!;
 
-      const countRes = await pool.query<{ cnt: string }>(`SELECT COUNT(*)::text AS cnt FROM app_buckets`);
-      const existingBuckets = parseInt(countRes.rows[0]?.cnt || "0", 10);
-      if (existingBuckets > 0) {
-        const { actorAccess } = await resolveServerRbacContext(pool, session);
-        if (!actorAccess.isSystemAdmin) {
-          return res.status(403).json({
-            success: false,
-            error: "Chỉ Admin mới có quyền ghi đè toàn bộ cơ sở dữ liệu PostgreSQL.",
-          });
-        }
+      const { actorAccess, matchedDbUser } = await resolveServerRbacContext(pool, session);
+      if (
+        (matchedDbUser && String(matchedDbUser.status || "").trim().toLowerCase() === "inactive") ||
+        !actorAccess.isSystemAdmin
+      ) {
+        return res.status(403).json({
+          success: false,
+          error: "Chỉ Admin hệ thống mới có quyền ghi đè hàng loạt cơ sở dữ liệu PostgreSQL.",
+        });
       }
 
       const rawBuckets = (req.body?.buckets || {}) as Record<string, unknown>;
@@ -3004,6 +4318,34 @@ export function registerPostgresSyncRoutes(app: Express): void {
         }
 
         await client.query("COMMIT");
+
+        if (Object.prototype.hasOwnProperty.call(rawBuckets, "users") || Object.prototype.hasOwnProperty.call(rawBuckets, "staff_profiles")) {
+          const [{ users }, staffProfiles] = await Promise.all([
+            getStoredUsers(pool),
+            getStoredStaffProfiles(pool),
+          ]);
+          const prevUsers = existingSensitiveMap.get("users") || [];
+          const nextIdSet = new Set(users.map((u) => u.id));
+          const blockedUserIds: string[] = [];
+          for (const prev of prevUsers) {
+            const pid = typeof prev?.id === "string" ? prev.id.trim() : "";
+            if (pid && !nextIdSet.has(pid)) blockedUserIds.push(pid);
+          }
+          for (const u of users) {
+            if (
+              isUserAccountBlockedOrResigned(
+                { id: u.id, name: u.name, role: u.role as User["role"], status: typeof u.status === "string" ? u.status : undefined },
+                staffProfiles
+              )
+            ) {
+              blockedUserIds.push(u.id);
+            }
+          }
+          if (blockedUserIds.length > 0) {
+            await revokeUserSessionsInDb(pool, blockedUserIds);
+            blockedUserIds.forEach((uid) => closeActiveStreamsForUser(uid));
+          }
+        }
       } catch (txErr) {
         await client.query("ROLLBACK");
         throw txErr;
@@ -3028,7 +4370,7 @@ export function registerPostgresSyncRoutes(app: Express): void {
       console.error("[PostgresSync] Bulk push error:", err);
       res.status(500).json({
         success: false,
-        error: err?.message || "Lỗi đồng bộ hàng loạt lên PostgreSQL.",
+        error: sanitizePublicServerError(err, "Lỗi đồng bộ hàng loạt lên PostgreSQL."),
       });
     }
   });
@@ -3071,7 +4413,22 @@ export function registerPostgresSyncRoutes(app: Express): void {
       }
     }, 25000);
 
+    const sessionUserId = req.pgSession?.userId || "";
+    const closeStream = () => {
+      clearInterval(keepAliveTimer);
+      syncStreamClients.delete(onChange);
+      if (!res.writableEnded) {
+        try {
+          res.end();
+        } catch {
+          // ignore stream end error
+        }
+      }
+    };
+    const unregisterStream = registerActiveSseStream(sessionUserId, closeStream);
+
     req.on("close", () => {
+      unregisterStream();
       clearInterval(keepAliveTimer);
       syncStreamClients.delete(onChange);
     });
@@ -3193,7 +4550,7 @@ export function registerPostgresSyncRoutes(app: Express): void {
       console.error("[PostgresSync] /api/v2/changes error:", err);
       res.status(500).json({
         success: false,
-        error: err?.message || "Lỗi kiểm tra thay đổi từ PostgreSQL.",
+        error: sanitizePublicServerError(err, "Lỗi kiểm tra thay đổi từ PostgreSQL."),
       });
     }
   });
@@ -3476,6 +4833,33 @@ export function registerPostgresSyncRoutes(app: Express): void {
 
       await client.query("COMMIT");
 
+      if (touchedTypes.includes("users") || touchedTypes.includes("staff_profiles")) {
+        const [{ users }, staffProfiles] = await Promise.all([
+          getStoredUsers(pool),
+          getStoredStaffProfiles(pool),
+        ]);
+        const blockedUserIds: string[] = [];
+        for (const op of ops) {
+          if (op.entityType === "users" && op.op === "delete" && op.id) {
+            blockedUserIds.push(op.id);
+          }
+        }
+        for (const u of users) {
+          if (
+            isUserAccountBlockedOrResigned(
+              { id: u.id, name: u.name, role: u.role as User["role"], status: typeof u.status === "string" ? u.status : undefined },
+              staffProfiles
+            )
+          ) {
+            blockedUserIds.push(u.id);
+          }
+        }
+        if (blockedUserIds.length > 0) {
+          await revokeUserSessionsInDb(pool, blockedUserIds);
+          blockedUserIds.forEach((uid) => closeActiveStreamsForUser(uid));
+        }
+      }
+
       res.json({
         success: true,
         results,
@@ -3494,7 +4878,7 @@ export function registerPostgresSyncRoutes(app: Express): void {
       console.error("[PostgresSync] /api/v2/mutations error:", err);
       res.status(500).json({
         success: false,
-        error: err?.message || "Không thể ghi giao dịch dữ liệu vào PostgreSQL.",
+        error: sanitizePublicServerError(err, "Không thể ghi giao dịch dữ liệu vào PostgreSQL."),
       });
     } finally {
       client.release();
@@ -3518,16 +4902,16 @@ export function registerPostgresSyncRoutes(app: Express): void {
         .filter((c: unknown): c is Record<string, unknown> => Boolean(c && typeof c === "object"))
         .slice(0, 1500)
         .map((c) => ({
-          serviceId: String(c.serviceId || "").trim(),
-          category: String(c.category || "Khác").trim(),
-          name: String(c.name || "").trim(),
-          sortOrder: typeof c.sortOrder === "number" ? c.sortOrder : undefined,
+          serviceId: String(c.serviceId || "").trim().slice(0, 120),
+          category: String(c.category || "Khác").trim().slice(0, 120) || "Khác",
+          name: String(c.name || "").trim().slice(0, 200),
+          sortOrder: typeof c.sortOrder === "number" && Number.isFinite(c.sortOrder) ? c.sortOrder : undefined,
           day: Number(c.day),
-          bh: c.bh === "LT" ? "LT" : Number(c.bh || 0),
-          nd: c.nd === "LT" ? "LT" : Number(c.nd || 0),
+          bh: sanitizeReportCellValue(c.bh),
+          nd: sanitizeReportCellValue(c.nd),
           isManual: Boolean(c.isManual),
-          manualBy: typeof c.manualBy === "string" ? c.manualBy : undefined,
-          manualAt: typeof c.manualAt === "string" ? c.manualAt : undefined,
+          manualBy: typeof c.manualBy === "string" ? c.manualBy.trim().slice(0, 120) : undefined,
+          manualAt: typeof c.manualAt === "string" ? c.manualAt.trim().slice(0, 48) : undefined,
           forceOverwrite: Boolean(c.forceOverwrite),
         }))
         .filter((c) => c.serviceId && Number.isInteger(c.day) && c.day >= 1 && c.day <= 31);
@@ -3535,6 +4919,14 @@ export function registerPostgresSyncRoutes(app: Express): void {
       const pool = getPool()!;
       await ensureSchema(pool);
       const session = req.pgSession!;
+      const { actorAccess, matchedDbUser } = await resolveServerRbacContext(pool, session);
+      const reportRbac = evaluateReportArchiveWritePolicy(actorAccess, matchedDbUser);
+      if (reportRbac.allowed === false) {
+        return res.status(reportRbac.status).json({
+          success: false,
+          error: reportRbac.error,
+        });
+      }
       const nowMs = Date.now();
       const client = await pool.connect();
       let updatedItems: Record<string, unknown>[] = [];
@@ -3574,7 +4966,7 @@ export function registerPostgresSyncRoutes(app: Express): void {
       console.error("[PostgresSync] PUT /api/v2/reports cells error:", err);
       res.status(500).json({
         success: false,
-        error: err?.message || "Không thể lưu ô số liệu báo cáo.",
+        error: sanitizePublicServerError(err, "Không thể lưu ô số liệu báo cáo."),
       });
     }
   });
@@ -3606,7 +4998,7 @@ export function registerPostgresSyncRoutes(app: Express): void {
       }
       res.json({ success: true, preferences });
     } catch (err: any) {
-      res.status(500).json({ success: false, error: err?.message || "Lỗi tải tùy chọn người dùng." });
+      res.status(500).json({ success: false, error: sanitizePublicServerError(err, "Lỗi tải tùy chọn người dùng.") });
     }
   });
 
@@ -3616,11 +5008,26 @@ export function registerPostgresSyncRoutes(app: Express): void {
       if (!ALLOWED_PREF_KEYS.has(prefKey)) {
         return res.status(400).json({ success: false, error: "Preference key không hợp lệ." });
       }
+      const validated = validatePreferenceValue(prefKey, req.body?.value);
+      if (validated.valid === false) {
+        return res.status(400).json({ success: false, error: validated.error });
+      }
       const pool = getPool()!;
       await ensureSchema(pool);
       const session = req.pgSession!;
-      const targetUserId = GLOBAL_PREF_KEYS.has(prefKey) ? "__global__" : session.userId;
-      const value = req.body?.value ?? null;
+      const isGlobalPref = GLOBAL_PREF_KEYS.has(prefKey);
+      if (isGlobalPref) {
+        const { actorAccess, matchedDbUser } = await resolveServerRbacContext(pool, session);
+        const globalWritePolicy = evaluateReportArchiveWritePolicy(actorAccess, matchedDbUser);
+        if (globalWritePolicy.allowed === false) {
+          return res.status(403).json({
+            success: false,
+            error: "Chỉ Quản trị viên hoặc Quản lý khoa/bộ phận/phòng mới có quyền cập nhật tùy chọn dùng chung toàn khoa.",
+          });
+        }
+      }
+      const targetUserId = isGlobalPref ? "__global__" : session.userId;
+      const value = validated.value;
       const nowMs = Date.now();
 
       await pool.query(
@@ -3639,7 +5046,7 @@ export function registerPostgresSyncRoutes(app: Express): void {
         actorId: session.userId,
       });
     } catch (err: any) {
-      res.status(500).json({ success: false, error: err?.message || "Lỗi lưu tùy chọn người dùng." });
+      res.status(500).json({ success: false, error: sanitizePublicServerError(err, "Lỗi lưu tùy chọn người dùng.") });
     }
   });
 
@@ -3668,7 +5075,7 @@ export function registerPostgresSyncRoutes(app: Express): void {
       }
       res.json({ success: true, task, equipment });
     } catch (err: any) {
-      res.status(500).json({ success: false, error: err?.message || "Lỗi tải nhật ký nhắc nhở." });
+      res.status(500).json({ success: false, error: sanitizePublicServerError(err, "Lỗi tải nhật ký nhắc nhở.") });
     }
   });
 
@@ -3676,10 +5083,17 @@ export function registerPostgresSyncRoutes(app: Express): void {
     try {
       const scope = req.body?.scope === "equipment" ? "equipment" : req.body?.scope === "task" ? "task" : "";
       const targetId = String(req.body?.targetId || "").trim().slice(0, 120);
-      const lastRemindedAt = String(req.body?.lastRemindedAt || new Date().toISOString()).slice(0, 48);
-      const channel = typeof req.body?.channel === "string" ? req.body.channel.slice(0, 40) : null;
-      if (!scope || !targetId) {
-        return res.status(400).json({ success: false, error: "Thiếu scope hoặc targetId nhắc nhở." });
+      const rawTimestamp = String(req.body?.lastRemindedAt || "").trim().slice(0, 48);
+      const parsedTs = rawTimestamp ? Date.parse(rawTimestamp) : NaN;
+      const lastRemindedAt = Number.isFinite(parsedTs)
+        ? new Date(parsedTs).toISOString()
+        : new Date().toISOString();
+      const channel =
+        typeof req.body?.channel === "string"
+          ? req.body.channel.replace(/[\r\n\0<>]+/g, "").trim().slice(0, 40) || null
+          : null;
+      if (!scope || !targetId || !/^[a-zA-Z0-9_.:-]{1,120}$/.test(targetId)) {
+        return res.status(400).json({ success: false, error: "Thông tin scope hoặc targetId nhắc nhở không hợp lệ." });
       }
       const pool = getPool()!;
       await ensureSchema(pool);
@@ -3707,7 +5121,7 @@ export function registerPostgresSyncRoutes(app: Express): void {
         actorId: session.userId,
       });
     } catch (err: any) {
-      res.status(500).json({ success: false, error: err?.message || "Lỗi lưu nhật ký nhắc nhở." });
+      res.status(500).json({ success: false, error: sanitizePublicServerError(err, "Lỗi lưu nhật ký nhắc nhở.") });
     }
   });
 
@@ -3718,34 +5132,26 @@ export function registerPostgresSyncRoutes(app: Express): void {
       if (pool) await ensureSchema(pool);
       const session = (req as AuthedRequest).pgSession;
 
-      const filename = String(req.body?.filename || "attachment.bin").trim();
-      const mimeType = String(req.body?.mimeType || "application/octet-stream").trim();
-      const scope = String(req.body?.scope || "general").trim().slice(0, 40);
-      const rawBase64 = String(req.body?.dataBase64 || "");
-      if (!rawBase64) {
-        return res.status(400).json({ success: false, error: "Thiếu dữ liệu tệp tải lên." });
-      }
-      const commaIdx = rawBase64.indexOf(",");
-      const cleanB64 = rawBase64.startsWith("data:") && commaIdx >= 0 ? rawBase64.slice(commaIdx + 1) : rawBase64;
-      const content = Buffer.from(cleanB64, "base64");
-      const maxBytes = 15 * 1024 * 1024;
-      if (content.length === 0) {
-        return res.status(400).json({ success: false, error: "Tệp trống hoặc mã hóa không hợp lệ." });
-      }
-      if (content.length > maxBytes) {
-        return res.status(413).json({
+      const validated = validateUploadFileInput({
+        filename: req.body?.filename,
+        mimeType: req.body?.mimeType,
+        scope: req.body?.scope,
+        dataBase64: req.body?.dataBase64,
+      });
+      if (validated.valid === false) {
+        return res.status(validated.status).json({
           success: false,
-          error: "Kích thước tệp vượt quá giới hạn 15MB cho lưu trữ trực tiếp trên máy chủ.",
+          error: validated.error,
         });
       }
 
       const meta = await saveFileBlobToDb(pool, memoryFileBlobFallback, {
-        filename,
-        mimeType,
-        content,
+        filename: validated.filename,
+        mimeType: validated.mimeType,
+        content: validated.content,
         uploaderId: session?.userId,
         uploaderName: session?.name,
-        scope,
+        scope: validated.scope,
       });
 
       res.json({
@@ -3764,7 +5170,7 @@ export function registerPostgresSyncRoutes(app: Express): void {
       console.error("[PostgresSync] File upload error:", err);
       res.status(500).json({
         success: false,
-        error: err?.message || "Không thể lưu tệp lên máy chủ.",
+        error: sanitizePublicServerError(err, "Không thể lưu tệp lên máy chủ."),
       });
     }
   });
@@ -3783,32 +5189,22 @@ export function registerPostgresSyncRoutes(app: Express): void {
       }
 
       const { meta, content } = found;
-      const lowerMime = meta.mimeType.toLowerCase();
       const forceDownload = req.query.download === "1" || req.query.download === "true";
-      const isUnsafeActiveType =
-        lowerMime.includes("html") ||
-        lowerMime.includes("svg") ||
-        lowerMime.includes("xml") ||
-        lowerMime.includes("javascript") ||
-        /\.(html?|svg|js|mjs|xhtml)$/i.test(meta.filename);
+      const headers = resolveFileDownloadHeaders({
+        filename: meta.filename,
+        mimeType: meta.mimeType,
+        forceDownload,
+      });
 
-      const safeContentType = isUnsafeActiveType ? "application/octet-stream" : meta.mimeType;
-      const dispositionType = forceDownload || isUnsafeActiveType ? "attachment" : "inline";
-      const encodedName = encodeURIComponent(meta.filename);
-
-      res.setHeader("Content-Type", safeContentType);
-      res.setHeader(
-        "Content-Disposition",
-        `${dispositionType}; filename*=UTF-8''${encodedName}`
-      );
-      res.setHeader("X-Content-Type-Options", "nosniff");
-      res.setHeader("Cache-Control", "private, max-age=86400");
+      for (const [k, v] of Object.entries(headers)) {
+        res.setHeader(k, v);
+      }
       res.send(content);
     } catch (err: any) {
       console.error("[PostgresSync] File download error:", err);
       res.status(500).json({
         success: false,
-        error: err?.message || "Không thể tải tệp từ máy chủ.",
+        error: sanitizePublicServerError(err, "Không thể tải tệp từ máy chủ."),
       });
     }
   });

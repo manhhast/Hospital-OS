@@ -1,5 +1,6 @@
 import React from 'react';
 import { ExternalLink } from 'lucide-react';
+import { sanitizeExternalUrl } from '../../utils/safeUrl';
 
 interface MarkdownContentProps {
   content: string;
@@ -106,11 +107,14 @@ function renderInlineSegment(text: string, keyPrefix: string): React.ReactNode[]
       );
     } else {
       const linkMatch = raw.match(/^\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)$/);
-      if (linkMatch) {
+      const safeHref = linkMatch
+        ? sanitizeExternalUrl(linkMatch[2], { allowInternalFiles: false, fallback: '' })
+        : '';
+      if (linkMatch && safeHref) {
         tokens.push(
           <a
             key={`${keyPrefix}-l-${keyIdx++}`}
-            href={linkMatch[2]}
+            href={safeHref}
             target="_blank"
             rel="noopener noreferrer"
             className="underline decoration-blue-400 text-blue-600 dark:text-blue-400 hover:text-blue-700 font-semibold inline-flex items-center gap-0.5"

@@ -39,6 +39,7 @@ import {
   appendScheduledAlertHistoryToDb,
   appendSyncHistoryEntryToDb,
   appendSystemNotificationToDb,
+  canSessionUpdateGlobalContext,
   clearTodayAlertLocksForRule,
   isPostgresConfigured,
   loadCloudBucketsForServer,
@@ -51,6 +52,7 @@ import {
   releaseDailyAlertLock,
   requireAdminAuth,
   requireAppAuth,
+  sanitizePublicServerError,
   saveScheduledAlertRulesToDb,
   tryClaimDailyAlertLock,
   upsertReportArchiveMonthFromServer,
@@ -339,8 +341,11 @@ function mergeSettingsPreservingNonEmpty(
   return merged;
 }
 
-async function resolveHospitalDataset(liveContextOverride?: any): Promise<ResolvedHospitalDataset> {
-  if (liveContextOverride && typeof liveContextOverride === "object") {
+async function resolveHospitalDataset(
+  liveContextOverride?: any,
+  allowGlobalContextMutation = false
+): Promise<ResolvedHospitalDataset> {
+  if (allowGlobalContextMutation && liveContextOverride && typeof liveContextOverride === "object") {
     cachedLiveContextSnapshot = liveContextOverride;
     telegramManager.updateLiveContext(liveContextOverride);
   }
@@ -2085,9 +2090,13 @@ export async function generateRulePreview(params: {
   timeHHmmOverride?: string;
   liveContext?: any;
   allowPersistSheetSync?: boolean;
+  allowGlobalContextMutation?: boolean;
 }): Promise<ScheduledAlertPreviewResult> {
   const vnNow = getVNNowParts();
-  const data = await resolveHospitalDataset(params.liveContext);
+  const data = await resolveHospitalDataset(
+    params.liveContext,
+    Boolean(params.allowGlobalContextMutation)
+  );
   const rules = normalizeScheduledRules(
     cachedRulesOverlay || data.settings.scheduledAlertsConfig
   );
@@ -3192,7 +3201,7 @@ export async function executeScheduledAlertRule(params: {
   }
 
   // Step 1: ALWAYS update & sync data from PostgreSQL + Google Sheet BEFORE building and sending report
-  const initialData = await resolveHospitalDataset(params.liveContext);
+  const initialData = await resolveHospitalDataset(params.liveContext, true);
   const deliveryCfgInit = telegramManager.getDeliveryConfig();
 
   // Guard 1: On auto_schedule, NEVER dispatch empty/false-alarm Telegram reports when PostgreSQL failed or instance is unlinked
@@ -3282,7 +3291,7 @@ export async function executeScheduledAlertRule(params: {
   });
 
   // Reload fresh dataset after sync so any updated DB/Sheet numbers reflect immediately
-  const data = await resolveHospitalDataset(params.liveContext);
+  const data = await resolveHospitalDataset(params.liveContext, true);
   const channel = params.channelOverride || params.rule.channel;
 
   const preview = await generateRulePreview({
@@ -3293,6 +3302,7 @@ export async function executeScheduledAlertRule(params: {
     liveContext: params.liveContext,
     // For noon_services_1245, preSyncSummary just persisted 3-day & targetDateVN updates cleanly
     allowPersistSheetSync: params.rule.id !== "noon_services_1245" || !preSyncSummary.sheetReachable,
+    allowGlobalContextMutation: true,
   });
 
   // Guard 2: If noon_services_1245 auto_schedule still sees "Chưa cấu hình Google Sheet" (no sheet URL AND 0 archive cases), abort send & retry later
@@ -3529,7 +3539,7 @@ export function registerScheduledAlertRoutes(app: Express) {
     try {
       telegramManager.updateHostLabel(getReqHost(req));
       const { liveContext } = req.body || {};
-      if (liveContext && typeof liveContext === "object") {
+      if (liveContext && typeof liveContext === "object" && (await canSessionUpdateGlobalContext(req))) {
         cachedLiveContextSnapshot = liveContext;
         telegramManager.updateLiveContext(liveContext);
         if (liveContext.settings && typeof liveContext.settings === "object") {
@@ -3544,7 +3554,7 @@ export function registerScheduledAlertRoutes(app: Express) {
     } catch (err: any) {
       res.status(500).json({
         success: false,
-        error: err?.message || "Heartbeat failed",
+        error: sanitizePublicServerError(err, "Heartbeat failed"),
       });
     }
   });
@@ -3585,7 +3595,7 @@ export function registerScheduledAlertRoutes(app: Express) {
     } catch (err: any) {
       res.status(500).json({
         success: false,
-        error: err?.message || "Không thể tải trạng thái lịch cảnh báo tự động",
+        error: sanitizePublicServerError(err, "Không thể tải trạng thái lịch cảnh báo tự động"),
       });
     }
   });
@@ -3642,7 +3652,7 @@ export function registerScheduledAlertRoutes(app: Express) {
     } catch (err: any) {
       res.status(500).json({
         success: false,
-        error: err?.message || "Không thể lưu cấu hình cảnh báo tự động",
+        error: sanitizePublicServerError(err, "Không thể lưu cấu hình cảnh báo tự động"),
       });
     }
   });
@@ -3662,6 +3672,7 @@ export function registerScheduledAlertRoutes(app: Express) {
         });
       }
 
+      const allowGlobalContextMutation = await canSessionUpdateGlobalContext(req);
       const preview = await generateRulePreview({
         ruleId,
         targetDateVN: typeof targetDateVN === "string" && targetDateVN ? targetDateVN : undefined,
@@ -3671,6 +3682,7 @@ export function registerScheduledAlertRoutes(app: Express) {
           typeof timeHHmmOverride === "string" && timeHHmmOverride ? timeHHmmOverride : undefined,
         liveContext,
         allowPersistSheetSync: false,
+        allowGlobalContextMutation,
       });
 
       res.json({
@@ -3680,7 +3692,7 @@ export function registerScheduledAlertRoutes(app: Express) {
     } catch (err: any) {
       res.status(500).json({
         success: false,
-        error: err?.message || "Không thể tạo bản xem trước cảnh báo",
+        error: sanitizePublicServerError(err, "Không thể tạo bản xem trước cảnh báo"),
       });
     }
   });
@@ -3727,7 +3739,7 @@ export function registerScheduledAlertRoutes(app: Express) {
     } catch (err: any) {
       res.status(500).json({
         success: false,
-        error: err?.message || "Không thể phát cảnh báo ngay",
+        error: sanitizePublicServerError(err, "Không thể phát cảnh báo ngay"),
       });
     }
   });

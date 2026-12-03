@@ -34,6 +34,7 @@ import {
   getSharedPgPool,
   requireAppAuth,
   resolvePgRequestActor,
+  sanitizePublicServerError,
 } from "./postgresSync";
 
 interface AttendanceFileStoreData {
@@ -542,6 +543,37 @@ async function loadAttendanceSettingsInternal(pool: Pool | null): Promise<Attend
   };
 }
 
+export function resolveNonPgAttendanceActor(
+  nodeEnv: string | undefined,
+  effectiveSettings: AttendanceSettingsConfig
+): ResolvedAttendanceActor {
+  if (String(nodeEnv || "").trim().toLowerCase() === "production") {
+    throw Object.assign(
+      new Error("Phân hệ chấm công yêu cầu cấu hình PostgreSQL (EXTERNAL_DATABASE_URL) trong môi trường vận hành."),
+      { statusCode: 503 }
+    );
+  }
+  const actorId = "LOCAL-DEV-PREVIEW";
+  const actorName = "Phiên xem trước cục bộ (Dev)";
+  const devUser: Partial<User> = {
+    id: actorId,
+    name: actorName,
+    role: "Manager",
+    managementLevel: "department_head",
+  };
+  const baseAccess = resolveEffectiveUserAccess(devUser, [], [], []);
+  const extraOverrides = effectiveSettings.userPermissionOverrides?.[actorId];
+  const mergedPerms = mergeAttendanceOverrides(baseAccess, extraOverrides);
+  return {
+    actorId,
+    actorName,
+    access: { ...baseAccess, permissions: mergedPerms },
+    permissions: mergedPerms,
+    staffProfiles: [],
+    rooms: [],
+  };
+}
+
 async function resolveAttendanceActor(
   req: Request,
   settings?: AttendanceSettingsConfig
@@ -569,34 +601,7 @@ async function resolveAttendanceActor(
     };
   }
 
-  // Non-PG preview fallback: respect actor metadata sent by active session UI
-  const actorId = String(req.headers["x-cls-actor-id"] || "USR-ADMIN").trim() || "USR-ADMIN";
-  const actorName = decodeURIComponent(
-    String(req.headers["x-cls-actor-name"] || "Quản trị Hệ thống").trim()
-  );
-  const actorRole = String(req.headers["x-cls-actor-role"] || (actorId === "USR-ADMIN" ? "Admin" : "Staff"));
-  const actorLevel = String(req.headers["x-cls-actor-level"] || (actorId === "USR-ADMIN" ? "admin" : ""));
-  const fakeUser: Partial<User> = {
-    id: actorId,
-    name: actorName,
-    role: (actorRole as User["role"]) || "Staff",
-    managementLevel: actorLevel
-      ? (actorLevel as User["managementLevel"])
-      : actorId === "USR-ADMIN"
-        ? "admin"
-        : undefined,
-  };
-  const baseAccess = resolveEffectiveUserAccess(fakeUser, [], [], []);
-  const extraOverrides = effectiveSettings.userPermissionOverrides?.[actorId];
-  const mergedPerms = mergeAttendanceOverrides(baseAccess, extraOverrides);
-  return {
-    actorId,
-    actorName,
-    access: { ...baseAccess, permissions: mergedPerms },
-    permissions: mergedPerms,
-    staffProfiles: [],
-    rooms: [],
-  };
+  return resolveNonPgAttendanceActor(process.env.NODE_ENV, effectiveSettings);
 }
 
 function assertStaffEditableByActor(
@@ -644,9 +649,12 @@ function sendRouteError(res: Response, err: unknown, fallback = "Lỗi xử lý 
     typeof (err as { statusCode?: number })?.statusCode === "number"
       ? (err as { statusCode: number }).statusCode
       : 500;
+  if (statusCode >= 500) {
+    console.error("[AttendanceStore] Route error:", err);
+  }
   res.status(statusCode).json({
     success: false,
-    error: (err as Error)?.message || fallback,
+    error: sanitizePublicServerError(err, fallback),
   });
 }
 

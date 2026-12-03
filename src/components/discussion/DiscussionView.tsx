@@ -15,6 +15,7 @@ import {
 } from '../../types/hospital';
 import { storageService } from '../../services/storageService';
 import { postgresSyncService } from '../../services/postgresSyncService';
+import { sanitizeExternalUrl } from '../../utils/safeUrl';
 
 const ResolvedServerImage: React.FC<{
   src: string;
@@ -871,10 +872,10 @@ export const DiscussionView: React.FC = () => {
                                 </button>
                               ) : (
                                 <a
-                                  href={msg.fileUrl || '#'}
+                                  href={sanitizeExternalUrl(msg.fileUrl, { fallback: '#' })}
                                   download={msg.fileName || 'attachment'}
                                   target="_blank"
-                                  rel="noreferrer"
+                                  rel="noopener noreferrer"
                                   className="px-2.5 py-1 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100 rounded text-[10px] font-bold shrink-0 hover:bg-slate-200"
                                 >
                                   Tải xuống
