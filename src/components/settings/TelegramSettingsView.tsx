@@ -26,6 +26,7 @@ import { ScheduledAlertsPanel } from '../notifications/ScheduledAlertsPanel';
 import { storageService } from '../../services/storageService';
 import { postgresSyncService } from '../../services/postgresSyncService';
 import { aiService } from '../../services/aiService';
+import { isRateLimitCooldownActive } from '../../utils/networkRateLimit';
 
 interface TelegramSettingsViewProps {
   onShowToast: (title: string, message: string, type: 'success' | 'error' | 'warning' | 'info') => void;
@@ -69,16 +70,17 @@ export const TelegramSettingsView: React.FC<TelegramSettingsViewProps> = ({ onSh
       telegramStatus?.configured
   );
 
-  const refreshStatus = async () => {
-    const st = await aiService.getTelegramBotStatus();
+  const refreshStatus = async (force = true) => {
+    const st = await aiService.getTelegramBotStatus(force);
     if (st) setTelegramStatus(st);
   };
 
   useEffect(() => {
-    void refreshStatus();
+    void refreshStatus(true);
     const pollInterval = window.setInterval(() => {
-      void refreshStatus();
-    }, 5000);
+      if (document.visibilityState !== 'visible' || isRateLimitCooldownActive()) return;
+      void refreshStatus(false);
+    }, 15000);
     const unsub = storageService.subscribe(() => {
       const next = storageService.getSettings();
       setSettings(next);

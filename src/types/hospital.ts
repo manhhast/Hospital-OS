@@ -29,6 +29,16 @@ export interface UserPermissionOverrides {
   canApproveLeave?: boolean;
   canConfigureRBAC?: boolean;
   allowCrossScopeEdit?: boolean;
+  canViewAttendance?: boolean;
+  canEditAttendance?: boolean;
+  canBulkPasteAttendance?: boolean;
+  canImportAttendanceExcel?: boolean;
+  canExportAttendanceExcel?: boolean;
+  canManageAttendanceSymbols?: boolean;
+  canManageLeaveBalances?: boolean;
+  canApproveAttendanceLeave?: boolean;
+  canViewAttendanceReports?: boolean;
+  canConfigureAttendanceRules?: boolean;
 }
 
 export interface User {
@@ -450,7 +460,7 @@ export interface TrainingCourse {
   status: 'Sắp diễn ra' | 'Đang diễn ra' | 'Đã hoàn thành';
 }
 
-export type EmploymentStatus = 'Đang làm việc' | 'Đang thử việc' | 'Nghỉ không lương' | 'Nghỉ thai sản' | 'Đã nghỉ việc';
+export type EmploymentStatus = 'Đang làm việc' | 'Đang thử việc' | 'Part-time' | 'Nghỉ không lương' | 'Nghỉ thai sản' | 'Đã nghỉ việc';
 
 export interface WorkStatusHistoryItem {
   id: string;

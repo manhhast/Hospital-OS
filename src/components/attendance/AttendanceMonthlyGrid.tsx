@@ -1,0 +1,2078 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  Check,
+  CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  ClipboardPaste,
+  Copy,
+  Download,
+  Eraser,
+  FileSpreadsheet,
+  Loader2,
+  Lock,
+  Printer,
+  Redo2,
+  RotateCcw,
+  Save,
+  Search,
+  Undo2,
+  Unlock,
+  Upload,
+} from 'lucide-react';
+import type { StaffProfile } from '../../types/hospital';
+import type {
+  AttendanceEmployeeSummary,
+  AttendancePeriodMeta,
+  AttendanceRecordCell,
+  AttendanceSettingsConfig,
+  AttendanceSymbolRule,
+  ClipboardPasteCellChange,
+  ClipboardPasteValidationResult,
+} from '../../types/attendance';
+import type { BatchRecordChangeInput } from '../../services/attendanceService';
+import type { ResolvedPermissions } from '../../utils/rbac';
+import {
+  buildSymbolLookupMap,
+  calculateEmployeeMonthSummary,
+  extractWeightsFromRule,
+  formatAttendanceRoomAbbreviation,
+  formatAttendanceSymbolTwoLine,
+  formatMonthDayLabel,
+  getDaysInMonth,
+  getSymbolBadgeStyle,
+  isWeekendDay,
+  matchPublicHoliday,
+  normalizeAttendanceSymbolKey,
+  parseExcelClipboardMatrix,
+  resolveAttendanceSymbol,
+  serializeMatrixToExcelTsv,
+  validateClipboardPaste,
+} from '../../utils/attendanceEngine';
+import {
+  downloadMonthlyAttendanceTemplate,
+  exportMonthlyAttendanceToXlsx,
+  parseMonthlyAttendanceExcelFile,
+  type MonthlyAttendanceImportPreview,
+} from '../../utils/attendanceExcel';
+import { AttendanceUnknownSymbolModal } from './AttendanceUnknownSymbolModal';
+import { AttendancePasteModal } from './AttendancePasteModal';
+import { AttendanceCopyRangeModal } from './AttendanceCopyRangeModal';
+
+interface AttendanceMonthlyGridProps {
+  year: number;
+  month: number;
+  onChangePeriod: (year: number, month: number) => void;
+  staffList: StaffProfile[];
+  cells: AttendanceRecordCell[];
+  symbols: AttendanceSymbolRule[];
+  settings: AttendanceSettingsConfig;
+  periodMeta: AttendancePeriodMeta;
+  permissions: ResolvedPermissions;
+  onSaveBatch: (payload: {
+    mode: 'manual' | 'bulk_paste' | 'excel_import';
+    changes: BatchRecordChangeInput[];
+    forceOverwrite?: boolean;
+    importSource?: string;
+    importSummary?: {
+      fileName: string;
+      totalRows: number;
+      importedCount: number;
+      skippedCount: number;
+    };
+  }) => Promise<void>;
+  onUpdatePeriodMeta: (patch: {
+    status?: 'open' | 'locked';
+    signers?: Partial<AttendancePeriodMeta['signers']>;
+  }) => Promise<void>;
+  onReloadMonth: () => Promise<void>;
+  onShowToast: (title: string, message: string, type?: 'success' | 'error' | 'warning' | 'info') => void;
+}
+
+interface CellCoord {
+  rowIdx: number;
+  day: number;
+}
+
+interface PendingDraftChange {
+  userId: string;
+  employeeName: string;
+  dayOfMonth: number;
+  prevSymbol: string;
+  nextSymbol: string;
+  rawSymbol?: string;
+}
+
+const WEEKDAY_SHORT_VI = ['CN', 'T2', 'T3', 'T4', 'T5', 'T6', 'T7'];
+
+export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
+  year,
+  month,
+  onChangePeriod,
+  staffList,
+  cells,
+  symbols,
+  settings,
+  periodMeta,
+  permissions,
+  onSaveBatch,
+  onUpdatePeriodMeta,
+  onReloadMonth,
+  onShowToast,
+}) => {
+  const [searchQuery, setSearchQuery] = useState('');
+  const [departmentFilter, setDepartmentFilter] = useState('ALL');
+  const [mobileDay, setMobileDay] = useState<number>(() =>
+    Math.min(getDaysInMonth(year, month), new Date().getDate())
+  );
+
+  // Local uncommitted edits map: `${userId}:${day}` -> PendingDraftChange
+  const [draftEdits, setDraftEdits] = useState<Record<string, PendingDraftChange>>({});
+  const [undoStack, setUndoStack] = useState<PendingDraftChange[][]>([]);
+  const [redoStack, setRedoStack] = useState<PendingDraftChange[][]>([]);
+
+  const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved' | 'conflict' | 'error'>('idle');
+  const [conflictMessage, setConflictMessage] = useState<string>('');
+  const [isExporting, setIsExporting] = useState(false);
+
+  // Selection & Inline Editing State
+  const [anchorCell, setAnchorCell] = useState<CellCoord | null>(null);
+  const [focusCell, setFocusCell] = useState<CellCoord | null>(null);
+  const [isDraggingSelection, setIsDraggingSelection] = useState(false);
+  const [editingCell, setEditingCell] = useState<CellCoord | null>(null);
+  const [editingText, setEditingText] = useState('');
+  const [hoveredSummaryUserId, setHoveredSummaryUserId] = useState<string | null>(null);
+
+  // Modals
+  const [isPasteModalOpen, setIsPasteModalOpen] = useState(false);
+  const [isCopyModalOpen, setIsCopyModalOpen] = useState(false);
+  const [unknownModalData, setUnknownModalData] = useState<{
+    mode: 'bulk_paste' | 'excel_import';
+    validation: ClipboardPasteValidationResult;
+    importMeta?: { fileName: string; totalRows: number };
+  } | null>(null);
+  const [excelImportSummaryPreview, setExcelImportSummaryPreview] =
+    useState<MonthlyAttendanceImportPreview | null>(null);
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const autoSaveTimerRef = useRef<number | null>(null);
+  const gridContainerRef = useRef<HTMLDivElement | null>(null);
+
+  const daysInMonth = useMemo(() => getDaysInMonth(year, month), [year, month]);
+
+  useEffect(() => {
+    setMobileDay((prev) => Math.min(Math.max(1, prev), daysInMonth));
+    setDraftEdits({});
+    setUndoStack([]);
+    setRedoStack([]);
+    setAnchorCell(null);
+    setFocusCell(null);
+    setEditingCell(null);
+    setSaveState('idle');
+    setConflictMessage('');
+  }, [year, month, daysInMonth]);
+
+  useEffect(() => {
+    const onMouseUp = () => setIsDraggingSelection(false);
+    window.addEventListener('mouseup', onMouseUp);
+    return () => window.removeEventListener('mouseup', onMouseUp);
+  }, []);
+
+  const activeRulesMap = useMemo(
+    () => buildSymbolLookupMap(symbols, { includeInactive: false }),
+    [symbols]
+  );
+  const allRulesMap = useMemo(
+    () => buildSymbolLookupMap(symbols, { includeInactive: true }),
+    [symbols]
+  );
+  const activeSymbolsSorted = useMemo(
+    () => [...symbols].filter((s) => s.isActive).sort((a, b) => a.sortOrder - b.sortOrder),
+    [symbols]
+  );
+
+  // Room / Dept options
+  const departmentOptions = useMemo(() => {
+    const set = new Set<string>();
+    staffList.forEach((s) => {
+      if (s.room) set.add(s.room);
+      else if (s.departmentSection) set.add(s.departmentSection);
+    });
+    return Array.from(set).sort((a, b) => a.localeCompare(b, 'vi'));
+  }, [staffList]);
+
+  const filteredStaff = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return staffList.filter((s) => {
+      const dept = s.room || s.departmentSection;
+      if (departmentFilter !== 'ALL' && dept !== departmentFilter) return false;
+      if (!q) return true;
+      return (
+        s.fullName.toLowerCase().includes(q) ||
+        s.userId.toLowerCase().includes(q) ||
+        dept.toLowerCase().includes(q)
+      );
+    });
+  }, [staffList, departmentFilter, searchQuery]);
+
+  // Saved + Draft merged cell map
+  const serverCellMap = useMemo(() => {
+    const map = new Map<string, AttendanceRecordCell>();
+    for (const c of cells) {
+      if (c.year === year && c.month === month) {
+        map.set(`${c.userId}:${c.dayOfMonth}`, c);
+      }
+    }
+    return map;
+  }, [cells, year, month]);
+
+  const mergedCellMap = useMemo(() => {
+    const map = new Map<string, AttendanceRecordCell>(serverCellMap);
+    for (const [key, draft] of Object.entries(draftEdits) as Array<[string, PendingDraftChange]>) {
+      if (!draft.nextSymbol) {
+        map.delete(key);
+      } else {
+        const rule = resolveAttendanceSymbol(draft.nextSymbol, activeRulesMap);
+        const prev = map.get(key);
+        map.set(key, {
+          id: `${year}-${String(month).padStart(2, '0')}:${draft.userId}:${draft.dayOfMonth}`,
+          year,
+          month,
+          userId: draft.userId,
+          dayOfMonth: draft.dayOfMonth,
+          symbolCode: rule?.code || draft.nextSymbol,
+          rawSymbol: draft.rawSymbol || rule?.code || draft.nextSymbol,
+          source: 'manual',
+          ruleSnapshot: rule ? extractWeightsFromRule(rule) : prev?.ruleSnapshot,
+          version: prev?.version || 1,
+          updatedAtMs: Date.now(),
+        });
+      }
+    }
+    return map;
+  }, [serverCellMap, draftEdits, activeRulesMap, year, month]);
+
+  const mergedCellsArray = useMemo(() => Array.from(mergedCellMap.values()), [mergedCellMap]);
+
+  const employeeSummaries = useMemo(() => {
+    const map = new Map<string, AttendanceEmployeeSummary>();
+    for (const emp of staffList) {
+      map.set(
+        emp.userId,
+        calculateEmployeeMonthSummary({
+          userId: emp.userId,
+          year,
+          month,
+          cells: mergedCellsArray,
+          allRulesMap,
+          useRuleSnapshot: settings.calculationRules.autoUseRuleSnapshotForPastRecords,
+        })
+      );
+    }
+    return map;
+  }, [staffList, year, month, mergedCellsArray, allRulesMap, settings]);
+
+  const columnTotals = useMemo(() => {
+    const totals = {
+      workDays: 0,
+      fieldScreeningDays: 0,
+      prenatalDays: 0,
+      childSickDays: 0,
+      annualLeaveDays: 0,
+      compensatoryLeaveDays: 0,
+      holidayDays: 0,
+      sickLeaveDays: 0,
+      funeralWeddingDays: 0,
+      businessTripDays: 0,
+      studyDays: 0,
+    };
+    for (const emp of filteredStaff) {
+      const s = employeeSummaries.get(emp.userId);
+      if (!s) continue;
+      totals.workDays += s.workDays;
+      totals.fieldScreeningDays += s.fieldScreeningDays;
+      totals.prenatalDays += s.prenatalDays;
+      totals.childSickDays += s.childSickDays;
+      totals.annualLeaveDays += s.annualLeaveDays;
+      totals.compensatoryLeaveDays += s.compensatoryLeaveDays;
+      totals.holidayDays += s.holidayDays;
+      totals.sickLeaveDays += s.sickLeaveDays;
+      totals.funeralWeddingDays += s.funeralWeddingDays;
+      totals.businessTripDays += s.businessTripDays;
+      totals.studyDays += s.studyDays;
+    }
+    return totals;
+  }, [filteredStaff, employeeSummaries]);
+
+  const isLocked = periodMeta.status === 'locked';
+  const canEdit = permissions.canEditAttendance && !isLocked;
+  const draftCount = Object.keys(draftEdits).length;
+
+  const selectedBounds = useMemo(() => {
+    if (!anchorCell) return null;
+    const end = focusCell || anchorCell;
+    return {
+      minRow: Math.min(anchorCell.rowIdx, end.rowIdx),
+      maxRow: Math.max(anchorCell.rowIdx, end.rowIdx),
+      minDay: Math.min(anchorCell.day, end.day),
+      maxDay: Math.max(anchorCell.day, end.day),
+    };
+  }, [anchorCell, focusCell]);
+
+  const isCellSelected = (rowIdx: number, day: number) => {
+    if (!selectedBounds) return false;
+    return (
+      rowIdx >= selectedBounds.minRow &&
+      rowIdx <= selectedBounds.maxRow &&
+      day >= selectedBounds.minDay &&
+      day <= selectedBounds.maxDay
+    );
+  };
+
+  // Persist pending draft changes
+  const flushSaveDrafts = useCallback(
+    async (forceOverwrite = false) => {
+      const entries = Object.values(draftEdits) as PendingDraftChange[];
+      if (entries.length === 0) return;
+
+      setSaveState('saving');
+      setConflictMessage('');
+      try {
+        await onSaveBatch({
+          mode: 'manual',
+          forceOverwrite,
+          changes: entries.map((e) => ({
+            userId: e.userId,
+            employeeName: e.employeeName,
+            dayOfMonth: e.dayOfMonth,
+            symbolCode: e.nextSymbol,
+            rawSymbol: e.rawSymbol,
+          })),
+        });
+        setDraftEdits({});
+        setSaveState('saved');
+      } catch (err: any) {
+        if (err?.status === 409 || err?.conflict) {
+          setSaveState('conflict');
+          setConflictMessage(
+            err?.message || 'Dữ liệu kỳ công đã được người dùng khác cập nhật trước đó.'
+          );
+        } else {
+          setSaveState('error');
+          onShowToast('Lỗi lưu bảng công', err?.message || 'Không thể lưu thay đổi.', 'error');
+        }
+      }
+    },
+    [draftEdits, onSaveBatch, onShowToast]
+  );
+
+  // Controlled Auto-Save with debounce
+  useEffect(() => {
+    if (!settings.calculationRules.autoSaveEnabled || draftCount === 0 || isLocked) return;
+    if (autoSaveTimerRef.current) {
+      window.clearTimeout(autoSaveTimerRef.current);
+    }
+    const delay = Math.max(600, settings.calculationRules.autoSaveDebounceMs || 1200);
+    autoSaveTimerRef.current = window.setTimeout(() => {
+      void flushSaveDrafts(false);
+    }, delay);
+    return () => {
+      if (autoSaveTimerRef.current) window.clearTimeout(autoSaveTimerRef.current);
+    };
+  }, [draftCount, settings.calculationRules, isLocked, flushSaveDrafts]);
+
+  // Apply validated batch of changes into draft state + undo stack
+  const stageCellChanges = useCallback(
+    (batch: Array<{ userId: string; employeeName: string; dayOfMonth: number; nextSymbol: string; rawSymbol?: string }>) => {
+      if (batch.length === 0 || !canEdit) return;
+      const undoEntries: PendingDraftChange[] = [];
+
+      setDraftEdits((prev) => {
+        const next = { ...prev };
+        for (const item of batch) {
+          const key = `${item.userId}:${item.dayOfMonth}`;
+          const existingDraft = next[key];
+          const currentVal = existingDraft
+            ? existingDraft.nextSymbol
+            : serverCellMap.get(key)?.symbolCode || '';
+          const normNext = item.nextSymbol ? item.nextSymbol.trim() : '';
+          if (currentVal === normNext) continue;
+
+          undoEntries.push({
+            userId: item.userId,
+            employeeName: item.employeeName,
+            dayOfMonth: item.dayOfMonth,
+            prevSymbol: currentVal,
+            nextSymbol: normNext,
+            rawSymbol: item.rawSymbol,
+          });
+
+          const serverVal = serverCellMap.get(key)?.symbolCode || '';
+          if (normNext === serverVal) {
+            delete next[key];
+          } else {
+            next[key] = {
+              userId: item.userId,
+              employeeName: item.employeeName,
+              dayOfMonth: item.dayOfMonth,
+              prevSymbol: serverVal,
+              nextSymbol: normNext,
+              rawSymbol: item.rawSymbol,
+            };
+          }
+        }
+        return next;
+      });
+
+      if (undoEntries.length > 0) {
+        setUndoStack((prev) => [...prev.slice(-29), undoEntries]);
+        setRedoStack([]);
+        setSaveState('idle');
+      }
+    },
+    [canEdit, serverCellMap]
+  );
+
+  const handleUndo = useCallback(() => {
+    if (!canEdit || undoStack.length === 0) return;
+    const lastBatch = undoStack[undoStack.length - 1];
+    setUndoStack((prev) => prev.slice(0, -1));
+    setRedoStack((prev) => [...prev, lastBatch]);
+
+    setDraftEdits((prev) => {
+      const next = { ...prev };
+      for (const item of lastBatch) {
+        const key = `${item.userId}:${item.dayOfMonth}`;
+        const serverVal = serverCellMap.get(key)?.symbolCode || '';
+        if (item.prevSymbol === serverVal) {
+          delete next[key];
+        } else {
+          next[key] = {
+            userId: item.userId,
+            employeeName: item.employeeName,
+            dayOfMonth: item.dayOfMonth,
+            prevSymbol: serverVal,
+            nextSymbol: item.prevSymbol,
+          };
+        }
+      }
+      return next;
+    });
+  }, [canEdit, undoStack, serverCellMap]);
+
+  const handleRedo = useCallback(() => {
+    if (!canEdit || redoStack.length === 0) return;
+    const nextBatch = redoStack[redoStack.length - 1];
+    setRedoStack((prev) => prev.slice(0, -1));
+    setUndoStack((prev) => [...prev, nextBatch]);
+
+    setDraftEdits((prev) => {
+      const next = { ...prev };
+      for (const item of nextBatch) {
+        const key = `${item.userId}:${item.dayOfMonth}`;
+        const serverVal = serverCellMap.get(key)?.symbolCode || '';
+        if (item.nextSymbol === serverVal) {
+          delete next[key];
+        } else {
+          next[key] = {
+            userId: item.userId,
+            employeeName: item.employeeName,
+            dayOfMonth: item.dayOfMonth,
+            prevSymbol: serverVal,
+            nextSymbol: item.nextSymbol,
+            rawSymbol: item.rawSymbol,
+          };
+        }
+      }
+      return next;
+    });
+  }, [canEdit, redoStack, serverCellMap]);
+
+  const commitInlineEdit = useCallback(
+    (coord: CellCoord, rawValue: string) => {
+      const emp = filteredStaff[coord.rowIdx];
+      setEditingCell(null);
+      if (!emp) return;
+
+      const norm = normalizeAttendanceSymbolKey(rawValue);
+      if (!norm) {
+        stageCellChanges([
+          {
+            userId: emp.userId,
+            employeeName: emp.fullName,
+            dayOfMonth: coord.day,
+            nextSymbol: '',
+          },
+        ]);
+        return;
+      }
+
+      const matched = resolveAttendanceSymbol(norm, activeRulesMap);
+      if (matched) {
+        stageCellChanges([
+          {
+            userId: emp.userId,
+            employeeName: emp.fullName,
+            dayOfMonth: coord.day,
+            nextSymbol: matched.code,
+            rawSymbol: formatAttendanceSymbolTwoLine(matched.code),
+          },
+        ]);
+        return;
+      }
+
+      // Trigger strict Unknown Symbol dialog for single invalid symbol typed manually!
+      const prevCell = mergedCellMap.get(`${emp.userId}:${coord.day}`);
+      const dateLabel = formatMonthDayLabel(year, month, coord.day);
+      setUnknownModalData({
+        mode: 'bulk_paste',
+        validation: {
+          totalParsedRows: 1,
+          totalParsedCols: 1,
+          changes: [
+            {
+              userId: emp.userId,
+              employeeName: emp.fullName,
+              department: emp.room || emp.departmentSection,
+              dayOfMonth: coord.day,
+              dateLabel,
+              previousSymbol: prevCell?.symbolCode || '',
+              newSymbol: norm,
+              rawSymbol: rawValue.trim(),
+              rule: null,
+              action: 'skip',
+            },
+          ],
+          unknownGroups: [
+            {
+              normalizedSymbol: norm,
+              rawExamples: [rawValue.trim()],
+              occurrences: [
+                {
+                  occurrenceId: `${emp.userId}:${coord.day}:manual`,
+                  rowOffset: 0,
+                  colOffset: 0,
+                  userId: emp.userId,
+                  employeeName: emp.fullName,
+                  department: emp.room || emp.departmentSection,
+                  dayOfMonth: coord.day,
+                  dateLabel,
+                  rawSymbol: rawValue.trim(),
+                  normalizedSymbol: norm,
+                },
+              ],
+            },
+          ],
+          outOfBoundsCount: 0,
+          hasUnknowns: true,
+        },
+      });
+    },
+    [filteredStaff, activeRulesMap, stageCellChanges, mergedCellMap, year, month]
+  );
+
+  // Copy selected cells to system clipboard in Excel TSV format
+  const handleCopySelection = useCallback(async () => {
+    if (!selectedBounds) {
+      onShowToast('Chưa chọn vùng ô', 'Hãy chọn một hoặc nhiều ô công trước khi sao chép.', 'info');
+      return;
+    }
+    const matrix: string[][] = [];
+    for (let r = selectedBounds.minRow; r <= selectedBounds.maxRow; r++) {
+      const emp = filteredStaff[r];
+      if (!emp) continue;
+      const rowArr: string[] = [];
+      for (let d = selectedBounds.minDay; d <= selectedBounds.maxDay; d++) {
+        const cell = mergedCellMap.get(`${emp.userId}:${d}`);
+        rowArr.push(formatAttendanceSymbolTwoLine(cell?.rawSymbol || cell?.symbolCode || ''));
+      }
+      matrix.push(rowArr);
+    }
+    const tsv = serializeMatrixToExcelTsv(matrix);
+    try {
+      await navigator.clipboard.writeText(tsv);
+      onShowToast(
+        'Đã sao chép vùng chấm công',
+        `Đã chép ${matrix.length} hàng × ${matrix[0]?.length || 0} cột (tương thích Excel).`,
+        'success'
+      );
+    } catch {
+      onShowToast('Không thể truy cập clipboard', 'Trình duyệt chặn ghi clipboard.', 'warning');
+    }
+  }, [selectedBounds, filteredStaff, mergedCellMap, onShowToast]);
+
+  // Process raw TSV text from Excel Ctrl+V or Fallback Modal
+  const processExcelTsvPaste = useCallback(
+    async (rawText: string) => {
+      if (!canEdit) return;
+      if (!permissions.canBulkPasteAttendance) {
+        onShowToast('Không đủ quyền', 'Bạn chưa được cấp quyền dán dữ liệu hàng loạt từ Excel.', 'warning');
+        return;
+      }
+
+      const matrix = parseExcelClipboardMatrix(rawText);
+      if (matrix.length === 0) {
+        onShowToast('Clipboard trống', 'Không phát hiện dữ liệu hợp lệ để dán.', 'info');
+        return;
+      }
+
+      const startRow = selectedBounds ? selectedBounds.minRow : 0;
+      const startDay = selectedBounds ? selectedBounds.minDay : 1;
+
+      const validation = validateClipboardPaste({
+        matrix,
+        rows: filteredStaff.map((s) => ({
+          userId: s.userId,
+          fullName: s.fullName,
+          department: s.room || s.departmentSection,
+        })),
+        startRowIndex: startRow,
+        startDay,
+        daysInMonth,
+        year,
+        month,
+        existingCellMap: mergedCellMap,
+        activeRulesMap,
+        selectedRangeBounds: selectedBounds || undefined,
+      });
+
+      if (validation.hasUnknowns) {
+        // Strict requirement: DO NOT commit any portion until user resolves unknown symbols & previews
+        setUnknownModalData({
+          mode: 'bulk_paste',
+          validation,
+        });
+        return;
+      }
+
+      const actionable = validation.changes.filter((c) => c.action !== 'skip');
+      if (actionable.length === 0) {
+        onShowToast('Không có thay đổi', 'Vùng dữ liệu dán trùng khớp với dữ liệu hiện có.', 'info');
+        return;
+      }
+
+      try {
+        setSaveState('saving');
+        await onSaveBatch({
+          mode: 'bulk_paste',
+          changes: actionable.map((ch) => ({
+            userId: ch.userId,
+            employeeName: ch.employeeName,
+            dayOfMonth: ch.dayOfMonth,
+            symbolCode: ch.action === 'clear' ? '' : ch.newSymbol,
+            rawSymbol: ch.rawSymbol,
+          })),
+        });
+        setSaveState('saved');
+        onShowToast(
+          'Dán từ Excel thành công',
+          `Đã cập nhật ${actionable.length} ô chấm công${validation.outOfBoundsCount > 0 ? ` (bỏ qua ${validation.outOfBoundsCount} ô ngoài phạm vi bảng)` : ''}.`,
+          'success'
+        );
+      } catch (err: any) {
+        setSaveState('error');
+        onShowToast('Lỗi dán dữ liệu', err?.message || 'Không thể lưu vùng dữ liệu dán.', 'error');
+      }
+    },
+    [
+      canEdit,
+      permissions.canBulkPasteAttendance,
+      selectedBounds,
+      filteredStaff,
+      daysInMonth,
+      year,
+      month,
+      mergedCellMap,
+      activeRulesMap,
+      onSaveBatch,
+      onShowToast,
+    ]
+  );
+
+  // Triggered on native Ctrl+V when grid has focus
+  const handleGridNativePaste = (e: React.ClipboardEvent<HTMLDivElement>) => {
+    if (editingCell) return; // Allow normal text pasting inside single cell input
+    const targetTag = (e.target as HTMLElement)?.tagName;
+    if (targetTag === 'INPUT' || targetTag === 'TEXTAREA') return;
+
+    const text = e.clipboardData?.getData('text/plain');
+    if (text !== undefined && text !== '') {
+      e.preventDefault();
+      void processExcelTsvPaste(text);
+    }
+  };
+
+  const handlePasteButtonClick = async () => {
+    if (!canEdit) return;
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
+        const text = await navigator.clipboard.readText();
+        if (text && text.trim()) {
+          await processExcelTsvPaste(text);
+          return;
+        }
+      }
+    } catch {
+      // Clipboard read blocked by browser -> open fallback dialog below
+    }
+    setIsPasteModalOpen(true);
+  };
+
+  const handleClearSelectedCells = useCallback(() => {
+    if (!canEdit || !selectedBounds) return;
+    const batch: Array<{ userId: string; employeeName: string; dayOfMonth: number; nextSymbol: string }> = [];
+    for (let r = selectedBounds.minRow; r <= selectedBounds.maxRow; r++) {
+      const emp = filteredStaff[r];
+      if (!emp) continue;
+      for (let d = selectedBounds.minDay; d <= selectedBounds.maxDay; d++) {
+        batch.push({
+          userId: emp.userId,
+          employeeName: emp.fullName,
+          dayOfMonth: d,
+          nextSymbol: '',
+        });
+      }
+    }
+    stageCellChanges(batch);
+  }, [canEdit, selectedBounds, filteredStaff, stageCellChanges]);
+
+  // Keyboard navigation across the spreadsheet grid
+  const handleGridKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (!anchorCell || editingCell) return;
+    const targetTag = (e.target as HTMLElement)?.tagName;
+    if (targetTag === 'INPUT' || targetTag === 'SELECT' || targetTag === 'TEXTAREA') return;
+
+    const current = focusCell || anchorCell;
+    const maxRow = Math.max(0, filteredStaff.length - 1);
+
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c') {
+      e.preventDefault();
+      void handleCopySelection();
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+      e.preventDefault();
+      if (e.shiftKey) handleRedo();
+      else handleUndo();
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
+      e.preventDefault();
+      handleRedo();
+      return;
+    }
+
+    const moveFocus = (nextRow: number, nextDay: number, keepAnchor = false) => {
+      const clampedRow = Math.max(0, Math.min(maxRow, nextRow));
+      const clampedDay = Math.max(1, Math.min(daysInMonth, nextDay));
+      const nextCoord = { rowIdx: clampedRow, day: clampedDay };
+      if (!keepAnchor) setAnchorCell(nextCoord);
+      setFocusCell(nextCoord);
+    };
+
+    switch (e.key) {
+      case 'ArrowUp':
+        e.preventDefault();
+        moveFocus(current.rowIdx - 1, current.day, e.shiftKey);
+        return;
+      case 'ArrowDown':
+        e.preventDefault();
+        moveFocus(current.rowIdx + 1, current.day, e.shiftKey);
+        return;
+      case 'ArrowLeft':
+        e.preventDefault();
+        moveFocus(current.rowIdx, current.day - 1, e.shiftKey);
+        return;
+      case 'ArrowRight':
+        e.preventDefault();
+        moveFocus(current.rowIdx, current.day + 1, e.shiftKey);
+        return;
+      case 'Tab':
+        e.preventDefault();
+        if (e.shiftKey) {
+          if (current.day > 1) moveFocus(current.rowIdx, current.day - 1);
+          else if (current.rowIdx > 0) moveFocus(current.rowIdx - 1, daysInMonth);
+        } else {
+          if (current.day < daysInMonth) moveFocus(current.rowIdx, current.day + 1);
+          else if (current.rowIdx < maxRow) moveFocus(current.rowIdx + 1, 1);
+        }
+        return;
+      case 'Enter':
+        e.preventDefault();
+        if (canEdit) {
+          const emp = filteredStaff[anchorCell.rowIdx];
+          const val = emp ? mergedCellMap.get(`${emp.userId}:${anchorCell.day}`)?.symbolCode || '' : '';
+          setEditingCell(anchorCell);
+          setEditingText(val);
+        }
+        return;
+      case 'Delete':
+      case 'Backspace':
+        e.preventDefault();
+        handleClearSelectedCells();
+        return;
+      default:
+        if (
+          canEdit &&
+          e.key.length === 1 &&
+          !e.ctrlKey &&
+          !e.metaKey &&
+          !e.altKey
+        ) {
+          e.preventDefault();
+          setEditingCell(anchorCell);
+          setEditingText(e.key);
+        }
+    }
+  };
+
+  // Excel File Import Handler
+  const handleSelectExcelFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    try {
+      const preview = await parseMonthlyAttendanceExcelFile({
+        file,
+        year,
+        month,
+        staffList,
+        activeRulesMap,
+        existingCellMap: mergedCellMap,
+      });
+      setExcelImportSummaryPreview(preview);
+    } catch (err: any) {
+      onShowToast('Lỗi đọc tệp Excel', err?.message || 'Không thể phân tích tệp Excel.', 'error');
+    }
+  };
+
+  const handleConfirmExcelPreview = async () => {
+    if (!excelImportSummaryPreview) return;
+    const preview = excelImportSummaryPreview;
+
+    if (preview.unknownGroups.length > 0) {
+      const valResult: ClipboardPasteValidationResult = {
+        totalParsedRows: preview.totalRowsScanned,
+        totalParsedCols: daysInMonth,
+        changes: [
+          ...preview.validChanges.map((v) => ({
+            ...v,
+            action: 'update' as const,
+          })),
+          ...preview.unknownGroups.flatMap((g) =>
+            g.occurrences.map((occ) => ({
+              userId: occ.userId,
+              employeeName: occ.employeeName,
+              department: occ.department,
+              dayOfMonth: occ.dayOfMonth,
+              dateLabel: occ.dateLabel,
+              previousSymbol: mergedCellMap.get(`${occ.userId}:${occ.dayOfMonth}`)?.symbolCode || '',
+              newSymbol: occ.normalizedSymbol,
+              rawSymbol: occ.rawSymbol,
+              rule: null,
+              action: 'skip' as const,
+            }))
+          ),
+        ],
+        unknownGroups: preview.unknownGroups,
+        outOfBoundsCount: 0,
+        hasUnknowns: true,
+      };
+      setExcelImportSummaryPreview(null);
+      setUnknownModalData({
+        mode: 'excel_import',
+        validation: valResult,
+        importMeta: { fileName: preview.fileName, totalRows: preview.totalRowsScanned },
+      });
+      return;
+    }
+
+    if (preview.validChanges.length === 0) {
+      onShowToast('Không có dữ liệu hợp lệ', 'Tệp Excel không có ô chấm công nào khớp.', 'warning');
+      setExcelImportSummaryPreview(null);
+      return;
+    }
+
+    try {
+      setSaveState('saving');
+      await onSaveBatch({
+        mode: 'excel_import',
+        importSource: preview.fileName,
+        importSummary: {
+          fileName: preview.fileName,
+          totalRows: preview.totalRowsScanned,
+          importedCount: preview.validChanges.length,
+          skippedCount: preview.unmatchedEmployees.length + preview.duplicateEmployees.length,
+        },
+        changes: preview.validChanges.map((v) => ({
+          userId: v.userId,
+          employeeName: v.employeeName,
+          dayOfMonth: v.dayOfMonth,
+          symbolCode: v.newSymbol,
+          rawSymbol: v.rawSymbol,
+        })),
+      });
+      setExcelImportSummaryPreview(null);
+      setSaveState('saved');
+      onShowToast(
+        'Nhập Excel chấm công thành công',
+        `Đã nhập ${preview.validChanges.length} ô chấm công từ tệp "${preview.fileName}".`,
+        'success'
+      );
+    } catch (err: any) {
+      setSaveState('error');
+      onShowToast('Lỗi nhập Excel', err?.message || 'Không thể lưu dữ liệu từ Excel.', 'error');
+    }
+  };
+
+  const handleConfirmUnknownResolution = async (resolvedChanges: ClipboardPasteCellChange[]) => {
+    if (!unknownModalData) return;
+    const actionable = resolvedChanges.filter((c) => c.action !== 'skip');
+    const mode = unknownModalData.mode;
+    const importMeta = unknownModalData.importMeta;
+    setUnknownModalData(null);
+
+    if (actionable.length === 0) {
+      onShowToast('Đã bỏ qua tất cả ô', 'Không có thay đổi nào được ghi nhận.', 'info');
+      return;
+    }
+
+    try {
+      setSaveState('saving');
+      await onSaveBatch({
+        mode,
+        importSource: importMeta?.fileName,
+        importSummary: importMeta
+          ? {
+              fileName: importMeta.fileName,
+              totalRows: importMeta.totalRows,
+              importedCount: actionable.length,
+              skippedCount: resolvedChanges.length - actionable.length,
+            }
+          : undefined,
+        changes: actionable.map((ch) => ({
+          userId: ch.userId,
+          employeeName: ch.employeeName,
+          dayOfMonth: ch.dayOfMonth,
+          symbolCode: ch.action === 'clear' ? '' : ch.newSymbol,
+          rawSymbol: ch.rawSymbol,
+        })),
+      });
+      setSaveState('saved');
+      onShowToast(
+        'Đã áp dụng dữ liệu đã kiểm duyệt',
+        `Đã ghi nhận ${actionable.length} ô chấm công hợp lệ vào cơ sở dữ liệu.`,
+        'success'
+      );
+    } catch (err: any) {
+      setSaveState('error');
+      onShowToast('Lỗi lưu dữ liệu', err?.message || 'Không thể lưu các thay đổi đã chọn.', 'error');
+    }
+  };
+
+  const handleExportExcel = async () => {
+    setIsExporting(true);
+    try {
+      await exportMonthlyAttendanceToXlsx({
+        year,
+        month,
+        periodMeta,
+        staffList: filteredStaff,
+        cellMap: mergedCellMap,
+        summaries: employeeSummaries,
+      });
+      onShowToast('Xuất Excel thành công', `Đã tải bảng chấm công tháng ${month}/${year}.`, 'success');
+    } catch (err: any) {
+      onShowToast('Lỗi xuất Excel', err?.message || 'Không thể tạo tệp Excel.', 'error');
+    } finally {
+      setIsExporting(false);
+    }
+  };
+
+  const handleCopyRangeConfirm = (params: {
+    sourceUserId: string;
+    targetUserIds: string[];
+    fromDay: number;
+    toDay: number;
+    targetStartDay: number;
+    overwriteExisting: boolean;
+  }) => {
+    const span = params.toDay - params.fromDay;
+    const batch: Array<{
+      userId: string;
+      employeeName: string;
+      dayOfMonth: number;
+      nextSymbol: string;
+      rawSymbol?: string;
+    }> = [];
+
+    for (const targetUid of params.targetUserIds) {
+      const targetEmp = staffList.find((s) => s.userId === targetUid);
+      if (!targetEmp) continue;
+      for (let off = 0; off <= span; off++) {
+        const srcDay = params.fromDay + off;
+        const dstDay = params.targetStartDay + off;
+        if (dstDay < 1 || dstDay > daysInMonth) continue;
+
+        const srcCell = mergedCellMap.get(`${params.sourceUserId}:${srcDay}`);
+        const dstCell = mergedCellMap.get(`${targetUid}:${dstDay}`);
+        if (!params.overwriteExisting && dstCell?.symbolCode) continue;
+
+        batch.push({
+          userId: targetUid,
+          employeeName: targetEmp.fullName,
+          dayOfMonth: dstDay,
+          nextSymbol: srcCell?.symbolCode || '',
+          rawSymbol: srcCell?.rawSymbol || srcCell?.symbolCode || '',
+        });
+      }
+    }
+    stageCellChanges(batch);
+    onShowToast('Đã sao chép lịch chấm công', `Đã áp dụng ${batch.length} ô (nhấn Lưu hoặc đợi tự động lưu).`, 'success');
+  };
+
+  const prevMonth = () => {
+    if (month === 1) onChangePeriod(year - 1, 12);
+    else onChangePeriod(year, month - 1);
+  };
+  const nextMonth = () => {
+    if (month === 12) onChangePeriod(year + 1, 1);
+    else onChangePeriod(year, month + 1);
+  };
+
+  const selectedCoordLabel = useMemo(() => {
+    if (!anchorCell) return '';
+    const emp = filteredStaff[anchorCell.rowIdx];
+    if (!emp) return '';
+    return `${emp.fullName} · Ngày ${formatMonthDayLabel(year, month, anchorCell.day)}`;
+  }, [anchorCell, filteredStaff, year, month]);
+
+  return (
+    <div
+      ref={gridContainerRef}
+      tabIndex={0}
+      onPaste={handleGridNativePaste}
+      onKeyDown={handleGridKeyDown}
+      className="space-y-3 focus:outline-none"
+    >
+      {/* Conflict Banner */}
+      {saveState === 'conflict' && (
+        <div className="rounded-xl border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs text-rose-900 dark:text-rose-200">
+          <div className="flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0" />
+            <span>{conflictMessage}</span>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void onReloadMonth().then(() => setSaveState('idle'))}
+              className="px-3 py-1.5 rounded-lg bg-white dark:bg-slate-800 border border-rose-300 dark:border-rose-700 font-semibold cursor-pointer"
+            >
+              Tải lại bản mới nhất
+            </button>
+            <button
+              type="button"
+              onClick={() => void flushSaveDrafts(true)}
+              className="px-3 py-1.5 rounded-lg bg-rose-600 text-white font-semibold cursor-pointer"
+            >
+              Ghi đè bằng thay đổi của tôi
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Primary Toolbar */}
+      <div className="bg-white dark:bg-[#162033] border border-[#DFE7F0] dark:border-slate-700/80 rounded-xl p-3 space-y-2.5 shadow-2xs print:hidden">
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          {/* Month / Year Picker */}
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex items-center rounded-lg border border-[#DFE7F0] dark:border-slate-700 bg-slate-50 dark:bg-slate-900/60 p-0.5">
+              <button
+                type="button"
+                onClick={prevMonth}
+                className="p-1.5 rounded-md hover:bg-white dark:hover:bg-slate-800 cursor-pointer"
+                title="Tháng trước"
+              >
+                <ChevronLeft className="w-4 h-4" />
+              </button>
+              <select
+                value={month}
+                onChange={(e) => onChangePeriod(year, Number(e.target.value))}
+                className="bg-transparent px-2 py-1 text-xs font-bold text-[#0F355B] dark:text-slate-100 focus:outline-none cursor-pointer"
+              >
+                {Array.from({ length: 12 }, (_, i) => i + 1).map((m) => (
+                  <option key={m} value={m} className="dark:bg-slate-900">
+                    Tháng {String(m).padStart(2, '0')}
+                  </option>
+                ))}
+              </select>
+              <select
+                value={year}
+                onChange={(e) => onChangePeriod(Number(e.target.value), month)}
+                className="bg-transparent px-2 py-1 text-xs font-bold text-[#0F355B] dark:text-slate-100 focus:outline-none cursor-pointer tabular-nums"
+              >
+                {[2024, 2025, 2026, 2027, 2028].map((y) => (
+                  <option key={y} value={y} className="dark:bg-slate-900">
+                    {y}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                onClick={nextMonth}
+                className="p-1.5 rounded-md hover:bg-white dark:hover:bg-slate-800 cursor-pointer"
+                title="Tháng sau"
+              >
+                <ChevronRight className="w-4 h-4" />
+              </button>
+            </div>
+
+            <span className="text-xs font-semibold text-[#718096] dark:text-slate-400 tabular-nums">
+              {daysInMonth} ngày · {filteredStaff.length} nhân sự
+            </span>
+
+            {isLocked && (
+              <span className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-200 text-[11px] font-semibold">
+                <Lock className="w-3 h-3" />
+                Kỳ công đã khóa
+              </span>
+            )}
+          </div>
+
+          {/* Save Status & Period Lock */}
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="text-xs flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-50 dark:bg-slate-900/50 border border-[#DFE7F0] dark:border-slate-700">
+              {saveState === 'saving' ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[#1976D2]" />
+                  <span className="text-[#1976D2] font-semibold">Đang lưu...</span>
+                </>
+              ) : draftCount > 0 ? (
+                <span className="text-amber-700 dark:text-amber-300 font-semibold tabular-nums">
+                  {draftCount} ô chưa lưu
+                </span>
+              ) : saveState === 'saved' ? (
+                <>
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                  <span className="text-emerald-700 dark:text-emerald-300 font-medium">Đã đồng bộ</span>
+                </>
+              ) : (
+                <span className="text-[#718096] dark:text-slate-400">
+                  Sẵn sàng {periodMeta.updatedByName ? `· ${periodMeta.updatedByName}` : ''}
+                </span>
+              )}
+            </div>
+
+            {canEdit && draftCount > 0 && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => void flushSaveDrafts(false)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#1976D2] hover:bg-[#155A9C] text-white text-xs font-semibold cursor-pointer"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  <span>Lưu thay đổi ({draftCount})</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDraftEdits({});
+                    setUndoStack([]);
+                    setRedoStack([]);
+                    setSaveState('idle');
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#DFE7F0] dark:border-slate-700 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>Hủy nháp</span>
+                </button>
+              </>
+            )}
+
+            {permissions.canConfigureAttendanceRules && (
+              <button
+                type="button"
+                onClick={() =>
+                  void onUpdatePeriodMeta({ status: isLocked ? 'open' : 'locked' })
+                }
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 cursor-pointer"
+              >
+                {isLocked ? <Unlock className="w-3.5 h-3.5" /> : <Lock className="w-3.5 h-3.5" />}
+                <span>{isLocked ? 'Mở khóa kỳ công' : 'Khóa kỳ công'}</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Filters + Spreadsheet Action Controls */}
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#DFE7F0] dark:border-slate-700/70">
+          <div className="flex flex-wrap items-center gap-2 flex-1 min-w-[240px]">
+            <div className="relative min-w-[180px] flex-1 max-w-xs">
+              <Search className="w-3.5 h-3.5 text-[#718096] absolute left-2.5 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Tìm họ tên, mã NV, phòng..."
+                className="w-full pl-8 pr-3 py-1.5 rounded-lg border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-900 text-xs focus:outline-none focus:ring-2 focus:ring-[#1976D2]"
+              />
+            </div>
+
+            <select
+              value={departmentFilter}
+              onChange={(e) => setDepartmentFilter(e.target.value)}
+              className="px-2.5 py-1.5 rounded-lg border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-medium focus:outline-none focus:ring-2 focus:ring-[#1976D2]"
+            >
+              <option value="ALL">Tất cả phòng / bộ phận</option>
+              {departmentOptions.map((dept) => (
+                <option key={dept} value={dept}>
+                  {dept}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {/* Excel Actions */}
+          <div className="hidden md:flex flex-wrap items-center gap-1.5">
+            {canEdit && (
+              <>
+                <button
+                  type="button"
+                  disabled={undoStack.length === 0}
+                  onClick={handleUndo}
+                  className="p-1.5 rounded-lg border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-800 disabled:opacity-35 hover:bg-slate-50 dark:hover:bg-slate-700 cursor-pointer"
+                  title="Hoàn tác (Ctrl+Z)"
+                >
+                  <Undo2 className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  disabled={redoStack.length === 0}
+                  onClick={handleRedo}
+                  className="p-1.5 rounded-lg border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-800 disabled:opacity-35 hover:bg-slate-50 dark:hover:bg-slate-700 cursor-pointer"
+                  title="Làm lại (Ctrl+Y)"
+                >
+                  <Redo2 className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleCopySelection()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-medium hover:bg-slate-50 dark:hover:bg-slate-700 cursor-pointer"
+                  title="Sao chép vùng đang chọn (Ctrl+C)"
+                >
+                  <Copy className="w-3.5 h-3.5" />
+                  <span>Sao chép</span>
+                </button>
+                {permissions.canBulkPasteAttendance && (
+                  <button
+                    type="button"
+                    onClick={() => void handlePasteButtonClick()}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-sky-200 dark:border-sky-800 bg-sky-50 dark:bg-sky-950/40 text-[#155A9C] dark:text-sky-300 text-xs font-semibold hover:bg-sky-100 cursor-pointer"
+                    title="Dán vùng Excel vào ô đang chọn (Ctrl+V)"
+                  >
+                    <ClipboardPaste className="w-3.5 h-3.5" />
+                    <span>Dán Excel</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setIsCopyModalOpen(true)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-medium hover:bg-slate-50 dark:hover:bg-slate-700 cursor-pointer"
+                >
+                  <span>Chép công NV</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={!selectedBounds}
+                  onClick={handleClearSelectedCells}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-medium text-rose-700 dark:text-rose-300 disabled:opacity-35 hover:bg-rose-50 dark:hover:bg-rose-950/30 cursor-pointer"
+                >
+                  <Eraser className="w-3.5 h-3.5" />
+                  <span>Xóa ô</span>
+                </button>
+              </>
+            )}
+
+            {permissions.canImportAttendanceExcel && canEdit && (
+              <>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".xlsx,.csv"
+                  onChange={(e) => void handleSelectExcelFile(e)}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-medium hover:bg-slate-50 dark:hover:bg-slate-700 cursor-pointer"
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  <span>Nhập Excel</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void downloadMonthlyAttendanceTemplate({
+                      year,
+                      month,
+                      staffList,
+                      periodMeta,
+                    })
+                  }
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-medium hover:bg-slate-50 dark:hover:bg-slate-700 cursor-pointer"
+                  title="Tải biểu mẫu Excel chuẩn"
+                >
+                  <FileSpreadsheet className="w-3.5 h-3.5" />
+                  <span>Tệp mẫu</span>
+                </button>
+              </>
+            )}
+
+            {permissions.canExportAttendanceExcel && (
+              <button
+                type="button"
+                disabled={isExporting}
+                onClick={() => void handleExportExcel()}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-200 text-xs font-semibold hover:bg-emerald-100 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Xuất Excel</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => window.print()}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-medium hover:bg-slate-50 dark:hover:bg-slate-700 cursor-pointer"
+            >
+              <Printer className="w-3.5 h-3.5" />
+              <span>In bảng công</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Formula Bar / Active Cell Helper */}
+        {anchorCell && (
+          <div className="hidden md:flex items-center justify-between gap-3 pt-2 border-t border-[#DFE7F0] dark:border-slate-700/60 text-[11px]">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="font-semibold text-[#155A9C] dark:text-sky-300 shrink-0">
+                Ô đang chọn:
+              </span>
+              <span className="font-medium text-slate-800 dark:text-slate-200 truncate">
+                {selectedCoordLabel}
+              </span>
+              {selectedBounds &&
+                (selectedBounds.maxRow > selectedBounds.minRow ||
+                  selectedBounds.maxDay > selectedBounds.minDay) && (
+                  <span className="font-mono text-slate-500 tabular-nums">
+                    ({selectedBounds.maxRow - selectedBounds.minRow + 1} hàng ×{' '}
+                    {selectedBounds.maxDay - selectedBounds.minDay + 1} cột)
+                  </span>
+                )}
+            </div>
+            <div className="flex items-center gap-1 flex-wrap">
+              <span className="text-[#718096] dark:text-slate-400 mr-1">Ghi nhanh:</span>
+              {['X', 'X/2', 'P', '1/2P', 'O', 'NB', 'LT', 'CT', 'Ô'].map((code) => (
+                <button
+                  key={code}
+                  type="button"
+                  disabled={!canEdit}
+                  onClick={() => {
+                    if (!selectedBounds) return;
+                    const batch: Array<{
+                      userId: string;
+                      employeeName: string;
+                      dayOfMonth: number;
+                      nextSymbol: string;
+                    }> = [];
+                    for (let r = selectedBounds.minRow; r <= selectedBounds.maxRow; r++) {
+                      const emp = filteredStaff[r];
+                      if (!emp) continue;
+                      for (let d = selectedBounds.minDay; d <= selectedBounds.maxDay; d++) {
+                        batch.push({
+                          userId: emp.userId,
+                          employeeName: emp.fullName,
+                          dayOfMonth: d,
+                          nextSymbol: code,
+                        });
+                      }
+                    }
+                    stageCellChanges(batch);
+                  }}
+                  className="px-1.5 py-0.5 rounded border border-[#DFE7F0] dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-[#1976D2] hover:text-white hover:border-[#1976D2] font-mono font-semibold text-[11px] disabled:opacity-40 cursor-pointer transition-colors"
+                >
+                  {code}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* DESKTOP EXCEL-LIKE ATTENDANCE SHEET */}
+      <div className="hidden md:block bg-white dark:bg-[#162033] border border-[#DFE7F0] dark:border-slate-700/80 rounded-xl shadow-2xs overflow-hidden">
+        {/* Official Hospital Sheet Banner */}
+        <div className="px-4 py-3 border-b border-[#DFE7F0] dark:border-slate-700/80 flex items-center justify-between gap-4 bg-white dark:bg-[#162033]">
+          <div className="text-[11px] font-bold text-[#0F355B] dark:text-slate-100 leading-tight uppercase">
+            <div>{periodMeta.hospitalName}</div>
+            <div className="text-[#1976D2] dark:text-sky-400 mt-0.5">{periodMeta.departmentTitle}</div>
+          </div>
+          <div className="text-center">
+            <h2 className="text-sm font-bold uppercase tracking-wide text-[#0F355B] dark:text-white">
+              BẢNG CHẤM CÔNG THÁNG {String(month).padStart(2, '0')} NĂM {year}
+            </h2>
+          </div>
+          <div className="text-[11px] text-[#718096] dark:text-slate-400 text-right print:hidden">
+            Phím mũi tên / Tab / Enter · Ctrl+C / Ctrl+V từ Excel
+          </div>
+        </div>
+
+        {/* Scrollable Freeze-Pane Matrix */}
+        <div className="overflow-auto max-h-[calc(100vh-300px)] custom-scrollbar select-none">
+          <table className="border-separate border-spacing-0 text-[11px] w-max min-w-full">
+            <thead className="sticky top-0 z-30 bg-[#F8FAFC] dark:bg-slate-900">
+              {/* Top Group Header Row */}
+              <tr>
+                <th
+                  rowSpan={2}
+                  className="sticky left-0 z-40 w-[40px] min-w-[40px] border-t border-r border-b border-[#94A3B8] border-b-[#64748B] dark:border-slate-600 dark:border-b-slate-500 bg-[#F1F5F9] dark:bg-slate-900 px-1 py-1.5 font-bold text-center"
+                >
+                  STT
+                </th>
+                <th
+                  rowSpan={2}
+                  className="sticky left-[40px] z-40 w-[165px] min-w-[165px] border-t border-r border-b border-[#94A3B8] border-b-[#64748B] dark:border-slate-600 dark:border-b-slate-500 bg-[#F1F5F9] dark:bg-slate-900 px-2 py-1.5 font-bold text-left"
+                >
+                  Họ và tên
+                </th>
+                <th
+                  rowSpan={2}
+                  className="sticky left-[205px] z-40 w-[64px] min-w-[64px] border-t border-r-2 border-b border-[#94A3B8] border-r-[#64748B] border-b-[#64748B] dark:border-slate-600 dark:border-r-slate-500 dark:border-b-slate-500 bg-[#F1F5F9] dark:bg-slate-900 px-1.5 py-1.5 font-bold text-center shadow-[2px_0_4px_-2px_rgba(15,23,42,0.12)]"
+                >
+                  Phòng
+                </th>
+                <th
+                  colSpan={daysInMonth}
+                  className="border-t border-r-2 border-b border-[#94A3B8] border-r-[#64748B] dark:border-slate-600 dark:border-r-slate-500 bg-[#EFF6FF] dark:bg-slate-800 py-1 font-bold text-center text-[#0F355B] dark:text-sky-200"
+                >
+                  Ngày trong tháng ({month}/{year})
+                </th>
+                <th
+                  colSpan={11}
+                  className="border-t border-r border-b border-[#94A3B8] dark:border-slate-600 bg-orange-50 dark:bg-amber-950/40 py-1 font-bold text-center text-orange-950 dark:text-amber-200"
+                >
+                  Cộng ngày công
+                </th>
+              </tr>
+
+              {/* Day Numbers + 11 Summary Headers */}
+              <tr>
+                {Array.from({ length: daysInMonth }, (_, i) => i + 1).map((day) => {
+                  const wk = isWeekendDay(year, month, day);
+                  const hol = matchPublicHoliday(year, month, day, settings.publicHolidays);
+                  const isLastDay = day === daysInMonth;
+                  return (
+                    <th
+                      key={`hdr-d-${day}`}
+                      title={
+                        hol
+                          ? `Ngày lễ: ${hol.name}`
+                          : wk.isWeekend
+                            ? `${WEEKDAY_SHORT_VI[wk.weekdayIndex]} (Cuối tuần)`
+                            : `${WEEKDAY_SHORT_VI[wk.weekdayIndex]} ${formatMonthDayLabel(year, month, day)}`
+                      }
+                      className={`w-[38px] min-w-[38px] ${
+                        isLastDay
+                          ? 'border-r-2 border-r-[#64748B] dark:border-r-slate-500'
+                          : 'border-r border-r-[#94A3B8] dark:border-r-slate-600'
+                      } border-b border-b-[#64748B] dark:border-b-slate-500 py-1 text-center tabular-nums ${
+                        hol
+                          ? 'bg-rose-100/90 dark:bg-rose-950/50 text-rose-800 dark:text-rose-200'
+                          : wk.isWeekend
+                            ? 'bg-amber-100/80 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200'
+                            : 'bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200'
+                      }`}
+                    >
+                      <div className="font-bold leading-none">{day}</div>
+                      <div className="text-[9px] font-normal opacity-75 mt-0.5">
+                        {WEEKDAY_SHORT_VI[wk.weekdayIndex]}
+                      </div>
+                    </th>
+                  );
+                })}
+
+                {[
+                  'SC đi làm',
+                  'Khám tuyến',
+                  'Khám thai',
+                  'Con ốm',
+                  'Phép',
+                  'Nghỉ bù',
+                  'Lễ tết',
+                  'Nghỉ ốm',
+                  'Hiếu, hỉ',
+                  'Công tác',
+                  'Học luôn',
+                ].map((label, idx) => (
+                  <th
+                    key={label}
+                    className={`min-w-[54px] max-w-[66px] border-r border-b border-[#94A3B8] border-b-[#64748B] dark:border-slate-600 dark:border-b-slate-500 px-1 py-1 text-center font-bold leading-tight ${
+                      idx === 0
+                        ? 'bg-sky-50 dark:bg-sky-950/50 text-[#0F355B] dark:text-sky-200'
+                        : 'bg-orange-50/90 dark:bg-amber-950/35 text-slate-800 dark:text-amber-100'
+                    }`}
+                  >
+                    {label}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+
+            <tbody>
+              {filteredStaff.map((emp, rowIdx) => {
+                const sum = employeeSummaries.get(emp.userId);
+                return (
+                  <tr
+                    key={emp.userId}
+                    className="group hover:bg-sky-50/30 dark:hover:bg-slate-800/30"
+                  >
+                    <td className="sticky left-0 z-20 w-[40px] min-w-[40px] border-r border-b border-[#94A3B8] dark:border-slate-600 bg-white dark:bg-[#162033] px-1 py-1 text-center tabular-nums text-slate-500">
+                      {rowIdx + 1}
+                    </td>
+                    <td className="sticky left-[40px] z-20 w-[165px] min-w-[165px] border-r border-b border-[#94A3B8] dark:border-slate-600 bg-white dark:bg-[#162033] px-2 py-1 font-medium text-slate-900 dark:text-slate-100 truncate">
+                      {emp.fullName}
+                    </td>
+                    <td
+                      title={emp.room || emp.departmentSection || ''}
+                      className="sticky left-[205px] z-20 w-[64px] min-w-[64px] border-r-2 border-b border-[#94A3B8] border-r-[#64748B] dark:border-slate-600 dark:border-r-slate-500 bg-white dark:bg-[#162033] px-1.5 py-1 text-center font-medium text-slate-600 dark:text-slate-300 truncate shadow-[2px_0_4px_-2px_rgba(15,23,42,0.12)]"
+                    >
+                      {formatAttendanceRoomAbbreviation(emp.room || emp.departmentSection)}
+                    </td>
+
+                    {Array.from({ length: daysInMonth }, (_, i) => i + 1).map((day) => {
+                      const coordKey = `${emp.userId}:${day}`;
+                      const cell = mergedCellMap.get(coordKey);
+                      const isDraft = Boolean(draftEdits[coordKey]);
+                      const wk = isWeekendDay(year, month, day);
+                      const hol = matchPublicHoliday(year, month, day, settings.publicHolidays);
+                      const selected = isCellSelected(rowIdx, day);
+                      const isAnchor =
+                        anchorCell?.rowIdx === rowIdx && anchorCell?.day === day;
+                      const isEditing =
+                        editingCell?.rowIdx === rowIdx && editingCell?.day === day;
+                      const isLastDay = day === daysInMonth;
+
+                      const rule = cell?.symbolCode
+                        ? resolveAttendanceSymbol(cell.symbolCode, allRulesMap)
+                        : null;
+
+                      let bgClass = 'bg-white dark:bg-[#162033]';
+                      if (hol) bgClass = 'bg-rose-50/80 dark:bg-rose-950/25';
+                      else if (wk.isWeekend) bgClass = 'bg-amber-50/85 dark:bg-amber-950/20';
+
+                      if (rule && !selected) {
+                        if (rule.category === 'annual_leave') bgClass = 'bg-indigo-50/80 dark:bg-indigo-950/30';
+                        else if (rule.category === 'holiday') bgClass = 'bg-rose-50/90 dark:bg-rose-950/35';
+                        else if (rule.category === 'business_trip' || rule.category === 'field_screening')
+                          bgClass = 'bg-sky-50/80 dark:bg-sky-950/30';
+                        else if (rule.category === 'compensatory_leave')
+                          bgClass = 'bg-teal-50/80 dark:bg-teal-950/30';
+                      }
+
+                      return (
+                        <td
+                          key={coordKey}
+                          onMouseDown={(e) => {
+                            if (isEditing) return;
+                            if (e.shiftKey && anchorCell) {
+                              setFocusCell({ rowIdx, day });
+                            } else {
+                              setAnchorCell({ rowIdx, day });
+                              setFocusCell({ rowIdx, day });
+                              setIsDraggingSelection(true);
+                            }
+                            gridContainerRef.current?.focus();
+                          }}
+                          onMouseEnter={() => {
+                            if (isDraggingSelection) {
+                              setFocusCell({ rowIdx, day });
+                            }
+                          }}
+                          onDoubleClick={() => {
+                            if (!canEdit) return;
+                            setEditingCell({ rowIdx, day });
+                            setEditingText(cell?.symbolCode || '');
+                          }}
+                          title={
+                            rule
+                              ? `${emp.fullName} · ${formatMonthDayLabel(year, month, day)}: ${rule.code} (${rule.description})`
+                              : hol
+                                ? `${formatMonthDayLabel(year, month, day)} (${hol.name})`
+                                : `${emp.fullName} · ${formatMonthDayLabel(year, month, day)}`
+                          }
+                          className={`relative ${
+                            isLastDay
+                              ? 'border-r-2 border-r-[#64748B] dark:border-r-slate-500'
+                              : 'border-r border-r-[#94A3B8] dark:border-r-slate-600'
+                          } border-b border-b-[#94A3B8] dark:border-b-slate-600 p-0 text-center align-middle h-8 ${bgClass} ${
+                            selected
+                              ? 'bg-sky-100/90 dark:bg-sky-900/45 ring-1 ring-inset ring-[#1976D2]'
+                              : ''
+                          } ${isAnchor ? 'ring-2 ring-inset ring-[#155A9C] dark:ring-sky-400' : ''} ${
+                            isDraft ? 'underline decoration-amber-500 decoration-2' : ''
+                          } cursor-cell`}
+                        >
+                          {isEditing ? (
+                            <div className="relative w-full h-full">
+                              <input
+                                autoFocus
+                                list="cls-attendance-symbols-datalist"
+                                value={editingText}
+                                onChange={(e) => setEditingText(e.target.value)}
+                                onBlur={() => commitInlineEdit({ rowIdx, day }, editingText)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    commitInlineEdit({ rowIdx, day }, editingText);
+                                    const nextR = Math.min(filteredStaff.length - 1, rowIdx + 1);
+                                    setAnchorCell({ rowIdx: nextR, day });
+                                    setFocusCell({ rowIdx: nextR, day });
+                                    gridContainerRef.current?.focus();
+                                  } else if (e.key === 'Tab') {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    commitInlineEdit({ rowIdx, day }, editingText);
+                                    const nextD = Math.min(daysInMonth, day + 1);
+                                    setAnchorCell({ rowIdx, day: nextD });
+                                    setFocusCell({ rowIdx, day: nextD });
+                                    gridContainerRef.current?.focus();
+                                  } else if (e.key === 'Escape') {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    setEditingCell(null);
+                                    gridContainerRef.current?.focus();
+                                  }
+                                }}
+                                className="w-full h-full px-0.5 text-center font-mono text-[11px] font-bold bg-white dark:bg-slate-900 text-[#0F355B] dark:text-white focus:outline-none"
+                              />
+                            </div>
+                          ) : (
+                            (() => {
+                              const formattedSymbol = formatAttendanceSymbolTwoLine(
+                                cell?.symbolCode || cell?.rawSymbol || ''
+                              );
+                              const isTwoLine = formattedSymbol.includes('\n');
+                              return (
+                                <span
+                                  className={`block px-0.5 font-mono text-center whitespace-pre-line ${
+                                    isTwoLine ? 'text-[9.5px] leading-[1.08]' : 'text-[10.5px] leading-tight'
+                                  } ${
+                                    rule?.category === 'unpaid_leave'
+                                      ? 'text-slate-500 dark:text-slate-400'
+                                      : rule?.category === 'annual_leave'
+                                        ? 'font-bold text-indigo-700 dark:text-indigo-300'
+                                        : rule?.category === 'holiday'
+                                          ? 'font-bold text-rose-700 dark:text-rose-300'
+                                          : rule?.category === 'business_trip'
+                                            ? 'font-bold text-amber-800 dark:text-amber-300'
+                                            : 'font-semibold text-slate-900 dark:text-slate-100'
+                                  }`}
+                                >
+                                  {formattedSymbol}
+                                </span>
+                              );
+                            })()
+                          )}
+                        </td>
+                      );
+                    })}
+
+                    {/* 11 Summary Columns Matching Screenshot */}
+                    <td
+                      onMouseEnter={() => setHoveredSummaryUserId(emp.userId)}
+                      onMouseLeave={() => setHoveredSummaryUserId(null)}
+                      className="relative border-r border-b border-[#94A3B8] dark:border-slate-600 bg-sky-50/60 dark:bg-sky-950/25 px-1.5 py-1 text-center font-bold tabular-nums text-[#0F355B] dark:text-sky-200 cursor-help"
+                    >
+                      {sum && sum.workDays > 0 ? sum.workDays.toFixed(1) : '-'}
+                      {hoveredSummaryUserId === emp.userId && sum && sum.breakdown.length > 0 && (
+                        <div className="absolute right-full top-0 mr-1.5 z-50 w-72 rounded-xl border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-900 p-3 shadow-xl text-left pointer-events-none">
+                          <div className="text-xs font-bold text-[#0F355B] dark:text-white mb-1.5">
+                            Chi tiết tính công: {emp.fullName}
+                          </div>
+                          <div className="space-y-1 text-[11px]">
+                            {sum.breakdown.map((b) => (
+                              <div key={b.code} className="flex items-center justify-between gap-2">
+                                <span className="truncate text-slate-600 dark:text-slate-300">
+                                  <strong className="font-mono">{b.code}</strong> ({b.description}) × {b.count}
+                                </span>
+                                <span className="font-mono font-semibold tabular-nums shrink-0">
+                                  {b.workDays > 0 ? `+${b.workDays} công` : b.otherCategoryLabel || ''}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </td>
+                    {[
+                      sum?.fieldScreeningDays || 0,
+                      sum?.prenatalDays || 0,
+                      sum?.childSickDays || 0,
+                      sum?.annualLeaveDays || 0,
+                      sum?.compensatoryLeaveDays || 0,
+                      sum?.holidayDays || 0,
+                      sum?.sickLeaveDays || 0,
+                      sum?.funeralWeddingDays || 0,
+                      sum?.businessTripDays || 0,
+                      sum?.studyDays || 0,
+                    ].map((val, cIdx) => (
+                      <td
+                        key={`${emp.userId}-sum-${cIdx}`}
+                        className="border-r border-b border-[#94A3B8] dark:border-slate-600 bg-orange-50/45 dark:bg-amber-950/15 px-1 py-1 text-center tabular-nums font-medium text-slate-800 dark:text-amber-100"
+                      >
+                        {val > 0 ? val.toFixed(1) : '-'}
+                      </td>
+                    ))}
+                  </tr>
+                );
+              })}
+
+              {/* Totals Footer Row */}
+              <tr className="bg-slate-100 dark:bg-slate-900 font-bold text-xs">
+                <td
+                  colSpan={3 + daysInMonth}
+                  className="border-r-2 border-b border-[#94A3B8] border-r-[#64748B] dark:border-slate-600 dark:border-r-slate-500 px-3 py-1.5 text-right text-[#0F355B] dark:text-slate-200"
+                >
+                  Tổng cộng toàn bộ danh sách ({filteredStaff.length} nhân sự):
+                </td>
+                {[
+                  columnTotals.workDays,
+                  columnTotals.fieldScreeningDays,
+                  columnTotals.prenatalDays,
+                  columnTotals.childSickDays,
+                  columnTotals.annualLeaveDays,
+                  columnTotals.compensatoryLeaveDays,
+                  columnTotals.holidayDays,
+                  columnTotals.sickLeaveDays,
+                  columnTotals.funeralWeddingDays,
+                  columnTotals.businessTripDays,
+                  columnTotals.studyDays,
+                ].map((val, i) => (
+                  <td
+                    key={`tot-${i}`}
+                    className={`border-r border-b border-[#94A3B8] dark:border-slate-600 ${
+                      i === 0 ? 'border-r-[#64748B] dark:border-r-slate-500' : ''
+                    } px-1 py-1.5 text-center tabular-nums text-[#155A9C] dark:text-sky-300`}
+                  >
+                    {val > 0 ? val.toFixed(1) : '-'}
+                  </td>
+                ))}
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        {/* Signers Footer Block Matching Hospital Template */}
+        <div className="px-6 py-4 border-t border-[#DFE7F0] dark:border-slate-700/80 grid grid-cols-4 gap-4 text-center text-xs bg-white dark:bg-[#162033]">
+          <div>
+            <div className="font-bold text-slate-800 dark:text-slate-200">Người chấm công</div>
+            <div className="mt-6 font-bold text-[#0F355B] dark:text-sky-300">
+              {periodMeta.signers.timekeeperName || '—'}
+            </div>
+          </div>
+          <div>
+            <div className="font-bold text-slate-800 dark:text-slate-200">Trưởng khoa/phòng</div>
+            <div className="mt-6 font-bold text-[#0F355B] dark:text-sky-300">
+              {periodMeta.signers.deptHeadName || '—'}
+            </div>
+          </div>
+          <div>
+            <div className="font-bold text-slate-800 dark:text-slate-200">Bộ phận nhân sự</div>
+            <div className="mt-6 font-bold text-[#0F355B] dark:text-sky-300">
+              {periodMeta.signers.hrName || '—'}
+            </div>
+          </div>
+          <div>
+            <div className="text-[11px] italic text-slate-500 mb-0.5">
+              {periodMeta.signers.signedDateText}
+            </div>
+            <div className="font-bold text-slate-800 dark:text-slate-200">Giám đốc</div>
+            <div className="mt-4 font-bold text-[#0F355B] dark:text-sky-300">
+              {periodMeta.signers.directorName || '—'}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* MOBILE COMPACT DAILY ATTENDANCE VIEW (No wide scrolling needed) */}
+      <div className="md:hidden space-y-2.5 print:hidden">
+        <div className="bg-white dark:bg-[#162033] border border-[#DFE7F0] dark:border-slate-700 rounded-xl p-3 space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => setMobileDay((d) => Math.max(1, d - 1))}
+              className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg border border-[#DFE7F0] dark:border-slate-700 cursor-pointer"
+            >
+              <ChevronLeft className="w-4 h-4" />
+            </button>
+            <div className="text-center">
+              <div className="text-xs font-bold text-[#0F355B] dark:text-white tabular-nums">
+                Ngày {formatMonthDayLabel(year, month, mobileDay)}
+              </div>
+              <div className="text-[11px] text-[#718096] dark:text-slate-400">
+                {WEEKDAY_SHORT_VI[isWeekendDay(year, month, mobileDay).weekdayIndex]}
+                {matchPublicHoliday(year, month, mobileDay, settings.publicHolidays)?.name
+                  ? ` · ${matchPublicHoliday(year, month, mobileDay, settings.publicHolidays)?.name}`
+                  : ''}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setMobileDay((d) => Math.min(daysInMonth, d + 1))}
+              className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg border border-[#DFE7F0] dark:border-slate-700 cursor-pointer"
+            >
+              <ChevronRight className="w-4 h-4" />
+            </button>
+          </div>
+
+          <div className="flex items-center gap-1 overflow-x-auto pb-1 custom-scrollbar">
+            {Array.from({ length: daysInMonth }, (_, i) => i + 1).map((d) => (
+              <button
+                key={`mob-d-${d}`}
+                type="button"
+                onClick={() => setMobileDay(d)}
+                className={`min-w-[32px] h-8 rounded-lg text-xs font-bold tabular-nums shrink-0 cursor-pointer ${
+                  d === mobileDay
+                    ? 'bg-[#1976D2] text-white'
+                    : isWeekendDay(year, month, d).isWeekend
+                      ? 'bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-200 border border-amber-200 dark:border-amber-800'
+                      : 'bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-[#DFE7F0] dark:border-slate-700'
+                }`}
+              >
+                {d}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {filteredStaff.map((emp) => {
+          const cell = mergedCellMap.get(`${emp.userId}:${mobileDay}`);
+          const sum = employeeSummaries.get(emp.userId);
+          const rule = cell?.symbolCode
+            ? resolveAttendanceSymbol(cell.symbolCode, allRulesMap)
+            : null;
+          return (
+            <div
+              key={`mob-card-${emp.userId}`}
+              className="bg-white dark:bg-[#162033] border border-[#DFE7F0] dark:border-slate-700 rounded-xl p-3 space-y-2.5"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-sm font-bold text-[#0F355B] dark:text-white truncate">
+                    {emp.fullName}
+                  </div>
+                  <div className="text-xs text-[#718096] dark:text-slate-400">
+                    {emp.room || emp.departmentSection} · Công tháng:{' '}
+                    <strong className="text-[#155A9C] dark:text-sky-300 tabular-nums">
+                      {sum?.workDays.toFixed(1) || '0.0'}
+                    </strong>{' '}
+                    · Phép:{' '}
+                    <strong className="tabular-nums">{sum?.annualLeaveDays.toFixed(1) || '0.0'}</strong>
+                  </div>
+                </div>
+                <span
+                  className={`px-2 py-1 rounded-md border text-xs font-mono font-bold text-center leading-tight whitespace-pre-line shrink-0 ${
+                    rule
+                      ? getSymbolBadgeStyle(rule.colorToken)
+                      : 'bg-slate-50 text-slate-400 border-slate-200 dark:bg-slate-800 dark:border-slate-700'
+                  }`}
+                >
+                  {cell?.symbolCode ? formatAttendanceSymbolTwoLine(cell.symbolCode) : 'Trống'}
+                </span>
+              </div>
+
+              {canEdit && (
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  {['X', 'X/2', 'P', '1/2P', 'O', 'NB', 'CT', 'Ô'].map((code) => (
+                    <button
+                      key={code}
+                      type="button"
+                      onClick={() =>
+                        stageCellChanges([
+                          {
+                            userId: emp.userId,
+                            employeeName: emp.fullName,
+                            dayOfMonth: mobileDay,
+                            nextSymbol: cell?.symbolCode === code ? '' : code,
+                          },
+                        ])
+                      }
+                      className={`min-h-[36px] px-2.5 rounded-lg border text-xs font-mono font-bold cursor-pointer ${
+                        cell?.symbolCode === code
+                          ? 'bg-[#1976D2] text-white border-[#1976D2]'
+                          : 'bg-slate-50 dark:bg-slate-800 border-[#DFE7F0] dark:border-slate-700 text-slate-700 dark:text-slate-200'
+                      }`}
+                    >
+                      {code}
+                    </button>
+                  ))}
+                  <select
+                    value={cell?.symbolCode || ''}
+                    onChange={(e) =>
+                      stageCellChanges([
+                        {
+                          userId: emp.userId,
+                          employeeName: emp.fullName,
+                          dayOfMonth: mobileDay,
+                          nextSymbol: e.target.value,
+                        },
+                      ])
+                    }
+                    className="flex-1 min-w-[110px] min-h-[36px] px-2 rounded-lg border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-800 text-xs"
+                  >
+                    <option value="">-- Khác --</option>
+                    {activeSymbolsSorted.map((s) => (
+                      <option key={s.id} value={s.code}>
+                        {s.code} — {s.description}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+
+      {/* Datalist for inline typing hints */}
+      <datalist id="cls-attendance-symbols-datalist">
+        {activeSymbolsSorted.map((s) => (
+          <option key={s.id} value={s.code}>
+            {s.description}
+          </option>
+        ))}
+      </datalist>
+
+      {/* Excel File Import Confirmation Modal */}
+      {excelImportSummaryPreview && (
+        <div className="fixed inset-0 z-[94] flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs">
+          <div className="bg-white dark:bg-[#162033] border border-[#DFE7F0] dark:border-slate-700 rounded-xl shadow-2xl max-w-2xl w-full overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-[#DFE7F0] dark:border-slate-700">
+              <h3 className="text-sm font-bold text-[#0F355B] dark:text-white">
+                Xem trước nhập bảng chấm công từ Excel
+              </h3>
+              <p className="text-xs text-[#718096] dark:text-slate-400">
+                Tệp: <strong>{excelImportSummaryPreview.fileName}</strong> · Tháng {month}/{year}
+              </p>
+            </div>
+            <div className="p-5 space-y-3 text-xs">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                <div className="p-3 rounded-lg border border-[#DFE7F0] dark:border-slate-700 bg-slate-50 dark:bg-slate-800/50">
+                  <div className="text-[#718096]">Số dòng đọc</div>
+                  <div className="text-base font-bold tabular-nums mt-0.5">
+                    {excelImportSummaryPreview.totalRowsScanned}
+                  </div>
+                </div>
+                <div className="p-3 rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/30">
+                  <div className="text-emerald-700 dark:text-emerald-300">Ô hợp lệ</div>
+                  <div className="text-base font-bold tabular-nums text-emerald-800 dark:text-emerald-200 mt-0.5">
+                    {excelImportSummaryPreview.validChanges.length}
+                  </div>
+                </div>
+                <div className="p-3 rounded-lg border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30">
+                  <div className="text-amber-700 dark:text-amber-300">Ký hiệu lạ</div>
+                  <div className="text-base font-bold tabular-nums text-amber-800 dark:text-amber-200 mt-0.5">
+                    {excelImportSummaryPreview.unknownGroups.length}
+                  </div>
+                </div>
+                <div className="p-3 rounded-lg border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/30">
+                  <div className="text-rose-700 dark:text-rose-300">NV chưa khớp</div>
+                  <div className="text-base font-bold tabular-nums text-rose-800 dark:text-rose-200 mt-0.5">
+                    {excelImportSummaryPreview.unmatchedEmployees.length}
+                  </div>
+                </div>
+              </div>
+
+              {excelImportSummaryPreview.unmatchedEmployees.length > 0 && (
+                <div className="p-3 rounded-lg border border-rose-200 dark:border-rose-800 bg-rose-50/50 dark:bg-rose-950/20 max-h-32 overflow-y-auto">
+                  <div className="font-semibold text-rose-800 dark:text-rose-300 mb-1">
+                    Nhân viên không khớp hoặc trùng tên (sẽ không tự gộp):
+                  </div>
+                  {excelImportSummaryPreview.unmatchedEmployees.map((u) => (
+                    <div key={u.rowNumber} className="text-[11px] text-rose-700 dark:text-rose-200">
+                      • Dòng {u.rowNumber}: <strong>{u.fullName}</strong> ({u.reason})
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+            <div className="px-5 py-3 bg-slate-50 dark:bg-slate-900/60 border-t border-[#DFE7F0] dark:border-slate-700 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setExcelImportSummaryPreview(null)}
+                className="px-4 py-2 rounded-lg border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-semibold cursor-pointer"
+              >
+                Hủy
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleConfirmExcelPreview()}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#1976D2] hover:bg-[#155A9C] text-white text-xs font-semibold cursor-pointer"
+              >
+                <Check className="w-3.5 h-3.5" />
+                <span>
+                  {excelImportSummaryPreview.unknownGroups.length > 0
+                    ? 'Tiếp tục xử lý ký hiệu lạ'
+                    : 'Xác nhận nhập dữ liệu'}
+                </span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Fallback Clipboard Paste Dialog */}
+      <AttendancePasteModal
+        isOpen={isPasteModalOpen}
+        targetEmployeeName={
+          filteredStaff[selectedBounds?.minRow ?? 0]?.fullName || 'Nhân viên đầu tiên'
+        }
+        targetDateLabel={formatMonthDayLabel(year, month, selectedBounds?.minDay ?? 1)}
+        onClose={() => setIsPasteModalOpen(false)}
+        onSubmitPasteText={(raw) => {
+          setIsPasteModalOpen(false);
+          void processExcelTsvPaste(raw);
+        }}
+      />
+
+      {/* Copy Between Employees / Dates Modal */}
+      <AttendanceCopyRangeModal
+        isOpen={isCopyModalOpen}
+        daysInMonth={daysInMonth}
+        staffList={filteredStaff}
+        initialSourceUserId={
+          anchorCell ? filteredStaff[anchorCell.rowIdx]?.userId : undefined
+        }
+        onClose={() => setIsCopyModalOpen(false)}
+        onConfirmCopy={handleCopyRangeConfirm}
+      />
+
+      {/* Unknown Attendance Symbol Validation Modal */}
+      <AttendanceUnknownSymbolModal
+        isOpen={Boolean(unknownModalData)}
+        validation={unknownModalData?.validation || null}
+        activeSymbols={symbols}
+        activeRulesMap={activeRulesMap}
+        onCancel={() => {
+          setUnknownModalData(null);
+          onShowToast('Đã hủy thao tác dán/nhập', 'Toàn bộ dữ liệu cũ vẫn được giữ nguyên.', 'info');
+        }}
+        onConfirmApply={(resolved) => void handleConfirmUnknownResolution(resolved)}
+      />
+    </div>
+  );
+};

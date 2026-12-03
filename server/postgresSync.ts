@@ -4469,3 +4469,20 @@ export async function appendScheduledAlertHistoryToDb(
   return next;
 }
 
+export function getSharedPgPool(): Pool | null {
+  return getPool();
+}
+
+export async function resolvePgRequestActor(req: Request) {
+  const pool = getPool();
+  if (!pool) return null;
+  const session = (req as AuthedRequest).pgSession;
+  if (!session) return null;
+  const ctx = await resolveServerRbacContext(pool, session);
+  return {
+    session,
+    ...ctx,
+  };
+}
+
+

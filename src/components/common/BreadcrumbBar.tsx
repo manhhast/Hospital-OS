@@ -40,6 +40,20 @@ const getBreadcrumbMeta = (mod: string, defaultConfigModule: string): Breadcrumb
       return { groupLabel: 'Nhân sự & Công tác', groupTarget: 'meetings', moduleLabel: 'Cuộc họp & Hội chẩn' };
     case 'discussion':
       return { groupLabel: 'Nhân sự & Công tác', groupTarget: 'discussion', moduleLabel: 'Kênh Trao đổi Nội bộ' };
+    case 'attendance-overview':
+      return { groupLabel: 'Chấm công & Phép năm', groupTarget: 'attendance-overview', moduleLabel: 'Tổng quan chấm công' };
+    case 'attendance-monthly':
+      return { groupLabel: 'Chấm công & Phép năm', groupTarget: 'attendance-overview', moduleLabel: 'Bảng chấm công tháng' };
+    case 'attendance-leave-balances':
+      return { groupLabel: 'Chấm công & Phép năm', groupTarget: 'attendance-overview', moduleLabel: 'Quản lý phép năm' };
+    case 'attendance-leave-requests':
+      return { groupLabel: 'Chấm công & Phép năm', groupTarget: 'attendance-overview', moduleLabel: 'Đăng ký nghỉ phép' };
+    case 'attendance-reports':
+      return { groupLabel: 'Chấm công & Phép năm', groupTarget: 'attendance-overview', moduleLabel: 'Tổng hợp công – phép' };
+    case 'attendance-symbols':
+      return { groupLabel: 'Chấm công & Phép năm', groupTarget: 'attendance-overview', moduleLabel: 'Danh mục ký hiệu chấm công' };
+    case 'attendance-settings':
+      return { groupLabel: 'Chấm công & Phép năm', groupTarget: 'attendance-overview', moduleLabel: 'Cấu hình chấm công' };
     case 'settings':
       return { groupLabel: 'Quản trị Hệ thống', groupTarget: defaultConfigModule, moduleLabel: 'Cấu hình Hệ thống' };
     case 'telegram':

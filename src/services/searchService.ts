@@ -180,6 +180,48 @@ export class MedicalSearchEngine {
       description: 'Tùy chỉnh giao diện, thông báo Telegram, kết nối Google Sheets/GAS và sao lưu',
       keywords: ['cai dat', 'cau hinh', 'settings', 'telegram', 'gas', 'sao luu', 'backup'],
       module: 'settings'
+    },
+    {
+      id: 'nav-attendance-overview',
+      title: 'Tổng Quan Chấm Công',
+      description: 'Dashboard chỉ số chấm công tháng, tỷ lệ hoàn thành, nghỉ phép và đơn chờ duyệt',
+      keywords: ['cham cong', 'tong quan cham cong', 'ngay cong', 'attendance'],
+      module: 'attendance-overview'
+    },
+    {
+      id: 'nav-attendance-monthly',
+      title: 'Bảng Chấm Công Tháng',
+      description: 'Bảng chấm công hàng tháng chuẩn Excel, dán nhanh TSV, nhập xuất Excel và khóa kỳ',
+      keywords: ['cham cong thang', 'bang cong', 'paste excel', 'sc di lam'],
+      module: 'attendance-monthly'
+    },
+    {
+      id: 'nav-attendance-leave-balances',
+      title: 'Quản Lý Phép Năm (TH phép)',
+      description: 'Quỹ phép năm, tồn đầu kỳ, thâm niên, kết chuyển và theo dõi đã nghỉ T1-T12',
+      keywords: ['phep nam', 'th phep', 'quy phep', 'con lai', 'tham nien'],
+      module: 'attendance-leave-balances'
+    },
+    {
+      id: 'nav-attendance-leave-requests',
+      title: 'Đăng Ký Nghỉ Phép',
+      description: 'Tạo và phê duyệt đơn nghỉ phép năm (cả ngày / nửa ngày), chống trùng lịch',
+      keywords: ['dang ky nghi phep', 'don nghi phep', 'xin nghi', 'duyet phep'],
+      module: 'attendance-leave-requests'
+    },
+    {
+      id: 'nav-attendance-reports',
+      title: 'Tổng Hợp Công – Phép',
+      description: '8 mẫu báo cáo chấm công, phép năm, nghỉ bù, không lương xuất Excel & PDF',
+      keywords: ['tong hop cong phep', 'bao cao cham cong', 'nghi bu', 'khong luong'],
+      module: 'attendance-reports'
+    },
+    {
+      id: 'nav-attendance-symbols',
+      title: 'Danh Mục Ký Hiệu Chấm Công',
+      description: 'Quản lý 40+ ký hiệu chấm công (X, X/2, P, 1/2P, CT, LT, O, Ô...) và trọng số',
+      keywords: ['ky hieu cham cong', 'sheet kh', 'trong so', 'symbols'],
+      module: 'attendance-symbols'
     }
   ];
 

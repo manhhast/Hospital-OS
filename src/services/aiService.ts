@@ -17,6 +17,11 @@ import type {
 import { buildLiveHospitalContext, syncLiveContextToServer } from './aiContextService';
 import { postgresSyncService } from './postgresSyncService';
 import { storageService } from './storageService';
+import {
+  clearHttpRateLimit,
+  isRateLimitCooldownActive,
+  markHttpRateLimited
+} from '../utils/networkRateLimit';
 
 export const aiService = {
   /**
@@ -88,13 +93,19 @@ export const aiService = {
   /**
    * Telegram Bot status & config/test helpers
    */
-  async getTelegramBotStatus(): Promise<TelegramBotStatus | null> {
+  async getTelegramBotStatus(force = false): Promise<TelegramBotStatus | null> {
+    if (!force && isRateLimitCooldownActive()) return null;
     try {
       const res = await fetch('/api/telegram/status', {
         headers: postgresSyncService.getAuthHeaders(),
         credentials: 'include'
       });
+      if (res.status === 429) {
+        markHttpRateLimited(res.headers.get('retry-after'));
+        return null;
+      }
       if (!res.ok) return null;
+      clearHttpRateLimit();
       const json = await res.json();
       return json?.success ? (json.data as TelegramBotStatus) : null;
     } catch {

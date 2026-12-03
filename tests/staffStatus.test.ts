@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
+  EMPLOYMENT_STATUS_OPTIONS,
   filterActiveLoginUsers,
   isResignedOrEndedStaff,
   isUserAccountBlockedOrResigned,
+  normalizeDegreeList,
+  normalizeEmploymentStatus,
 } from '../src/utils/staffStatus';
 
 describe('Login Account Active / Resigned Filtering (staffStatus.ts)', () => {
@@ -12,6 +15,7 @@ describe('Login Account Active / Resigned Filtering (staffStatus.ts)', () => {
     assert.equal(isResignedOrEndedStaff({ currentStatus: 'Nghỉ không lương' }), true);
     assert.equal(isResignedOrEndedStaff({ currentStatus: undefined, status: 'Đã nghỉ việc' }), true);
     assert.equal(isResignedOrEndedStaff({ currentStatus: 'Đang làm việc' }), false);
+    assert.equal(isResignedOrEndedStaff({ currentStatus: 'Part-time' }), false);
     assert.equal(isResignedOrEndedStaff({ currentStatus: 'Nghỉ thai sản' }), false);
   });
 
@@ -41,5 +45,26 @@ describe('Login Account Active / Resigned Filtering (staffStatus.ts)', () => {
     assert.equal(isUserAccountBlockedOrResigned(users[2], profiles), true);
     assert.equal(isUserAccountBlockedOrResigned(users[3], profiles), true);
     assert.equal(isUserAccountBlockedOrResigned(users[4], profiles), false);
+  });
+
+  it('normalizes, trims, and deduplicates staff degree/qualification lists', () => {
+    assert.deepEqual(
+      normalizeDegreeList(
+        ['  Cử nhân   Kỹ thuật Y học ', '', 'cử nhân kỹ thuật y học', 'Thạc sĩ Y Khoa'],
+        ' Bác sĩ CKI '
+      ),
+      ['Cử nhân Kỹ thuật Y học', 'Thạc sĩ Y Khoa', 'Bác sĩ CKI']
+    );
+    assert.deepEqual(normalizeDegreeList([], '   '), []);
+  });
+
+  it('includes Part-time in EMPLOYMENT_STATUS_OPTIONS and normalizes part-time status variants', () => {
+    assert.ok(EMPLOYMENT_STATUS_OPTIONS.some((opt) => opt.value === 'Part-time'));
+    assert.equal(normalizeEmploymentStatus('Part-time'), 'Part-time');
+    assert.equal(normalizeEmploymentStatus('parttime'), 'Part-time');
+    assert.equal(normalizeEmploymentStatus('Làm việc bán thời gian'), 'Part-time');
+    assert.equal(normalizeEmploymentStatus('Đang thử việc'), 'Đang thử việc');
+    assert.equal(normalizeEmploymentStatus('Nghỉ thai sản'), 'Nghỉ thai sản');
+    assert.equal(normalizeEmploymentStatus(''), 'Đang làm việc');
   });
 });

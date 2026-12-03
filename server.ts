@@ -27,6 +27,7 @@ import {
   stopScheduledAlertsEngine,
   triggerScheduledAlertsCatchUp,
 } from "./server/scheduledAlerts";
+import { registerAttendanceRoutes } from "./server/attendanceStore";
 
 function getRequestHostLabel(req: express.Request): string {
   const fwd = String(req.headers["x-forwarded-host"] || "").split(",")[0].trim();
@@ -43,6 +44,7 @@ app.set("trust proxy", 1);
 app.use(express.json({ limit: "24mb" }));
 registerPostgresSyncRoutes(app);
 registerScheduledAlertRoutes(app);
+registerAttendanceRoutes(app);
 
 // Health Check API
 app.get("/api/health", (_req, res) => {
@@ -842,10 +844,11 @@ async function startServer() {
 
   if (process.env.NODE_ENV !== "production") {
     const { createServer: createViteServer } = await import("vite");
+    const hmrDisabled = process.env.DISABLE_HMR === "true";
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
-        hmr: { server: httpServer },
+        hmr: hmrDisabled ? false : { server: httpServer },
       },
       appType: "spa",
     });

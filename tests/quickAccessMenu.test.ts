@@ -1,9 +1,15 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
+  arePinnedMenuIdListsEqual,
   getQuickAccessStorageKey,
+  loadPinnedMenuIds,
   movePinnedMenuId,
+  registerCloudQuickAccessPinsHandler,
+  reorderPinnedMenuIds,
   sanitizePinnedMenuIds,
+  savePinnedMenuIdsAsync,
+  setServerQuickAccessMode,
   togglePinnedMenuId,
 } from '../src/utils/quickAccessMenu';
 
@@ -30,6 +36,40 @@ describe('Sidebar Quick Access Pinning (quickAccessMenu.ts)', () => {
     assert.deepEqual(movePinnedMenuId(start, 'tasks', 'down'), start);
     assert.deepEqual(movePinnedMenuId(start, 'reports', 'up'), ['reports', 'dashboard', 'tasks']);
     assert.deepEqual(movePinnedMenuId(start, 'reports', 'down'), ['dashboard', 'tasks', 'reports']);
+  });
+
+  it('reorders pinned menu items via drag-and-drop target positions', () => {
+    const start = ['dashboard', 'reports', 'tasks', 'hr'];
+    assert.deepEqual(reorderPinnedMenuIds(start, 'hr', 'dashboard'), ['hr', 'dashboard', 'reports', 'tasks']);
+    assert.deepEqual(reorderPinnedMenuIds(start, 'dashboard', 'tasks'), ['reports', 'tasks', 'dashboard', 'hr']);
+    assert.deepEqual(reorderPinnedMenuIds(start, 'reports', 'reports'), start);
+    assert.deepEqual(reorderPinnedMenuIds(start, 'missing', 'tasks'), start);
+  });
+
+  it('compares pinned order lists and persists custom order via savePinnedMenuIdsAsync', async () => {
+    assert.equal(arePinnedMenuIdListsEqual(['a', 'b'], ['a', 'b']), true);
+    assert.equal(arePinnedMenuIdListsEqual(['a', 'b'], ['b', 'a']), false);
+
+    const allowed = new Set(['dashboard', 'reports', 'tasks', 'hr']);
+    let persistedOnServer: string[] = [];
+    setServerQuickAccessMode(true);
+    registerCloudQuickAccessPinsHandler(async (ids) => {
+      persistedOnServer = [...ids];
+      return true;
+    });
+
+    try {
+      const ok = await savePinnedMenuIdsAsync('USR-TEST-ORDER', ['hr', 'tasks', 'dashboard']);
+      assert.equal(ok, true);
+      assert.deepEqual(persistedOnServer, ['hr', 'tasks', 'dashboard']);
+      assert.deepEqual(
+        loadPinnedMenuIds('USR-TEST-ORDER', allowed),
+        ['hr', 'tasks', 'dashboard']
+      );
+    } finally {
+      registerCloudQuickAccessPinsHandler(null);
+      setServerQuickAccessMode(false);
+    }
   });
 
   it('scopes storage keys per user ID', () => {

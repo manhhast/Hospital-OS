@@ -39,6 +39,12 @@ import {
 } from '../utils/operationalAlerts';
 import type { User, UserRole } from '../types/hospital';
 import { parseDbStatusPayload } from '../utils/postgresStatus';
+import {
+  clearHttpRateLimit,
+  getRateLimitRemainingMs,
+  isRateLimitCooldownActive,
+  markHttpRateLimited
+} from '../utils/networkRateLimit';
 
 export const PREFERENCES_UPDATED_EVENT = 'cls-workhub-preferences-updated';
 
@@ -132,6 +138,8 @@ class PostgresSyncService {
   private bucketVersions: Partial<Record<CloudBucketKey, number>> = {};
   private reportArchiveVersions: Record<string, number> = {};
   private preferencesCache: Record<string, unknown> = {};
+  private inFlightPreferenceSaves = new Set<string>();
+  private recentPreferenceSaveAtMs: Record<string, number> = {};
   private blobUrlCache = new Map<string, string>();
   private lastServerTimeMs = 0;
   private isHydrating = false;
@@ -146,6 +154,9 @@ class PostgresSyncService {
   private onlineHandler: (() => void) | null = null;
   private pageHideHandler: (() => void) | null = null;
   private statusRetryTimer: number | null = null;
+  private statusRetryAttempt = 0;
+  private lastChangesPollAtMs = 0;
+  private isPollingChanges = false;
 
   private state: PostgresSyncState = {
     configured: false,
@@ -253,8 +264,9 @@ class PostgresSyncService {
     });
     registerCloudQuickAccessPinsHandler((ids) => {
       if (this.state.configured && this.state.authenticated) {
-        void this.savePreference('quick_access_pins', ids);
+        return this.savePreference('quick_access_pins', ids);
       }
+      return true;
     });
     registerCloudPinnedServicesHandler((names) => {
       if (this.state.configured && this.state.authenticated) {
@@ -350,16 +362,25 @@ class PostgresSyncService {
 
   private scheduleStatusRetryIfNeeded(): void {
     if (typeof window === 'undefined' || this.statusRetryTimer !== null) return;
+    const delays = [5000, 10000, 20000, 40000, 60000];
+    const baseDelay = delays[Math.min(this.statusRetryAttempt, delays.length - 1)];
+    this.statusRetryAttempt += 1;
+    const waitMs = Math.max(baseDelay, getRateLimitRemainingMs());
     this.statusRetryTimer = window.setTimeout(() => {
       this.statusRetryTimer = null;
       void this.refreshServerStatus();
-    }, 2500);
+    }, waitMs);
   }
 
   public async refreshServerStatus(): Promise<PostgresSyncState> {
     if (this.statusRetryTimer !== null) {
       window.clearTimeout(this.statusRetryTimer);
       this.statusRetryTimer = null;
+    }
+
+    if (isRateLimitCooldownActive()) {
+      this.scheduleStatusRetryIfNeeded();
+      return this.state;
     }
 
     try {
@@ -374,6 +395,12 @@ class PostgresSyncService {
         })
       ]);
 
+      if (statusRes.status === 429 || dirRes.status === 429) {
+        markHttpRateLimited(
+          statusRes.headers.get('retry-after') || dirRes.headers.get('retry-after')
+        );
+      }
+
       const rawStatusData = await statusRes.json().catch(() => null);
       const parsed = parseDbStatusPayload(statusRes.ok, statusRes.status, rawStatusData);
 
@@ -383,10 +410,18 @@ class PostgresSyncService {
           connected: false,
           driver: this.state.configured ? 'postgres' : 'none',
           status: 'error',
-          errorMessage: parsed.errorMessage
+          errorMessage:
+            statusRes.status === 429
+              ? 'Kết nối tạm thời vượt ngưỡng giới hạn tần suất (429), hệ thống sẽ tự thử lại sau ít giây.'
+              : parsed.errorMessage
         });
         this.scheduleStatusRetryIfNeeded();
         return this.state;
+      }
+
+      if (statusRes.ok && dirRes.ok) {
+        clearHttpRateLimit();
+        this.statusRetryAttempt = 0;
       }
 
       if (parsed.kind === 'unconfigured') {
@@ -631,11 +666,20 @@ class PostgresSyncService {
 
   private applyServerPreferences(
     prefs: Record<string, unknown> | undefined | null,
-    targetUserId?: string | null
+    targetUserId?: string | null,
+    respectLocalGuards = false
   ): void {
     if (!prefs || typeof prefs !== 'object') return;
     let changed = false;
+    const nowMs = Date.now();
     for (const [k, v] of Object.entries(prefs)) {
+      if (
+        respectLocalGuards &&
+        (this.inFlightPreferenceSaves.has(k) ||
+          nowMs - Number(this.recentPreferenceSaveAtMs[k] || 0) < 5000)
+      ) {
+        continue;
+      }
       this.preferencesCache[k] = v;
       changed = true;
       if (k === 'quick_access_pins') {
@@ -660,14 +704,19 @@ class PostgresSyncService {
     return fallback;
   }
 
-  public async savePreference(key: string, value: unknown): Promise<void> {
+  public async savePreference(key: string, value: unknown): Promise<boolean> {
     this.preferencesCache[key] = value;
+    this.recentPreferenceSaveAtMs[key] = Date.now();
+    this.inFlightPreferenceSaves.add(key);
     if (typeof window !== 'undefined') {
       window.dispatchEvent(
         new CustomEvent(PREFERENCES_UPDATED_EVENT, { detail: { key, value, preferences: this.preferencesCache } })
       );
     }
-    if (!this.state.configured || !this.state.authenticated) return;
+    if (!this.state.configured || !this.state.authenticated) {
+      this.inFlightPreferenceSaves.delete(key);
+      return true;
+    }
     try {
       const res = await fetch(`/api/v2/preferences/${encodeURIComponent(key)}`, {
         method: 'PUT',
@@ -680,9 +729,14 @@ class PostgresSyncService {
         if (data?.updatedAtMs && Number(data.updatedAtMs) > this.lastServerTimeMs) {
           this.lastServerTimeMs = Number(data.updatedAtMs);
         }
+        this.recentPreferenceSaveAtMs[key] = Date.now();
+        return true;
       }
+      return false;
     } catch {
-      // ignore non-fatal pref sync error
+      return false;
+    } finally {
+      this.inFlightPreferenceSaves.delete(key);
     }
   }
 
@@ -886,9 +940,6 @@ class PostgresSyncService {
       this.sseReconnectTimer = null;
     }
 
-    const controller = new AbortController();
-    this.streamAbortController = controller;
-
     const scheduleReconnect = () => {
       if (this.streamAbortController === controller) {
         this.streamAbortController = null;
@@ -899,8 +950,9 @@ class PostgresSyncService {
       if (controller.signal.aborted || !this.state.configured || !this.state.authenticated) {
         return;
       }
-      const delays = [2000, 4000, 8000, 15000];
-      const delay = delays[Math.min(this.sseReconnectAttempt, delays.length - 1)];
+      const delays = [3000, 6000, 12000, 25000, 45000];
+      const baseDelay = delays[Math.min(this.sseReconnectAttempt, delays.length - 1)];
+      const delay = Math.max(baseDelay, getRateLimitRemainingMs());
       this.sseReconnectAttempt += 1;
       if (this.sseReconnectTimer === null) {
         this.sseReconnectTimer = window.setTimeout(() => {
@@ -909,6 +961,24 @@ class PostgresSyncService {
         }, delay);
       }
     };
+
+    if (isRateLimitCooldownActive()) {
+      const dummyController = new AbortController();
+      this.streamAbortController = dummyController;
+      if (this.sseReconnectTimer === null) {
+        this.sseReconnectTimer = window.setTimeout(() => {
+          if (this.streamAbortController === dummyController) {
+            this.streamAbortController = null;
+          }
+          this.sseReconnectTimer = null;
+          this.connectLiveStream();
+        }, getRateLimitRemainingMs());
+      }
+      return;
+    }
+
+    const controller = new AbortController();
+    this.streamAbortController = controller;
 
     const handleSseBlock = (rawBlock: string) => {
       const normalized = rawBlock.replace(/\r\n/g, '\n');
@@ -924,6 +994,7 @@ class PostgresSyncService {
       }
       const dataText = dataLines.join('\n');
       if (eventName === 'ready') {
+        clearHttpRateLimit();
         this.sseReconnectAttempt = 0;
         this.setState({ liveStreamConnected: true, errorMessage: null });
         void this.flushFailedRetries();
@@ -941,8 +1012,8 @@ class PostgresSyncService {
         }
         this.ssePullTimer = window.setTimeout(() => {
           this.ssePullTimer = null;
-          void this.pollChanges();
-        }, 60);
+          void this.pollChanges(true);
+        }, 120);
       }
     };
 
@@ -972,6 +1043,12 @@ class PostgresSyncService {
             sessionUserRole: null,
             errorMessage: 'Phiên đăng nhập đã hết hạn, vui lòng đăng nhập lại.'
           });
+          return;
+        }
+
+        if (res.status === 429) {
+          markHttpRateLimited(res.headers.get('retry-after'));
+          scheduleReconnect();
           return;
         }
 
@@ -1092,28 +1169,34 @@ class PostgresSyncService {
     this.connectLiveStream();
     if (this.pollTimer !== null) return;
 
-    // Lightweight safety-net poll (SSE delivers instant updates in < 100ms)
+    // Adaptive safety-net poll: 60s when SSE live stream is connected, 15s fallback when disconnected
     this.pollTimer = window.setInterval(() => {
-      if (document.visibilityState === 'visible') {
-        void this.flushFailedRetries();
-        void this.pollChanges();
+      if (document.visibilityState !== 'visible' || isRateLimitCooldownActive()) return;
+      void this.flushFailedRetries();
+      const minCadenceMs = this.state.liveStreamConnected ? 60000 : 15000;
+      if (Date.now() - this.lastChangesPollAtMs >= minCadenceMs) {
+        void this.pollChanges(false);
       }
-    }, 10000);
+    }, 15000);
 
     if (!this.focusHandler) {
       this.focusHandler = () => {
+        if (isRateLimitCooldownActive()) return;
         if (!this.streamAbortController) this.connectLiveStream();
         void this.flushFailedRetries();
-        void this.pollChanges();
+        if (Date.now() - this.lastChangesPollAtMs >= 8000) {
+          void this.pollChanges(false);
+        }
       };
       window.addEventListener('focus', this.focusHandler);
     }
 
     if (!this.onlineHandler) {
       this.onlineHandler = () => {
+        if (isRateLimitCooldownActive()) return;
         this.connectLiveStream();
         void this.flushFailedRetries();
-        void this.pollChanges();
+        void this.pollChanges(true);
       };
       window.addEventListener('online', this.onlineHandler);
     }
@@ -1121,9 +1204,12 @@ class PostgresSyncService {
     if (!this.visibilityHandler) {
       this.visibilityHandler = () => {
         if (document.visibilityState === 'visible') {
+          if (isRateLimitCooldownActive()) return;
           if (!this.streamAbortController) this.connectLiveStream();
           void this.flushFailedRetries();
-          void this.pollChanges();
+          if (Date.now() - this.lastChangesPollAtMs >= 8000) {
+            void this.pollChanges(false);
+          }
         } else {
           void this.flushFailedRetries(true);
         }
@@ -1163,14 +1249,30 @@ class PostgresSyncService {
     }
   }
 
-  public async pollChanges(): Promise<void> {
-    if (!this.state.configured || !this.state.authenticated || this.isHydrating) return;
+  public async pollChanges(force = true): Promise<void> {
+    if (
+      !this.state.configured ||
+      !this.state.authenticated ||
+      this.isHydrating ||
+      this.isPollingChanges
+    ) {
+      return;
+    }
+    if (isRateLimitCooldownActive()) return;
+    if (!force && Date.now() - this.lastChangesPollAtMs < 5000) return;
 
+    this.isPollingChanges = true;
+    this.lastChangesPollAtMs = Date.now();
     try {
       const res = await fetch(`/api/v2/changes?since=${this.lastServerTimeMs}`, {
         headers: this.authHeaders(),
         credentials: 'include'
       });
+
+      if (res.status === 429) {
+        markHttpRateLimited(res.headers.get('retry-after'));
+        return;
+      }
 
       if (res.status === 401) {
         this.saveSessionToken('');
@@ -1189,6 +1291,7 @@ class PostgresSyncService {
 
       const data = await res.json();
       if (!res.ok || !data?.success) return;
+      clearHttpRateLimit();
 
       this.lastServerTimeMs = Number(data.serverTimeMs || this.lastServerTimeMs);
       let appliedSomething = false;
@@ -1224,7 +1327,7 @@ class PostgresSyncService {
       }
 
       if (data.preferences && typeof data.preferences === 'object') {
-        this.applyServerPreferences(data.preferences, this.state.sessionUserId);
+        this.applyServerPreferences(data.preferences, this.state.sessionUserId, true);
       }
 
       if (Array.isArray(data.reminderLogs)) {
@@ -1250,6 +1353,8 @@ class PostgresSyncService {
       }
     } catch {
       // ignore transient network errors on background poll
+    } finally {
+      this.isPollingChanges = false;
     }
   }
 

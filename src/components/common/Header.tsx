@@ -19,6 +19,7 @@ import {
   dispatchTaskReminder
 } from '../../utils/operationalAlerts';
 import { formatDateVN } from '../../utils/dateUtils';
+import headerClsBackdrop from '../../assets/images/header_cls_backdrop_1796218376187.jpg';
 
 interface HeaderProps {
   onSearchChange?: (query: string) => void;
@@ -63,6 +64,7 @@ export const Header: React.FC<HeaderProps> = ({
   const [showRoleDropdown, setShowRoleDropdown] = useState(false);
   const [showAlertPopover, setShowAlertPopover] = useState(false);
   const [alertTab, setAlertTab] = useState<'all' | 'equipment' | 'tasks'>('all');
+  const [headerBackdropFailed, setHeaderBackdropFailed] = useState(false);
   const roleDropdownRef = useRef<HTMLDivElement>(null);
   const alertPopoverRef = useRef<HTMLDivElement>(null);
 
@@ -223,29 +225,46 @@ export const Header: React.FC<HeaderProps> = ({
 
   return (
     <header className="md:sticky md:top-0 z-30 flex flex-col bg-white dark:bg-[#162033] border-b border-[#DFE7F0] dark:border-slate-700/80 transition-colors shrink-0 shadow-2xs pt-safe">
-      {/* Row 1: Prominent Module Title & System Controls */}
-      <div className="flex items-center justify-between gap-2 sm:gap-3 px-3 sm:px-4 md:px-6 py-2 md:py-2.5 min-h-[54px] md:min-h-[64px]">
+      {/* Row 1: Prominent Module Title & System Controls with Architectural Header Backdrop */}
+      <div className="relative">
+        <div
+          aria-hidden="true"
+          className="absolute inset-0 overflow-hidden pointer-events-none bg-gradient-to-r from-[#EAF4FF] via-[#F7FAFF] to-[#E6F2FF] dark:from-[#0F172A] dark:via-[#162033] dark:to-[#0F1E36]"
+        >
+          {!headerBackdropFailed && (
+            <img
+              src={headerClsBackdrop}
+              alt=""
+              referrerPolicy="no-referrer"
+              onError={() => setHeaderBackdropFailed(true)}
+              className="w-full h-full object-cover object-[center_42%] opacity-60 dark:opacity-28"
+            />
+          )}
+          <div className="absolute inset-0 bg-gradient-to-r from-white/85 via-white/55 to-white/82 dark:from-[#0F172A]/88 dark:via-[#162033]/72 dark:to-[#0F172A]/88" />
+        </div>
+
+        <div className="relative z-10 flex items-center justify-between gap-2 sm:gap-3 px-3 sm:px-4 md:px-6 py-2 md:py-2.5 min-h-[54px] md:min-h-[64px]">
         {/* Left: Mobile Drawer Trigger + Hospital Facility Unit & Active Page Title */}
         <div className="flex items-center gap-2 sm:gap-3.5 min-w-0 flex-1">
           {onOpenMobileMenu && (
             <button
               type="button"
               onClick={onOpenMobileMenu}
-              className="md:hidden min-w-[44px] min-h-[44px] -ml-1.5 flex items-center justify-center rounded-xl text-[#155A9C] dark:text-sky-300 hover:bg-[#EAF4FF] dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
+              className="md:hidden min-w-[44px] min-h-[44px] -ml-1.5 flex items-center justify-center rounded-xl text-[#155A9C] dark:text-sky-300 bg-white/70 dark:bg-slate-800/70 hover:bg-[#EAF4FF] dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
               aria-label="Mở menu điều hướng"
               title="Mở menu chức năng"
             >
               <Menu className="w-5 h-5" />
             </button>
           )}
-          <div className="hidden sm:flex w-10 h-10 rounded-xl bg-[#EAF4FF] dark:bg-sky-950/60 border border-[#1976D2]/25 items-center justify-center shrink-0 shadow-2xs">
+          <div className="hidden sm:flex w-10 h-10 rounded-xl bg-[#EAF4FF]/95 dark:bg-sky-950/80 border border-[#1976D2]/25 items-center justify-center shrink-0 shadow-2xs backdrop-blur-xs">
             <Hospital className="w-5 h-5 text-[#1976D2] dark:text-sky-400" />
           </div>
           <div className="flex flex-col min-w-0 leading-snug">
-            <h1 className="text-[15px] sm:text-lg md:text-xl font-extrabold text-[#155A9C] dark:text-sky-300 tracking-tight truncate sm:whitespace-normal">
+            <h1 className="text-[15px] sm:text-lg md:text-xl font-extrabold text-[#0F355B] dark:text-sky-200 tracking-tight truncate sm:whitespace-normal">
               {getModuleTitle(activeModule)}
             </h1>
-            <p className="text-[11px] sm:text-xs font-medium text-[#718096] dark:text-slate-400 truncate">
+            <p className="text-[11px] sm:text-xs font-medium text-[#4A5568] dark:text-slate-300 truncate">
               <span className="sm:hidden">Khoa CLS · BVĐK Sông Thương</span>
               <span className="hidden sm:inline">Khoa Cận Lâm Sàng · Bệnh viện Đa khoa Sông Thương</span>
             </p>
@@ -772,6 +791,7 @@ export const Header: React.FC<HeaderProps> = ({
             </div>
           )}
         </div>
+      </div>
       </div>
       </div>
 

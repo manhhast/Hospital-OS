@@ -23,11 +23,11 @@ export const sanitizePinnedMenuIds = (
 
 let serverModeEnabled = false;
 const serverPinsCache = new Map<string, string[]>();
-let cloudSaveQuickAccessPinsHandler: ((ids: string[]) => void) | null = null;
+let cloudSaveQuickAccessPinsHandler: ((ids: string[]) => Promise<boolean> | boolean | void) | null = null;
 const QUICK_ACCESS_UPDATED_EVENT = 'cls-workhub-quick-access-updated';
 
 export const registerCloudQuickAccessPinsHandler = (
-  handler: ((ids: string[]) => void) | null
+  handler: ((ids: string[]) => Promise<boolean> | boolean | void) | null
 ): void => {
   cloudSaveQuickAccessPinsHandler = handler;
 };
@@ -82,7 +82,7 @@ export const savePinnedMenuIds = (
   if (serverModeEnabled) {
     serverPinsCache.set(key, [...ids]);
     if (cloudSaveQuickAccessPinsHandler) {
-      cloudSaveQuickAccessPinsHandler(ids);
+      void cloudSaveQuickAccessPinsHandler(ids);
     }
     return;
   }
@@ -92,6 +92,34 @@ export const savePinnedMenuIds = (
     // ignore storage quota errors
   }
 };
+
+export const savePinnedMenuIdsAsync = async (
+  userId: string | undefined | null,
+  ids: string[]
+): Promise<boolean> => {
+  const key = getQuickAccessStorageKey(userId);
+  if (serverModeEnabled) {
+    serverPinsCache.set(key, [...ids]);
+    if (cloudSaveQuickAccessPinsHandler) {
+      try {
+        const result = await cloudSaveQuickAccessPinsHandler(ids);
+        return result !== false;
+      } catch {
+        return false;
+      }
+    }
+    return true;
+  }
+  try {
+    localStorage.setItem(key, JSON.stringify(ids));
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+export const arePinnedMenuIdListsEqual = (a: string[], b: string[]): boolean =>
+  a.length === b.length && a.every((id, idx) => id === b[idx]);
 
 export const togglePinnedMenuId = (currentIds: string[], targetId: string): string[] => {
   if (currentIds.includes(targetId)) {
@@ -111,5 +139,20 @@ export const movePinnedMenuId = (
   if (swapIdx < 0 || swapIdx >= currentIds.length) return currentIds;
   const next = [...currentIds];
   [next[idx], next[swapIdx]] = [next[swapIdx], next[idx]];
+  return next;
+};
+
+export const reorderPinnedMenuIds = (
+  currentIds: string[],
+  fromId: string,
+  toId: string
+): string[] => {
+  if (!fromId || !toId || fromId === toId) return currentIds;
+  const fromIdx = currentIds.indexOf(fromId);
+  const toIdx = currentIds.indexOf(toId);
+  if (fromIdx < 0 || toIdx < 0) return currentIds;
+  const next = [...currentIds];
+  const [moved] = next.splice(fromIdx, 1);
+  next.splice(toIdx, 0, moved);
   return next;
 };

@@ -100,6 +100,23 @@ export const PERMISSION_FIELD_LABELS: Array<{
   { key: 'canConfigureRBAC', label: 'Điều chỉnh phân quyền & quyền chỉnh sửa nhân viên', group: 'system', adminOnly: true },
 ];
 
+export const ATTENDANCE_PERMISSION_FIELD_LABELS: Array<{
+  key: keyof UserPermissionOverrides;
+  label: string;
+  description: string;
+}> = [
+  { key: 'canViewAttendance', label: 'Xem bảng chấm công', description: 'Xem tổng quan & bảng chấm công tháng' },
+  { key: 'canEditAttendance', label: 'Chấm công / Chỉnh sửa ô công', description: 'Nhập, sửa, xóa ký hiệu chấm công' },
+  { key: 'canBulkPasteAttendance', label: 'Dán hàng loạt từ Excel', description: 'Copy/Paste vùng dữ liệu Excel vào bảng công' },
+  { key: 'canImportAttendanceExcel', label: 'Nhập tệp Excel công & phép', description: 'Import bảng công và số dư phép năm từ Excel' },
+  { key: 'canExportAttendanceExcel', label: 'Xuất báo cáo Excel / PDF', description: 'Tải xuống bảng chấm công, báo cáo công – phép' },
+  { key: 'canManageAttendanceSymbols', label: 'Quản lý danh mục ký hiệu', description: 'Thêm, sửa, bật/tắt ký hiệu & trọng số công' },
+  { key: 'canManageLeaveBalances', label: 'Quản lý quỹ phép năm', description: 'Điều chỉnh số dư, phép tiêu chuẩn, kết chuyển' },
+  { key: 'canApproveAttendanceLeave', label: 'Phê duyệt đơn nghỉ phép', description: 'Duyệt / Từ chối đơn đăng ký nghỉ phép năm' },
+  { key: 'canViewAttendanceReports', label: 'Xem báo cáo tổng hợp công – phép', description: 'Truy cập phân tích công & phép toàn khoa/bộ phận' },
+  { key: 'canConfigureAttendanceRules', label: 'Cấu hình quy tắc & ngày lễ', description: 'Thiết lập ngày lễ, chính sách phép & phân quyền chấm công' },
+];
+
 export const DEFAULT_TIER_PERMISSIONS: Record<ManagementTier, ResolvedPermissions> = {
   admin: {
     canCreateStaff: true,
@@ -116,6 +133,16 @@ export const DEFAULT_TIER_PERMISSIONS: Record<ManagementTier, ResolvedPermission
     canApproveLeave: true,
     canConfigureRBAC: true,
     allowCrossScopeEdit: true,
+    canViewAttendance: true,
+    canEditAttendance: true,
+    canBulkPasteAttendance: true,
+    canImportAttendanceExcel: true,
+    canExportAttendanceExcel: true,
+    canManageAttendanceSymbols: true,
+    canManageLeaveBalances: true,
+    canApproveAttendanceLeave: true,
+    canViewAttendanceReports: true,
+    canConfigureAttendanceRules: true,
   },
   department_head: {
     canCreateStaff: true,
@@ -132,6 +159,16 @@ export const DEFAULT_TIER_PERMISSIONS: Record<ManagementTier, ResolvedPermission
     canApproveLeave: true,
     canConfigureRBAC: false,
     allowCrossScopeEdit: true,
+    canViewAttendance: true,
+    canEditAttendance: true,
+    canBulkPasteAttendance: true,
+    canImportAttendanceExcel: true,
+    canExportAttendanceExcel: true,
+    canManageAttendanceSymbols: true,
+    canManageLeaveBalances: true,
+    canApproveAttendanceLeave: true,
+    canViewAttendanceReports: true,
+    canConfigureAttendanceRules: true,
   },
   section_head: {
     canCreateStaff: true,
@@ -148,6 +185,16 @@ export const DEFAULT_TIER_PERMISSIONS: Record<ManagementTier, ResolvedPermission
     canApproveLeave: false,
     canConfigureRBAC: false,
     allowCrossScopeEdit: false,
+    canViewAttendance: true,
+    canEditAttendance: true,
+    canBulkPasteAttendance: true,
+    canImportAttendanceExcel: false,
+    canExportAttendanceExcel: true,
+    canManageAttendanceSymbols: false,
+    canManageLeaveBalances: false,
+    canApproveAttendanceLeave: false,
+    canViewAttendanceReports: true,
+    canConfigureAttendanceRules: false,
   },
   room_head: {
     canCreateStaff: false,
@@ -164,6 +211,16 @@ export const DEFAULT_TIER_PERMISSIONS: Record<ManagementTier, ResolvedPermission
     canApproveLeave: false,
     canConfigureRBAC: false,
     allowCrossScopeEdit: false,
+    canViewAttendance: true,
+    canEditAttendance: true,
+    canBulkPasteAttendance: true,
+    canImportAttendanceExcel: false,
+    canExportAttendanceExcel: true,
+    canManageAttendanceSymbols: false,
+    canManageLeaveBalances: false,
+    canApproveAttendanceLeave: false,
+    canViewAttendanceReports: true,
+    canConfigureAttendanceRules: false,
   },
   staff: {
     canCreateStaff: false,
@@ -180,6 +237,16 @@ export const DEFAULT_TIER_PERMISSIONS: Record<ManagementTier, ResolvedPermission
     canApproveLeave: false,
     canConfigureRBAC: false,
     allowCrossScopeEdit: false,
+    canViewAttendance: true,
+    canEditAttendance: false,
+    canBulkPasteAttendance: false,
+    canImportAttendanceExcel: false,
+    canExportAttendanceExcel: false,
+    canManageAttendanceSymbols: false,
+    canManageLeaveBalances: false,
+    canApproveAttendanceLeave: false,
+    canViewAttendanceReports: true,
+    canConfigureAttendanceRules: false,
   },
 };
 
@@ -423,6 +490,26 @@ export const resolveEffectiveUserAccess = (
         canConfigureRBAC: mergedOverrides.canConfigureRBAC ?? basePermissions.canConfigureRBAC,
         allowCrossScopeEdit:
           mergedOverrides.allowCrossScopeEdit ?? basePermissions.allowCrossScopeEdit,
+        canViewAttendance: mergedOverrides.canViewAttendance ?? basePermissions.canViewAttendance,
+        canEditAttendance: mergedOverrides.canEditAttendance ?? basePermissions.canEditAttendance,
+        canBulkPasteAttendance:
+          mergedOverrides.canBulkPasteAttendance ?? basePermissions.canBulkPasteAttendance,
+        canImportAttendanceExcel:
+          mergedOverrides.canImportAttendanceExcel ?? basePermissions.canImportAttendanceExcel,
+        canExportAttendanceExcel:
+          mergedOverrides.canExportAttendanceExcel ?? basePermissions.canExportAttendanceExcel,
+        canManageAttendanceSymbols:
+          mergedOverrides.canManageAttendanceSymbols ?? basePermissions.canManageAttendanceSymbols,
+        canManageLeaveBalances:
+          mergedOverrides.canManageLeaveBalances ?? basePermissions.canManageLeaveBalances,
+        canApproveAttendanceLeave:
+          mergedOverrides.canApproveAttendanceLeave ??
+          mergedOverrides.canApproveLeave ??
+          basePermissions.canApproveAttendanceLeave,
+        canViewAttendanceReports:
+          mergedOverrides.canViewAttendanceReports ?? basePermissions.canViewAttendanceReports,
+        canConfigureAttendanceRules:
+          mergedOverrides.canConfigureAttendanceRules ?? basePermissions.canConfigureAttendanceRules,
       };
 
   const isDepartmentWide =

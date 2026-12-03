@@ -4,7 +4,7 @@ import {
   Users, Award, Calendar, BookOpen, CheckCircle2, Clock, AlertCircle, 
   Search, Check, X, Edit3, Building2, Grid, Layers, History, Plus, Briefcase, ChevronRight, UserCheck, Phone, Mail,
   Trash2, AlertTriangle, ShieldCheck, Filter, FileText, FileSpreadsheet, Download, Upload, FileUp, Sparkles, CheckSquare, PlusCircle,
-  Shield, KeyRound, Lock, User as UserIcon, Camera, RotateCcw, Smile
+  Shield, KeyRound, Lock, User as UserIcon, Camera, RotateCcw, Smile, GraduationCap, Save
 } from 'lucide-react';
 import { storageService } from '../../services/storageService';
 import { 
@@ -16,10 +16,14 @@ import { LeaveCalendarTab } from './LeaveCalendarTab';
 import { SearchableCombobox, ComboboxOption } from '../common/SearchableCombobox';
 import { formatUniqueUnitLabel } from '../../utils/roomDisplay';
 import {
+  EMPLOYMENT_STATUS_OPTIONS,
+  SUGGESTED_CLS_DEGREES,
   canApproveLeaveRequest,
   filterActiveStaffProfiles,
   getInactiveStaffMatchers,
-  isStrictAdminUser
+  isStrictAdminUser,
+  normalizeDegreeList,
+  normalizeEmploymentStatus
 } from '../../utils/staffStatus';
 import {
   MANAGEMENT_TIER_ORDER,
@@ -173,6 +177,11 @@ export const StaffManagementView: React.FC = () => {
 
   // Edit Staff Modal (Admin only)
   const [editingStaff, setEditingStaff] = useState<StaffProfile | null>(null);
+  const [editDegreeDraft, setEditDegreeDraft] = useState('');
+
+  useEffect(() => {
+    setEditDegreeDraft('');
+  }, [editingStaff?.userId]);
   
   // New History Item State inside Edit Modal
   const [showAddHistoryForm, setShowAddHistoryForm] = useState(false);
@@ -253,6 +262,11 @@ export const StaffManagementView: React.FC = () => {
   // Staff Detail Modal & RBAC Permissions State
   const [selectedDetailStaff, setSelectedDetailStaff] = useState<StaffProfile | null>(null);
   const [detailModalTab, setDetailModalTab] = useState<'profile' | 'permissions' | 'history' | 'certs'>('profile');
+  const [isEditingDetailQualifications, setIsEditingDetailQualifications] = useState(false);
+  const [detailSpecialtyDraft, setDetailSpecialtyDraft] = useState('');
+  const [detailEducationLevelDraft, setDetailEducationLevelDraft] = useState('');
+  const [detailDegreesDraft, setDetailDegreesDraft] = useState<string[]>([]);
+  const [detailDegreeInput, setDetailDegreeInput] = useState('');
   const [assignedRole, setAssignedRole] = useState<UserRole>('Staff');
   const [assignedTier, setAssignedTier] = useState<ManagementTier>('staff');
   const [assignedManagedDepts, setAssignedManagedDepts] = useState<string[]>([]);
@@ -292,6 +306,8 @@ export const StaffManagementView: React.FC = () => {
 
   // Add Staff Modal State
   const [showAddStaffModal, setShowAddStaffModal] = useState(false);
+  const [addStaffFormError, setAddStaffFormError] = useState<string | null>(null);
+  const [newDegreeDraft, setNewDegreeDraft] = useState('');
   const [newStaffForm, setNewStaffForm] = useState({
     userId: '',
     fullName: '',
@@ -305,6 +321,7 @@ export const StaffManagementView: React.FC = () => {
     gender: 'Nam' as 'Nam' | 'Nữ' | 'Khác',
     specialty: '',
     educationLevel: '',
+    degrees: [] as string[],
     joinDate: formatDateVN(new Date()),
     experienceYears: 3,
     currentStatus: 'Đang làm việc' as EmploymentStatus,
@@ -799,6 +816,13 @@ export const StaffManagementView: React.FC = () => {
             Đang thử việc
           </span>
         );
+      case 'Part-time':
+        return (
+          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-teal-50 text-teal-700 border border-teal-200 dark:bg-teal-950/50 dark:text-teal-300 dark:border-teal-800">
+            <Clock className="w-3 h-3 text-teal-500" />
+            Part-time
+          </span>
+        );
       case 'Nghỉ không lương':
         return (
           <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-50 text-amber-700 border border-amber-200">
@@ -885,6 +909,7 @@ export const StaffManagementView: React.FC = () => {
     const defaultDeptRooms = getRoomsForDepartment(defaultDept).filter(rName =>
       actorAccess.isDepartmentWide || allowedRoomNames.includes(rName)
     );
+    setNewDegreeDraft('');
     setNewStaffForm({
       userId: `NV-${Math.floor(1000 + Math.random() * 9000)}`,
       fullName: '',
@@ -898,6 +923,7 @@ export const StaffManagementView: React.FC = () => {
       gender: 'Nam',
       specialty: '',
       educationLevel: '',
+      degrees: [],
       joinDate: formatDateVN(new Date()),
       experienceYears: 3,
       currentStatus: 'Đang làm việc',
@@ -911,6 +937,7 @@ export const StaffManagementView: React.FC = () => {
       notifyStaffBanner('Bạn không có quyền thêm nhân viên mới trong phạm vi hiện tại.', 'error');
       return;
     }
+    setAddStaffFormError(null);
     resetNewStaffForm();
     setShowAddStaffModal(true);
   };
@@ -1098,7 +1125,7 @@ export const StaffManagementView: React.FC = () => {
             specialty,
             joinDate,
             experienceYears,
-            currentStatus: (rawStatus.toLowerCase().includes('thử việc') ? 'Đang thử việc' : rawStatus.toLowerCase().includes('thai sản') ? 'Nghỉ thai sản' : rawStatus.toLowerCase().includes('không lương') || rawStatus.toLowerCase().includes('không hưởng lương') ? 'Nghỉ không lương' : (rawStatus.toLowerCase().includes('nghỉ việc') || rawStatus.toLowerCase().includes('kết thúc hợp đồng')) ? 'Đã nghỉ việc' : 'Đang làm việc') as EmploymentStatus,
+            currentStatus: normalizeEmploymentStatus(rawStatus),
             certCode,
             isValid,
             errorReason: !hasName
@@ -1255,12 +1282,23 @@ export const StaffManagementView: React.FC = () => {
   // --- Create Single Staff Member ---
   const handleCreateNewStaff = (e: React.FormEvent) => {
     e.preventDefault();
+    setAddStaffFormError(null);
     if (!newStaffForm.fullName.trim()) {
-      notifyStaffBanner('Vui lòng nhập họ và tên nhân viên!', 'error');
+      const msg = 'Vui lòng nhập họ và tên nhân viên!';
+      setAddStaffFormError(msg);
+      notifyStaffBanner(msg, 'error');
+      return;
+    }
+    if (!newStaffForm.departmentSection.trim()) {
+      const msg = 'Vui lòng chọn Bộ phận làm việc cho nhân viên!';
+      setAddStaffFormError(msg);
+      notifyStaffBanner(msg, 'error');
       return;
     }
     if (!actorAccess.isSystemAdmin && newStaffForm.role === 'Admin') {
-      notifyStaffBanner('Chỉ Quản trị viên (Admin) mới có quyền tạo tài khoản vai trò Admin.', 'error');
+      const msg = 'Chỉ Quản trị viên (Admin) mới có quyền tạo tài khoản vai trò Admin.';
+      setAddStaffFormError(msg);
+      notifyStaffBanner(msg, 'error');
       return;
     }
     if (
@@ -1275,10 +1313,22 @@ export const StaffManagementView: React.FC = () => {
         rooms
       )
     ) {
-      notifyStaffBanner('Bộ phận hoặc phòng được chọn nằm ngoài phạm vi quản lý của bạn.', 'error');
+      const msg = 'Bộ phận hoặc phòng được chọn nằm ngoài phạm vi quản lý của bạn.';
+      setAddStaffFormError(msg);
+      notifyStaffBanner(msg, 'error');
       return;
     }
-    const finalUserId = newStaffForm.userId.trim() || `NV-${Math.floor(1000 + Math.random() * 9000)}`;
+    let finalUserId = newStaffForm.userId.trim();
+    if (!finalUserId) {
+      do {
+        finalUserId = `NV-${Math.floor(1000 + Math.random() * 9000)}`;
+      } while (profiles.some(p => p.userId.trim().toLowerCase() === finalUserId.toLowerCase()));
+    } else if (profiles.some(p => p.userId.trim().toLowerCase() === finalUserId.toLowerCase())) {
+      const msg = `Mã nhân viên "${finalUserId}" đã tồn tại trong danh sách. Vui lòng nhập mã khác.`;
+      setAddStaffFormError(msg);
+      notifyStaffBanner(msg, 'error');
+      return;
+    }
 
     const normalizedJoinDate = normalizeFlexibleDateVN(newStaffForm.joinDate);
     const certs: MedicalCertificate[] = newStaffForm.certCode ? [{
@@ -1304,6 +1354,8 @@ export const StaffManagementView: React.FC = () => {
       createdAt: new Date().toLocaleDateString('vi-VN')
     };
 
+    const normalizedNewDegrees = normalizeDegreeList(newStaffForm.degrees, newDegreeDraft);
+
     const newProfile: StaffProfile = {
       userId: finalUserId,
       fullName: newStaffForm.fullName.trim(),
@@ -1319,7 +1371,9 @@ export const StaffManagementView: React.FC = () => {
       educationLevel: newStaffForm.educationLevel || undefined,
       experienceYears: normalizedJoinDate ? calculateYearsOfService(normalizedJoinDate, newStaffForm.experienceYears) : newStaffForm.experienceYears,
       joinDate: normalizedJoinDate,
-      degrees: [newStaffForm.title.includes('Bác sĩ') ? 'Bác sĩ Đa khoa' : 'Cử nhân Kỹ thuật Y học'],
+      degrees: normalizedNewDegrees.length > 0
+        ? normalizedNewDegrees
+        : [newStaffForm.title.includes('Bác sĩ') ? 'Bác sĩ Đa khoa' : 'Cử nhân Kỹ thuật Y học'],
       certificates: certs,
       totalShiftsThisMonth: 0,
       leaveBalanceDays: 12,
@@ -1384,9 +1438,12 @@ export const StaffManagementView: React.FC = () => {
       ? (!actorAccess.isSystemAdmin && editingStaff.role === 'Admin' ? originalProfile.role : editingStaff.role)
       : originalProfile.role;
 
+    const cleanedDegrees = normalizeDegreeList(editingStaff.degrees || [], editDegreeDraft);
+
     const staffToSave: StaffProfile = {
       ...editingStaff,
       role: safeRole,
+      degrees: cleanedDegrees,
       joinDate: normalizeFlexibleDateVN(editingStaff.joinDate)
     };
     storageService.saveStaffProfile(staffToSave);
@@ -1408,6 +1465,10 @@ export const StaffManagementView: React.FC = () => {
     }
 
     setProfiles(storageService.getStaffProfiles());
+    if (selectedDetailStaff?.userId === staffToSave.userId) {
+      setSelectedDetailStaff(staffToSave);
+    }
+    setEditDegreeDraft('');
     setEditingStaff(null);
     notifyStaffBanner(`Đã cập nhật thông tin cán bộ ${staffToSave.fullName} thành công!`);
   };
@@ -1458,6 +1519,8 @@ export const StaffManagementView: React.FC = () => {
     const validRole = (['Admin', 'Manager', 'Doctor', 'Staff'].includes(staff.role) ? staff.role : 'Staff') as UserRole;
     setSelectedDetailStaff(staff);
     setDetailModalTab(defaultTab);
+    setIsEditingDetailQualifications(false);
+    setDetailDegreeInput('');
     setAssignedRole(validRole);
     setAssignedTier(effectiveTier);
     setAssignedManagedDepts(
@@ -1476,6 +1539,40 @@ export const StaffManagementView: React.FC = () => {
     setPermissionSuccessMsg('');
   };
 
+  const handleStartEditDetailQualifications = () => {
+    if (!selectedDetailStaff) return;
+    if (!canManageStaffTarget(actorAccess, 'edit', selectedDetailStaff, rooms)) {
+      notifyStaffBanner('Bạn không có quyền chỉnh sửa bằng cấp & học vị ngoài phạm vi quản lý.', 'error');
+      return;
+    }
+    setDetailSpecialtyDraft(selectedDetailStaff.specialty || '');
+    setDetailEducationLevelDraft(selectedDetailStaff.educationLevel || '');
+    setDetailDegreesDraft([...(selectedDetailStaff.degrees || [])]);
+    setDetailDegreeInput('');
+    setIsEditingDetailQualifications(true);
+  };
+
+  const handleSaveDetailQualifications = () => {
+    if (!selectedDetailStaff) return;
+    if (!canManageStaffTarget(actorAccess, 'edit', selectedDetailStaff, rooms)) {
+      notifyStaffBanner('Bạn không có quyền chỉnh sửa hồ sơ nhân sự ngoài phạm vi quản lý.', 'error');
+      return;
+    }
+    const nextDegrees = normalizeDegreeList(detailDegreesDraft, detailDegreeInput);
+    const updatedStaff: StaffProfile = {
+      ...selectedDetailStaff,
+      specialty: detailSpecialtyDraft.trim() || selectedDetailStaff.specialty,
+      educationLevel: detailEducationLevelDraft || undefined,
+      degrees: nextDegrees
+    };
+    storageService.saveStaffProfile(updatedStaff);
+    setProfiles(storageService.getStaffProfiles());
+    setSelectedDetailStaff(updatedStaff);
+    setIsEditingDetailQualifications(false);
+    setDetailDegreeInput('');
+    notifyStaffBanner(`Đã cập nhật trình độ chuyên môn & bằng cấp học vị cho ${updatedStaff.fullName}.`);
+  };
+
   // Open Edit Modal from Detail Modal
   const handleEditFromDetail = () => {
     if (!selectedDetailStaff) return;
@@ -1485,6 +1582,7 @@ export const StaffManagementView: React.FC = () => {
     }
     const staffToEdit = { ...selectedDetailStaff };
     setSelectedDetailStaff(null);
+    setIsEditingDetailQualifications(false);
     setEditingStaff({
       ...staffToEdit,
       title: staffToEdit.title?.trim() ? staffToEdit.title : 'Nhân viên',
@@ -1672,10 +1770,11 @@ export const StaffManagementView: React.FC = () => {
       )}
 
       {/* Main Container */}
-      <div className="bg-white dark:bg-slate-900 rounded-xl border border-[#DFE7F0] dark:border-slate-800 shadow-xs overflow-hidden">
-        {/* Dòng 1: Thanh Menu / Tabs Chuyên Mục */}
-        <div className="px-3.5 py-2.5 border-b border-[#DFE7F0] dark:border-slate-800 bg-[#F4F7FB] dark:bg-slate-800/60">
-          <div className="flex items-center gap-1.5 overflow-x-auto custom-scrollbar">
+      <div className="bg-white dark:bg-slate-900 rounded-xl border border-[#DFE7F0] dark:border-slate-800 shadow-xs overflow-x-clip">
+        <div className="sticky top-0 z-30 rounded-t-xl bg-white dark:bg-slate-900 shadow-[0_2px_8px_-2px_rgba(15,23,42,0.06)]">
+          {/* Dòng 1: Thanh Menu / Tabs Chuyên Mục */}
+          <div className="px-3.5 py-2.5 border-b border-[#DFE7F0] dark:border-slate-800 bg-[#F4F7FB] dark:bg-slate-800/95 rounded-t-xl">
+            <div className="flex items-center gap-1.5 overflow-x-auto custom-scrollbar">
             {/* 1. Lịch Đăng Ký Nghỉ (Far Left) */}
             <button
               onClick={() => setActiveTab('leave')}
@@ -1869,6 +1968,7 @@ export const StaffManagementView: React.FC = () => {
                 Xóa lọc
               </button>
             )}
+          </div>
           </div>
         </div>
 
@@ -2105,8 +2205,9 @@ export const StaffManagementView: React.FC = () => {
                           {deptStaffList.length} nhân sự
                         </span>
                       </div>
-                      <div className="flex items-center gap-3 text-xs text-[#718096] dark:text-slate-400 font-medium">
+                      <div className="flex flex-wrap items-center gap-3 text-xs text-[#718096] dark:text-slate-400 font-medium">
                         <span>Đang làm việc: <strong className="text-emerald-600 dark:text-emerald-400">{deptStaffList.filter(s => s.currentStatus === 'Đang làm việc').length}</strong></span>
+                        <span>Part-time: <strong className="text-teal-600 dark:text-teal-400">{deptStaffList.filter(s => s.currentStatus === 'Part-time').length}</strong></span>
                         <span>Đang thử việc: <strong className="text-[#1976D2] dark:text-blue-400">{deptStaffList.filter(s => s.currentStatus === 'Đang thử việc').length}</strong></span>
                         <span>Nghỉ TS/KL: <strong className="text-purple-600 dark:text-purple-400">{deptStaffList.filter(s => s.currentStatus === 'Nghỉ thai sản' || s.currentStatus === 'Nghỉ không lương').length}</strong></span>
                       </div>
@@ -2731,12 +2832,28 @@ export const StaffManagementView: React.FC = () => {
                     onChange={e => setEditingStaff({ ...editingStaff, title: e.target.value })}
                     className="w-full h-9 px-3 bg-white dark:bg-slate-800 border border-[#DFE7F0] dark:border-slate-700 rounded-lg outline-none focus:ring-2 focus:ring-[#1976D2]/30 focus:border-[#1976D2] font-semibold text-[#263445] dark:text-slate-100 cursor-pointer"
                   >
-                    {editingStaff.title?.trim() && !['Trưởng khoa', 'Phó khoa', 'Điều dưỡng trưởng', 'Nhân viên'].includes(editingStaff.title.trim()) && (
-                      <option value={editingStaff.title.trim()}>{editingStaff.title.trim()}</option>
-                    )}
+                    {editingStaff.title?.trim() &&
+                      ![
+                        'Trưởng khoa',
+                        'Phó khoa',
+                        'Trưởng bộ phận',
+                        'Trưởng phòng',
+                        'KTV trưởng',
+                        'Điều dưỡng trưởng',
+                        'Bác sĩ',
+                        'Kỹ thuật viên',
+                        'Nhân viên',
+                      ].includes(editingStaff.title.trim()) && (
+                        <option value={editingStaff.title.trim()}>{editingStaff.title.trim()}</option>
+                      )}
                     <option value="Trưởng khoa">Trưởng khoa</option>
                     <option value="Phó khoa">Phó khoa</option>
+                    <option value="Trưởng bộ phận">Trưởng bộ phận</option>
+                    <option value="Trưởng phòng">Trưởng phòng</option>
+                    <option value="KTV trưởng">KTV trưởng</option>
                     <option value="Điều dưỡng trưởng">Điều dưỡng trưởng</option>
+                    <option value="Bác sĩ">Bác sĩ</option>
+                    <option value="Kỹ thuật viên">Kỹ thuật viên</option>
                     <option value="Nhân viên">Nhân viên</option>
                   </select>
                 </div>
@@ -2937,6 +3054,108 @@ export const StaffManagementView: React.FC = () => {
                       <option value="Trung cấp">Trung cấp</option>
                     </select>
                   </div>
+
+                  {/* Bằng Cấp & Học Vị */}
+                  <div className="md:col-span-12 space-y-2 pt-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="font-semibold text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
+                        <GraduationCap className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+                        <span>Bằng Cấp &amp; Học Vị:</span>
+                      </label>
+                      <span className="text-[11px] text-slate-400 dark:text-slate-500">
+                        Có thể sửa trực tiếp hoặc thêm nhiều văn bằng
+                      </span>
+                    </div>
+
+                    {(editingStaff.degrees || []).length > 0 ? (
+                      <div className="space-y-1.5">
+                        {(editingStaff.degrees || []).map((deg, idx) => (
+                          <div key={`edit-deg-${idx}`} className="flex items-center gap-1.5">
+                            <input
+                              type="text"
+                              value={deg}
+                              onChange={e => {
+                                const next = [...(editingStaff.degrees || [])];
+                                next[idx] = e.target.value;
+                                setEditingStaff({ ...editingStaff, degrees: next });
+                              }}
+                              placeholder="Tên bằng cấp / học vị..."
+                              className="flex-1 h-9 px-3 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg outline-none focus:ring-2 focus:ring-indigo-500 text-xs font-medium text-indigo-800 dark:text-indigo-200"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const next = (editingStaff.degrees || []).filter((_, i) => i !== idx);
+                                setEditingStaff({ ...editingStaff, degrees: next });
+                              }}
+                              className="h-9 w-9 shrink-0 flex items-center justify-center rounded-lg border border-rose-200 dark:border-rose-900/60 bg-rose-50/70 dark:bg-rose-950/30 text-rose-600 dark:text-rose-400 hover:bg-rose-100 dark:hover:bg-rose-900/50 transition-colors"
+                              title="Xóa bằng cấp này"
+                              aria-label={`Xóa bằng cấp ${deg}`}
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <p className="text-[11px] text-slate-400 italic">Chưa có bằng cấp / học vị nào. Nhập hoặc chọn gợi ý bên dưới.</p>
+                    )}
+
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="text"
+                        value={editDegreeDraft}
+                        onChange={e => setEditDegreeDraft(e.target.value)}
+                        onKeyDown={e => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            const next = normalizeDegreeList(editingStaff.degrees || [], editDegreeDraft);
+                            if (next.length !== (editingStaff.degrees || []).length || editDegreeDraft.trim()) {
+                              setEditingStaff({ ...editingStaff, degrees: next });
+                              setEditDegreeDraft('');
+                            }
+                          }
+                        }}
+                        placeholder="Nhập thêm bằng cấp / học vị (VD: Cử nhân Xét nghiệm Y học, Thạc sĩ...)"
+                        className="flex-1 h-9 px-3 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg outline-none focus:ring-2 focus:ring-indigo-500 text-xs text-slate-800 dark:text-slate-100"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const next = normalizeDegreeList(editingStaff.degrees || [], editDegreeDraft);
+                          setEditingStaff({ ...editingStaff, degrees: next });
+                          setEditDegreeDraft('');
+                        }}
+                        disabled={!editDegreeDraft.trim()}
+                        className="h-9 px-3 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-45 text-white text-xs font-semibold flex items-center gap-1 shrink-0 transition-colors cursor-pointer disabled:cursor-default"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        <span>Thêm</span>
+                      </button>
+                    </div>
+
+                    <div className="flex flex-wrap gap-1.5 pt-0.5">
+                      {SUGGESTED_CLS_DEGREES.filter(
+                        sug => !(editingStaff.degrees || []).some(d => d.trim().toLowerCase() === sug.toLowerCase())
+                      )
+                        .slice(0, 6)
+                        .map(sug => (
+                          <button
+                            key={`sug-edit-${sug}`}
+                            type="button"
+                            onClick={() =>
+                              setEditingStaff({
+                                ...editingStaff,
+                                degrees: normalizeDegreeList(editingStaff.degrees || [], sug)
+                              })
+                            }
+                            className="px-2 py-0.5 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 hover:border-indigo-300 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:text-indigo-700 dark:hover:text-indigo-300 transition-colors cursor-pointer"
+                          >
+                            + {sug}
+                          </button>
+                        ))}
+                    </div>
+                  </div>
                 </div>
 
                 {/* Hàng dưới: Ngày Vào Làm & Số Năm Công Tác */}
@@ -3079,11 +3298,9 @@ export const StaffManagementView: React.FC = () => {
                     onChange={e => setEditingStaff({ ...editingStaff, currentStatus: e.target.value as EmploymentStatus })}
                     className="w-full h-10 px-3 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl outline-none focus:ring-2 focus:ring-indigo-500 font-bold text-indigo-700 dark:text-indigo-300 shadow-2xs cursor-pointer"
                   >
-                    <option value="Đang làm việc">🟢 Đang làm việc bình thường</option>
-                    <option value="Đang thử việc">🔵 Đang trong thời gian thử việc</option>
-                    <option value="Nghỉ không lương">🟠 Tạm nghỉ không hưởng lương</option>
-                    <option value="Nghỉ thai sản">🟣 Chế độ nghỉ thai sản</option>
-                    <option value="Đã nghỉ việc">⚪ Đã kết thúc hợp đồng / Nghỉ việc</option>
+                    {EMPLOYMENT_STATUS_OPTIONS.map(opt => (
+                      <option key={opt.value} value={opt.value}>{opt.editLabel}</option>
+                    ))}
                   </select>
                 </div>
               </div>
@@ -3140,11 +3357,9 @@ export const StaffManagementView: React.FC = () => {
                           onChange={e => setHistStatus(e.target.value as EmploymentStatus)}
                           className="w-full px-2.5 py-1.5 bg-[#F4F7FB] dark:bg-slate-800 border border-[#DFE7F0] dark:border-slate-700 rounded-lg text-xs font-bold text-[#263445] dark:text-slate-100"
                         >
-                          <option value="Đang làm việc">Đang làm việc</option>
-                          <option value="Đang thử việc">Đang thử việc</option>
-                          <option value="Nghỉ không lương">Nghỉ không lương</option>
-                          <option value="Nghỉ thai sản">Nghỉ thai sản</option>
-                          <option value="Đã nghỉ việc">Đã nghỉ việc</option>
+                          {EMPLOYMENT_STATUS_OPTIONS.map(opt => (
+                            <option key={opt.value} value={opt.value}>{opt.label}</option>
+                          ))}
                         </select>
                       </div>
                     </div>
@@ -3868,39 +4083,199 @@ export const StaffManagementView: React.FC = () => {
 
                   {/* Card 3: Chuyên môn & bằng cấp */}
                   <div className="bg-slate-50 dark:bg-slate-800/40 p-4 rounded-2xl border border-slate-200 dark:border-slate-700 space-y-3">
-                    <h4 className="text-xs font-bold uppercase text-slate-700 dark:text-slate-300 flex items-center gap-1.5 pb-2 border-b border-slate-200/80 dark:border-slate-700">
-                      <Award className="w-4 h-4 text-amber-500" />
-                      <span>Trình Độ Chuyên Môn & Học Vị</span>
-                    </h4>
+                    <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-200/80 dark:border-slate-700">
+                      <h4 className="text-xs font-bold uppercase text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
+                        <Award className="w-4 h-4 text-amber-500" />
+                        <span>Trình Độ Chuyên Môn & Học Vị</span>
+                      </h4>
 
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
-                      <div>
-                        <span className="text-slate-400 uppercase text-[10px] font-bold block">Trình độ chuyên môn:</span>
-                        <p className="text-slate-900 dark:text-white font-medium mt-1 bg-white dark:bg-slate-900 p-2.5 rounded-xl border border-slate-200 dark:border-slate-800">
-                          {selectedDetailStaff.educationLevel && (
-                            <span className="inline-block mr-1.5 px-2 py-0.5 bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 rounded border border-indigo-100 dark:border-indigo-800 text-[11px] font-bold">
-                              {selectedDetailStaff.educationLevel}
-                            </span>
-                          )}
-                          {selectedDetailStaff.specialty || 'Chưa cập nhật chuyên môn'}
-                        </p>
-                      </div>
+                      {canManageStaffTarget(actorAccess, 'edit', selectedDetailStaff, rooms) && (
+                        isEditingDetailQualifications ? (
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setIsEditingDetailQualifications(false);
+                                setDetailDegreeInput('');
+                              }}
+                              className="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-semibold transition-colors cursor-pointer"
+                            >
+                              Hủy
+                            </button>
+                            <button
+                              type="button"
+                              onClick={handleSaveDetailQualifications}
+                              className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold flex items-center gap-1 shadow-xs transition-colors cursor-pointer"
+                            >
+                              <Save className="w-3 h-3" />
+                              <span>Lưu lại</span>
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={handleStartEditDetailQualifications}
+                            className="px-2.5 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-950/50 dark:hover:bg-indigo-900/50 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 text-[11px] font-semibold flex items-center gap-1 transition-colors cursor-pointer shrink-0"
+                            title="Chỉnh sửa trình độ chuyên môn & bằng cấp học vị"
+                          >
+                            <Edit3 className="w-3 h-3" />
+                            <span>Chỉnh sửa</span>
+                          </button>
+                        )
+                      )}
+                    </div>
 
-                      <div>
-                        <span className="text-slate-400 uppercase text-[10px] font-bold block">Bằng cấp & Học vị:</span>
-                        <div className="flex flex-wrap gap-1.5 mt-1">
-                          {selectedDetailStaff.degrees && selectedDetailStaff.degrees.length > 0 ? (
-                            selectedDetailStaff.degrees.map((deg, idx) => (
-                              <span key={idx} className="px-2.5 py-1 bg-white dark:bg-slate-900 text-indigo-700 dark:text-indigo-300 rounded-lg border border-indigo-100 dark:border-indigo-900 font-semibold text-xs">
-                                🎓 {deg}
-                              </span>
-                            ))
+                    {isEditingDetailQualifications ? (
+                      <div className="space-y-3 text-xs">
+                        <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
+                          <div className="md:col-span-4">
+                            <label className="text-slate-500 dark:text-slate-400 uppercase text-[10px] font-bold block mb-1">
+                              Bậc trình độ:
+                            </label>
+                            <select
+                              value={detailEducationLevelDraft}
+                              onChange={e => setDetailEducationLevelDraft(e.target.value)}
+                              className="w-full h-9 px-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl outline-none focus:ring-2 focus:ring-indigo-500 font-semibold text-slate-800 dark:text-slate-100"
+                            >
+                              <option value="">-- Chọn bậc trình độ --</option>
+                              {detailEducationLevelDraft &&
+                                !['Trên Đại học', 'Đại học', 'Cao đẳng', 'Trung cấp'].includes(detailEducationLevelDraft) && (
+                                  <option value={detailEducationLevelDraft}>{detailEducationLevelDraft}</option>
+                                )}
+                              <option value="Trên Đại học">Trên Đại học</option>
+                              <option value="Đại học">Đại học</option>
+                              <option value="Cao đẳng">Cao đẳng</option>
+                              <option value="Trung cấp">Trung cấp</option>
+                            </select>
+                          </div>
+                          <div className="md:col-span-8">
+                            <label className="text-slate-500 dark:text-slate-400 uppercase text-[10px] font-bold block mb-1">
+                              Trình độ chuyên môn:
+                            </label>
+                            <input
+                              type="text"
+                              value={detailSpecialtyDraft}
+                              onChange={e => setDetailSpecialtyDraft(e.target.value)}
+                              placeholder="VD: Kỹ thuật y học - Xét nghiệm..."
+                              className="w-full h-9 px-3 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl outline-none focus:ring-2 focus:ring-indigo-500 font-medium text-slate-800 dark:text-slate-100"
+                            />
+                          </div>
+                        </div>
+
+                        <div className="space-y-2">
+                          <label className="text-slate-500 dark:text-slate-400 uppercase text-[10px] font-bold block">
+                            Bằng cấp &amp; Học vị:
+                          </label>
+
+                          {detailDegreesDraft.length > 0 ? (
+                            <div className="space-y-1.5">
+                              {detailDegreesDraft.map((deg, idx) => (
+                                <div key={`detail-deg-edit-${idx}`} className="flex items-center gap-1.5">
+                                  <input
+                                    type="text"
+                                    value={deg}
+                                    onChange={e => {
+                                      const next = [...detailDegreesDraft];
+                                      next[idx] = e.target.value;
+                                      setDetailDegreesDraft(next);
+                                    }}
+                                    placeholder="Nhập tên bằng cấp / học vị..."
+                                    className="flex-1 h-9 px-3 bg-white dark:bg-slate-900 border border-indigo-200 dark:border-indigo-800 rounded-xl outline-none focus:ring-2 focus:ring-indigo-500 font-semibold text-indigo-700 dark:text-indigo-300"
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() => setDetailDegreesDraft(prev => prev.filter((_, i) => i !== idx))}
+                                    className="h-9 w-9 shrink-0 flex items-center justify-center rounded-xl border border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/30 text-rose-600 dark:text-rose-400 hover:bg-rose-100 transition-colors cursor-pointer"
+                                    title="Xóa bằng cấp này"
+                                    aria-label={`Xóa bằng cấp ${deg}`}
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
+                              ))}
+                            </div>
                           ) : (
-                            <span className="text-slate-500 italic">Chưa có văn bằng bổ sung</span>
+                            <p className="text-slate-400 italic text-xs">Chưa có văn bằng bổ sung. Nhập hoặc chọn nhanh bên dưới.</p>
                           )}
+
+                          <div className="flex items-center gap-1.5">
+                            <input
+                              type="text"
+                              value={detailDegreeInput}
+                              onChange={e => setDetailDegreeInput(e.target.value)}
+                              onKeyDown={e => {
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  const next = normalizeDegreeList(detailDegreesDraft, detailDegreeInput);
+                                  setDetailDegreesDraft(next);
+                                  setDetailDegreeInput('');
+                                }
+                              }}
+                              placeholder="Thêm bằng cấp / học vị mới..."
+                              className="flex-1 h-9 px-3 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl outline-none focus:ring-2 focus:ring-indigo-500 text-slate-800 dark:text-slate-100"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setDetailDegreesDraft(prev => normalizeDegreeList(prev, detailDegreeInput));
+                                setDetailDegreeInput('');
+                              }}
+                              disabled={!detailDegreeInput.trim()}
+                              className="h-9 px-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-45 text-white font-semibold flex items-center gap-1 shrink-0 transition-colors cursor-pointer disabled:cursor-default"
+                            >
+                              <Plus className="w-3.5 h-3.5" />
+                              <span>Thêm</span>
+                            </button>
+                          </div>
+
+                          <div className="flex flex-wrap gap-1.5 pt-0.5">
+                            {SUGGESTED_CLS_DEGREES.filter(
+                              sug => !detailDegreesDraft.some(d => d.trim().toLowerCase() === sug.toLowerCase())
+                            )
+                              .slice(0, 6)
+                              .map(sug => (
+                                <button
+                                  key={`sug-detail-${sug}`}
+                                  type="button"
+                                  onClick={() => setDetailDegreesDraft(prev => normalizeDegreeList(prev, sug))}
+                                  className="px-2 py-0.5 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 hover:border-indigo-300 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:text-indigo-700 dark:hover:text-indigo-300 transition-colors cursor-pointer"
+                                >
+                                  + {sug}
+                                </button>
+                              ))}
+                          </div>
                         </div>
                       </div>
-                    </div>
+                    ) : (
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+                        <div>
+                          <span className="text-slate-400 uppercase text-[10px] font-bold block">Trình độ chuyên môn:</span>
+                          <p className="text-slate-900 dark:text-white font-medium mt-1 bg-white dark:bg-slate-900 p-2.5 rounded-xl border border-slate-200 dark:border-slate-800">
+                            {selectedDetailStaff.educationLevel && (
+                              <span className="inline-block mr-1.5 px-2 py-0.5 bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 rounded border border-indigo-100 dark:border-indigo-800 text-[11px] font-bold">
+                                {selectedDetailStaff.educationLevel}
+                              </span>
+                            )}
+                            {selectedDetailStaff.specialty || 'Chưa cập nhật chuyên môn'}
+                          </p>
+                        </div>
+
+                        <div>
+                          <span className="text-slate-400 uppercase text-[10px] font-bold block">Bằng cấp & Học vị:</span>
+                          <div className="flex flex-wrap gap-1.5 mt-1">
+                            {selectedDetailStaff.degrees && selectedDetailStaff.degrees.length > 0 ? (
+                              selectedDetailStaff.degrees.map((deg, idx) => (
+                                <span key={idx} className="px-2.5 py-1 bg-white dark:bg-slate-900 text-indigo-700 dark:text-indigo-300 rounded-lg border border-indigo-100 dark:border-indigo-900 font-semibold text-xs">
+                                  🎓 {deg}
+                                </span>
+                              ))
+                            ) : (
+                              <span className="text-slate-500 italic">Chưa có văn bằng bổ sung</span>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    )}
                   </div>
 
                   {/* Quick CTAs in Tab */}
@@ -4947,6 +5322,12 @@ export const StaffManagementView: React.FC = () => {
 
             {/* Modal Form */}
             <form onSubmit={handleCreateNewStaff} className="p-6 space-y-4 overflow-y-auto text-xs">
+              {addStaffFormError && (
+                <div className="px-3.5 py-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-200 font-semibold flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0 text-rose-600 dark:text-rose-400" />
+                  <span>{addStaffFormError}</span>
+                </div>
+              )}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 {/* Họ và tên */}
                 <div className="md:col-span-2">
@@ -4989,7 +5370,12 @@ export const StaffManagementView: React.FC = () => {
                   >
                     <option value="Trưởng khoa">Trưởng khoa</option>
                     <option value="Phó khoa">Phó khoa</option>
+                    <option value="Trưởng bộ phận">Trưởng bộ phận</option>
+                    <option value="Trưởng phòng">Trưởng phòng</option>
+                    <option value="KTV trưởng">KTV trưởng</option>
                     <option value="Điều dưỡng trưởng">Điều dưỡng trưởng</option>
+                    <option value="Bác sĩ">Bác sĩ</option>
+                    <option value="Kỹ thuật viên">Kỹ thuật viên</option>
                     <option value="Nhân viên">Nhân viên</option>
                   </select>
                 </div>
@@ -5087,11 +5473,9 @@ export const StaffManagementView: React.FC = () => {
                     onChange={e => setNewStaffForm({ ...newStaffForm, currentStatus: e.target.value as EmploymentStatus })}
                     className="w-full p-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl outline-none focus:ring-2 focus:ring-indigo-500 font-medium text-slate-800 dark:text-white"
                   >
-                    <option value="Đang làm việc">Đang làm việc</option>
-                    <option value="Đang thử việc">Đang thử việc</option>
-                    <option value="Nghỉ không lương">Nghỉ không lương</option>
-                    <option value="Nghỉ thai sản">Nghỉ thai sản</option>
-                    <option value="Đã nghỉ việc">Đã nghỉ việc</option>
+                    {EMPLOYMENT_STATUS_OPTIONS.map(opt => (
+                      <option key={opt.value} value={opt.value}>{opt.label}</option>
+                    ))}
                   </select>
                 </div>
 
@@ -5181,6 +5565,89 @@ export const StaffManagementView: React.FC = () => {
                     <option value="Cao đẳng">Cao đẳng</option>
                     <option value="Trung cấp">Trung cấp</option>
                   </select>
+                </div>
+
+                {/* Bằng cấp & Học vị (khi tạo mới hồ sơ) */}
+                <div className="md:col-span-2 space-y-2">
+                  <label className="block font-semibold text-slate-700 dark:text-slate-300">
+                    Bằng Cấp &amp; Học Vị
+                  </label>
+                  {newStaffForm.degrees.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {newStaffForm.degrees.map((deg, idx) => (
+                        <span
+                          key={`new-deg-${idx}`}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200 dark:border-indigo-800 text-indigo-700 dark:text-indigo-300 font-semibold text-xs"
+                        >
+                          <span>🎓 {deg}</span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setNewStaffForm({
+                                ...newStaffForm,
+                                degrees: newStaffForm.degrees.filter((_, i) => i !== idx)
+                              })
+                            }
+                            className="text-indigo-500 hover:text-rose-600 transition-colors cursor-pointer"
+                            aria-label={`Xóa bằng cấp ${deg}`}
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      placeholder="VD: Cử nhân Kỹ thuật Y học, Bác sĩ Đa khoa... (bỏ trống sẽ gợi ý theo chức vụ)"
+                      value={newDegreeDraft}
+                      onChange={e => setNewDegreeDraft(e.target.value)}
+                      onKeyDown={e => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          const next = normalizeDegreeList(newStaffForm.degrees, newDegreeDraft);
+                          setNewStaffForm({ ...newStaffForm, degrees: next });
+                          setNewDegreeDraft('');
+                        }
+                      }}
+                      className="flex-1 p-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl outline-none focus:ring-2 focus:ring-indigo-500 text-slate-800 dark:text-white"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = normalizeDegreeList(newStaffForm.degrees, newDegreeDraft);
+                        setNewStaffForm({ ...newStaffForm, degrees: next });
+                        setNewDegreeDraft('');
+                      }}
+                      disabled={!newDegreeDraft.trim()}
+                      className="px-3 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-45 text-white font-semibold flex items-center gap-1 shrink-0 transition-colors cursor-pointer disabled:cursor-default"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>Thêm</span>
+                    </button>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {SUGGESTED_CLS_DEGREES.filter(
+                      sug => !newStaffForm.degrees.some(d => d.trim().toLowerCase() === sug.toLowerCase())
+                    )
+                      .slice(0, 6)
+                      .map(sug => (
+                        <button
+                          key={`sug-new-${sug}`}
+                          type="button"
+                          onClick={() =>
+                            setNewStaffForm({
+                              ...newStaffForm,
+                              degrees: normalizeDegreeList(newStaffForm.degrees, sug)
+                            })
+                          }
+                          className="px-2 py-0.5 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:text-indigo-700 transition-colors cursor-pointer"
+                        >
+                          + {sug}
+                        </button>
+                      ))}
+                  </div>
                 </div>
 
                 {/* Ngày vào làm */}

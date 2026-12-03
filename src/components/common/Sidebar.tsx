@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   LayoutDashboard,
   Calendar,
@@ -26,11 +26,19 @@ import {
   PinOff,
   Plus,
   Check,
+  Save,
   ArrowUp,
   ArrowDown,
+  ArrowUpDown,
+  GripVertical,
   RotateCcw,
   X,
-  Download
+  Download,
+  CalendarDays,
+  CalendarPlus,
+  Table2,
+  BookOpen,
+  ClipboardList
 } from 'lucide-react';
 import { usePWAInstall } from '../../hooks/usePWAInstall';
 import { storageService } from '../../services/storageService';
@@ -40,9 +48,11 @@ import { resolveEffectiveUserAccess } from '../../utils/rbac';
 import {
   DEFAULT_PINNED_MENU_IDS,
   QUICK_ACCESS_PINS_CHANGED_EVENT,
+  arePinnedMenuIdListsEqual,
   loadPinnedMenuIds,
   movePinnedMenuId,
-  savePinnedMenuIds,
+  reorderPinnedMenuIds,
+  savePinnedMenuIdsAsync,
   togglePinnedMenuId
 } from '../../utils/quickAccessMenu';
 
@@ -99,9 +109,25 @@ export const Sidebar: React.FC<SidebarProps> = ({
     executive: false,
     paraclinical: false,
     operations: false,
+    attendance: false,
     system: false
   });
   const [isEditingPins, setIsEditingPins] = useState(false);
+  const [isReorderingPins, setIsReorderingPins] = useState(false);
+  const [draftPinnedIds, setDraftPinnedIds] = useState<string[] | null>(null);
+  const [isSavingPins, setIsSavingPins] = useState(false);
+  const [pinsSavedFeedback, setPinsSavedFeedback] = useState<'saved' | 'error' | null>(null);
+  const [draggedPinId, setDraggedPinId] = useState<string | null>(null);
+  const [dragOverPinId, setDragOverPinId] = useState<string | null>(null);
+  const savedFeedbackTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (savedFeedbackTimerRef.current !== null) {
+        window.clearTimeout(savedFeedbackTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     const unsubscribe = storageService.subscribe(() => {
@@ -138,7 +164,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
   );
   const isAdmin = actorAccess.isSystemAdmin;
   const canOpenConfigHub = isAdmin || actorAccess.permissions.canConfigureRBAC;
+  const canViewAttendance = actorAccess.permissions.canViewAttendance !== false;
   const isConfigActive = CONFIG_MODULE_IDS.includes(activeModule as typeof CONFIG_MODULE_IDS[number]);
+  const isAttendanceActive = activeModule.startsWith('attendance-');
 
   // Auto-expand the system group if user lands on a config module
   useEffect(() => {
@@ -146,6 +174,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
       setOpenGroups((prev) => (prev.system ? prev : { ...prev, system: true }));
     }
   }, [isConfigActive]);
+
+  // Auto-expand Chấm công & Phép năm when an attendance submenu is active
+  useEffect(() => {
+    if (isAttendanceActive) {
+      setOpenGroups((prev) =>
+        prev.attendance ? prev : { ...prev, attendance: true }
+      );
+    }
+  }, [isAttendanceActive]);
 
   const navGroups: NavGroup[] = useMemo(
     () => [
@@ -186,9 +223,27 @@ export const Sidebar: React.FC<SidebarProps> = ({
           { id: 'meetings', label: 'Cuộc họp & Hội chẩn', icon: FileCheck },
           { id: 'discussion', label: 'Trao đổi Nội bộ', icon: MessageSquare }
         ]
-      }
+      },
+      ...(canViewAttendance
+        ? [
+            {
+              id: 'attendance',
+              label: 'Chấm công & Phép năm',
+              icon: ClipboardList,
+              items: [
+                { id: 'attendance-overview', label: 'Tổng quan chấm công', icon: LayoutDashboard },
+                { id: 'attendance-monthly', label: 'Bảng chấm công tháng', icon: Table2 },
+                { id: 'attendance-leave-balances', label: 'Quản lý phép năm', icon: CalendarDays },
+                { id: 'attendance-leave-requests', label: 'Đăng ký nghỉ phép', icon: CalendarPlus },
+                { id: 'attendance-reports', label: 'Tổng hợp công – phép', icon: BarChart3 },
+                { id: 'attendance-symbols', label: 'Danh mục ký hiệu chấm công', icon: BookOpen },
+                { id: 'attendance-settings', label: 'Cấu hình chấm công', icon: Settings }
+              ]
+            }
+          ]
+        : [])
     ],
-    [pendingSyncDiscrepancies]
+    [pendingSyncDiscrepancies, canViewAttendance]
   );
 
   const canConfigureRbac = actorAccess.permissions.canConfigureRBAC;
@@ -244,31 +299,57 @@ export const Sidebar: React.FC<SidebarProps> = ({
   // Sync pinned menu items when active user or permission-scoped menu keys change
   useEffect(() => {
     const next = loadPinnedMenuIds(currentUser.id, allowedIdSet);
-    setPinnedIds((prev) =>
-      prev.length === next.length && prev.every((id, idx) => id === next[idx]) ? prev : next
-    );
+    setPinnedIds((prev) => (arePinnedMenuIdListsEqual(prev, next) ? prev : next));
     setIsEditingPins(false);
+    setIsReorderingPins(false);
+    setDraftPinnedIds(null);
+    setDraggedPinId(null);
+    setDragOverPinId(null);
+    setPinsSavedFeedback(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentUser.id, canOpenConfigHub, isAdmin, allowedKeySignature]);
 
   useEffect(() => {
     const onPinsChanged = () => {
       const next = loadPinnedMenuIds(currentUser.id, allowedIdSet);
-      setPinnedIds((prev) =>
-        prev.length === next.length && prev.every((id, idx) => id === next[idx]) ? prev : next
-      );
+      setPinnedIds((prev) => (arePinnedMenuIdListsEqual(prev, next) ? prev : next));
     };
     window.addEventListener(QUICK_ACCESS_PINS_CHANGED_EVENT, onPinsChanged);
     return () => window.removeEventListener(QUICK_ACCESS_PINS_CHANGED_EVENT, onPinsChanged);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentUser.id, allowedKeySignature]);
 
+  const showPinsSavedStatus = (status: 'saved' | 'error') => {
+    setPinsSavedFeedback(status);
+    if (savedFeedbackTimerRef.current !== null) {
+      window.clearTimeout(savedFeedbackTimerRef.current);
+    }
+    savedFeedbackTimerRef.current = window.setTimeout(() => {
+      setPinsSavedFeedback(null);
+      savedFeedbackTimerRef.current = null;
+    }, 2600);
+  };
+
+  const commitPinnedIds = async (nextIds: string[]): Promise<boolean> => {
+    const sanitized = nextIds.filter((id) => allowedIdSet.has(id));
+    setPinnedIds(sanitized);
+    setIsSavingPins(true);
+    try {
+      const ok = await savePinnedMenuIdsAsync(currentUser.id, sanitized);
+      showPinsSavedStatus(ok ? 'saved' : 'error');
+      return ok;
+    } finally {
+      setIsSavingPins(false);
+    }
+  };
+
   const updatePinnedIds = (updater: (prev: string[]) => string[]) => {
-    setPinnedIds((prev) => {
-      const next = updater(prev).filter((id) => allowedIdSet.has(id));
-      savePinnedMenuIds(currentUser.id, next);
-      return next;
-    });
+    if (isReorderingPins) {
+      setDraftPinnedIds((prev) => updater(prev ?? pinnedIds).filter((id) => allowedIdSet.has(id)));
+      return;
+    }
+    const next = updater(pinnedIds).filter((id) => allowedIdSet.has(id));
+    void commitPinnedIds(next);
   };
 
   const handleTogglePin = (itemId: string) => {
@@ -276,19 +357,71 @@ export const Sidebar: React.FC<SidebarProps> = ({
   };
 
   const handleMovePin = (itemId: string, direction: 'up' | 'down') => {
+    if (!isReorderingPins) return;
     updatePinnedIds((prev) => movePinnedMenuId(prev, itemId, direction));
   };
 
-  const handleResetPins = () => {
-    updatePinnedIds(() => DEFAULT_PINNED_MENU_IDS.filter((id) => allowedIdSet.has(id)));
+  const handleReorderPin = (fromId: string, toId: string) => {
+    if (!isReorderingPins) return;
+    updatePinnedIds((prev) => reorderPinnedMenuIds(prev, fromId, toId));
   };
+
+  const handleResetPins = () => {
+    const defaults = DEFAULT_PINNED_MENU_IDS.filter((id) => allowedIdSet.has(id));
+    if (isReorderingPins) {
+      setDraftPinnedIds(defaults);
+      return;
+    }
+    void commitPinnedIds(defaults);
+  };
+
+  const handleStartReorderPins = () => {
+    setIsEditingPins(false);
+    setDraftPinnedIds([...pinnedIds]);
+    setIsReorderingPins(true);
+    setPinsSavedFeedback(null);
+    if (!isQuickAccessOpen) {
+      setOpenGroups((prev) => ({ ...prev, quickAccess: true }));
+    }
+  };
+
+  const handleCancelReorderPins = () => {
+    setDraftPinnedIds(null);
+    setIsReorderingPins(false);
+    setDraggedPinId(null);
+    setDragOverPinId(null);
+  };
+
+  const handleSaveReorderPins = async () => {
+    const targetIds = draftPinnedIds ?? pinnedIds;
+    const ok = await commitPinnedIds(targetIds);
+    if (ok) {
+      setDraftPinnedIds(null);
+      setIsReorderingPins(false);
+      setDraggedPinId(null);
+      setDragOverPinId(null);
+    }
+  };
+
+  const handleSaveEditingPins = async () => {
+    await commitPinnedIds(pinnedIds);
+    setIsEditingPins(false);
+  };
+
+  const displayedPinnedIds =
+    isReorderingPins && draftPinnedIds !== null ? draftPinnedIds : pinnedIds;
+
+  const hasUnsavedOrderChanges =
+    isReorderingPins &&
+    draftPinnedIds !== null &&
+    !arePinnedMenuIdListsEqual(draftPinnedIds, pinnedIds);
 
   const pinnedItems = useMemo(
     () =>
-      pinnedIds
+      displayedPinnedIds
         .map((id) => allowedItemMap.get(id))
         .filter((item): item is NavItem => Boolean(item)),
-    [pinnedIds, allowedItemMap]
+    [displayedPinnedIds, allowedItemMap]
   );
 
   const toggleGroup = (groupId: string) => {
@@ -359,11 +492,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
         {/* Pinned Quick Access Menu (Top) */}
         <div className="pb-2.5 border-b border-white/15 dark:border-slate-800 space-y-1">
           {!effectiveCollapsed ? (
-            <div className="flex items-center justify-between gap-1 px-1.5">
+            <div className="flex items-center justify-between gap-1 px-0.5">
               <button
                 type="button"
                 onClick={() => toggleGroup('quickAccess')}
-                className="flex items-center gap-1.5 py-1.5 text-[11px] font-bold uppercase tracking-wider text-amber-200/95 hover:text-white transition-colors cursor-pointer min-w-0"
+                className="flex items-center gap-1 py-1.5 text-[10.5px] font-bold uppercase tracking-normal text-amber-200/95 hover:text-white transition-colors cursor-pointer min-w-0"
               >
                 <Pin className="w-3.5 h-3.5 text-amber-300 shrink-0" />
                 <span className="truncate">Truy cập nhanh</span>
@@ -374,35 +507,89 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 )}
               </button>
 
-              <button
-                type="button"
-                onClick={() => {
-                  setIsEditingPins((prev) => !prev);
-                  if (!isQuickAccessOpen) {
-                    setOpenGroups((prev) => ({ ...prev, quickAccess: true }));
-                  }
-                }}
-                className={`inline-flex items-center gap-1 px-2 py-1 rounded text-[10px] font-semibold transition-colors cursor-pointer shrink-0 ${
-                  isEditingPins
-                    ? 'bg-amber-400 text-slate-950'
-                    : 'bg-white/10 text-sky-100 hover:bg-white/20 hover:text-white'
-                }`}
-                title={isEditingPins ? 'Hoàn tất ghim menu' : 'Chọn & ghim menu con truy cập nhanh'}
-              >
-                {isEditingPins ? (
-                  <>
-                    <Check className="w-3 h-3" />
-                    <span>Xong</span>
-                  </>
+              <div className="flex items-center gap-1 shrink-0">
+                {isReorderingPins ? (
+                  <button
+                    type="button"
+                    onClick={() => void handleSaveReorderPins()}
+                    disabled={isSavingPins}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded text-[10px] font-bold bg-emerald-400 hover:bg-emerald-300 text-slate-950 transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-60"
+                    title="Lưu thứ tự Truy cập nhanh"
+                  >
+                    <Save className="w-3 h-3" />
+                    <span>{isSavingPins ? 'Đang lưu...' : 'Lưu lại'}</span>
+                  </button>
                 ) : (
-                  <>
-                    <Plus className="w-3 h-3" />
-                    <span>Ghim</span>
-                  </>
+                  pinnedItems.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={handleStartReorderPins}
+                      className="inline-flex items-center gap-1 px-1.5 py-1 rounded text-[10px] font-semibold bg-white/10 text-sky-100 hover:bg-white/20 hover:text-white transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                      title="Tùy chỉnh sắp xếp thứ tự Truy cập nhanh"
+                    >
+                      <ArrowUpDown className="w-3 h-3" />
+                      <span>Sắp xếp</span>
+                    </button>
+                  )
                 )}
-              </button>
+
+                {!isReorderingPins && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (isEditingPins) {
+                        void handleSaveEditingPins();
+                        return;
+                      }
+                      setIsReorderingPins(false);
+                      setDraftPinnedIds(null);
+                      setIsEditingPins(true);
+                      if (!isQuickAccessOpen) {
+                        setOpenGroups((prev) => ({ ...prev, quickAccess: true }));
+                      }
+                    }}
+                    disabled={isSavingPins}
+                    className={`inline-flex items-center gap-1 px-1.5 py-1 rounded text-[10px] font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-60 ${
+                      isEditingPins
+                        ? 'bg-emerald-400 hover:bg-emerald-300 text-slate-950 font-bold'
+                        : 'bg-white/10 text-sky-100 hover:bg-white/20 hover:text-white'
+                    }`}
+                    title={isEditingPins ? 'Lưu danh sách ghim' : 'Chọn & ghim menu con truy cập nhanh'}
+                  >
+                    {isEditingPins ? (
+                      <>
+                        <Save className="w-3 h-3" />
+                        <span>Lưu lại</span>
+                      </>
+                    ) : (
+                      <>
+                        <Plus className="w-3 h-3" />
+                        <span>Ghim</span>
+                      </>
+                    )}
+                  </button>
+                )}
+              </div>
             </div>
           ) : null}
+
+          {!effectiveCollapsed && pinsSavedFeedback && (
+            <div
+              role="status"
+              className={`mx-0.5 px-2 py-1 rounded text-[10px] font-semibold flex items-center gap-1.5 ${
+                pinsSavedFeedback === 'saved'
+                  ? 'bg-emerald-500/20 border border-emerald-300/35 text-emerald-200'
+                  : 'bg-rose-500/20 border border-rose-300/35 text-rose-200'
+              }`}
+            >
+              <Check className="w-3 h-3 shrink-0" />
+              <span>
+                {pinsSavedFeedback === 'saved'
+                  ? 'Đã lưu thứ tự Truy cập nhanh'
+                  : 'Không thể đồng bộ máy chủ, đã lưu tạm cục bộ'}
+              </span>
+            </div>
+          )}
 
           {/* Collapsed Icon Rail: Quick Access Pinned Items */}
           {effectiveCollapsed && pinnedItems.length > 0 && (
@@ -445,7 +632,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
           {/* Expanded Sidebar: Pinned Quick Access Items */}
           {!effectiveCollapsed && isQuickAccessOpen && (
-            <div className="space-y-1">
+            <div className="space-y-1.5">
               {pinnedItems.length === 0 ? (
                 <div className="px-2.5 py-2 rounded-lg border border-dashed border-white/15 bg-white/5 text-[11px] text-sky-200/75 flex items-center justify-between gap-2">
                   <span>Chưa ghim menu nào</span>
@@ -462,29 +649,88 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   {pinnedItems.map((item, idx) => {
                     const Icon = item.icon;
                     const isActive = activeModule === item.id;
+                    const canReorder = isReorderingPins && pinnedItems.length > 1;
+                    const showReorderControls = isReorderingPins;
+                    const isDragging = canReorder && draggedPinId === item.id;
+                    const isDragOver = canReorder && dragOverPinId === item.id && draggedPinId !== item.id;
                     return (
-                      <div key={`pin-${item.id}`} className="relative group flex items-center gap-0.5">
+                      <div
+                        key={`pin-${item.id}`}
+                        draggable={canReorder}
+                        onDragStart={(e) => {
+                          if (!canReorder) return;
+                          setDraggedPinId(item.id);
+                          e.dataTransfer.effectAllowed = 'move';
+                          e.dataTransfer.setData('text/plain', item.id);
+                        }}
+                        onDragOver={(e) => {
+                          if (!canReorder) return;
+                          e.preventDefault();
+                          e.dataTransfer.dropEffect = 'move';
+                          if (draggedPinId && draggedPinId !== item.id && dragOverPinId !== item.id) {
+                            setDragOverPinId(item.id);
+                          }
+                        }}
+                        onDragLeave={() => {
+                          if (dragOverPinId === item.id) {
+                            setDragOverPinId(null);
+                          }
+                        }}
+                        onDrop={(e) => {
+                          if (!canReorder) return;
+                          e.preventDefault();
+                          const sourceId = draggedPinId || e.dataTransfer.getData('text/plain');
+                          if (sourceId && sourceId !== item.id) {
+                            handleReorderPin(sourceId, item.id);
+                          }
+                          setDraggedPinId(null);
+                          setDragOverPinId(null);
+                        }}
+                        onDragEnd={() => {
+                          setDraggedPinId(null);
+                          setDragOverPinId(null);
+                        }}
+                        className={`relative group flex items-center gap-0.5 rounded-lg transition-all ${
+                          isDragging ? 'opacity-45' : ''
+                        } ${isDragOver ? 'ring-1 ring-amber-300 bg-amber-400/15' : ''}`}
+                      >
                         <button
                           type="button"
-                          onClick={() => handleSelectNav(item.id)}
-                          className={`flex-1 min-w-0 flex items-center justify-between px-2.5 min-h-[38px] md:min-h-0 py-2 md:py-1.5 rounded-lg text-xs transition-colors cursor-pointer whitespace-nowrap ${
-                            isActive
+                          onClick={() => {
+                            if (!isReorderingPins) {
+                              handleSelectNav(item.id);
+                            }
+                          }}
+                          className={`flex-1 min-w-0 flex items-center justify-between px-2 min-h-[38px] md:min-h-0 py-2 md:py-1.5 rounded-lg text-xs transition-colors whitespace-nowrap ${
+                            isReorderingPins ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'
+                          } ${
+                            isActive && !isReorderingPins
                               ? 'bg-white text-[#155A9C] dark:bg-[#1976D2] dark:text-white font-bold shadow-xs border border-white/90 dark:border-sky-400/40'
-                              : 'bg-white/[0.06] text-sky-50 dark:text-slate-200 font-medium hover:bg-white/14 dark:hover:bg-slate-800/80 hover:text-white border border-white/[0.06]'
+                              : isReorderingPins
+                                ? 'bg-white/[0.08] text-amber-50 font-medium border border-amber-300/20 hover:bg-white/14'
+                                : 'bg-white/[0.06] text-sky-50 dark:text-slate-200 font-medium hover:bg-white/14 dark:hover:bg-slate-800/80 hover:text-white border border-white/[0.06]'
                           }`}
-                          title={item.label}
+                          title={canReorder ? `${item.label} (Kéo thả hoặc nhấn ↑ ↓ để sắp xếp)` : item.label}
                         >
-                          <div className="flex items-center gap-2 min-w-0">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            {canReorder && (
+                              <GripVertical className="w-3 h-3 shrink-0 cursor-grab active:cursor-grabbing text-amber-300 opacity-95" />
+                            )}
+                            {isReorderingPins && (
+                              <span className="inline-flex items-center justify-center w-4 h-4 rounded bg-amber-400/20 border border-amber-300/35 text-[10px] font-mono font-bold text-amber-200 tabular-nums shrink-0">
+                                {idx + 1}
+                              </span>
+                            )}
                             <Icon
                               className={`w-3.5 h-3.5 shrink-0 ${
-                                isActive
+                                isActive && !isReorderingPins
                                   ? 'text-[#1976D2] dark:text-white'
                                   : 'text-amber-300 group-hover:text-amber-200'
                               }`}
                             />
                             <span className="truncate">{item.label}</span>
                           </div>
-                          {item.count && (
+                          {item.count && !isReorderingPins && (
                             <span
                               className={`text-[10px] font-mono font-bold px-1.5 py-0.5 rounded tabular-nums shrink-0 ml-1 ${
                                 isActive
@@ -497,7 +743,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                           )}
                         </button>
 
-                        {isEditingPins ? (
+                        {showReorderControls ? (
                           <div className="flex items-center gap-0.5 shrink-0">
                             <button
                               type="button"
@@ -505,6 +751,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                               disabled={idx === 0}
                               className="p-1.5 md:p-1 rounded text-sky-200 hover:text-white hover:bg-white/15 disabled:opacity-30 cursor-pointer disabled:cursor-default"
                               title="Đưa lên trên"
+                              aria-label={`Đưa "${item.label}" lên trên`}
                             >
                               <ArrowUp className="w-3 h-3" />
                             </button>
@@ -514,6 +761,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                               disabled={idx === pinnedItems.length - 1}
                               className="p-1.5 md:p-1 rounded text-sky-200 hover:text-white hover:bg-white/15 disabled:opacity-30 cursor-pointer disabled:cursor-default"
                               title="Đưa xuống dưới"
+                              aria-label={`Đưa "${item.label}" xuống dưới`}
                             >
                               <ArrowDown className="w-3 h-3" />
                             </button>
@@ -522,23 +770,73 @@ export const Sidebar: React.FC<SidebarProps> = ({
                               onClick={() => handleTogglePin(item.id)}
                               className="p-1.5 md:p-1 rounded text-rose-300 hover:text-rose-200 hover:bg-rose-500/20 cursor-pointer"
                               title="Bỏ ghim"
+                              aria-label={`Bỏ ghim "${item.label}"`}
                             >
                               <PinOff className="w-3 h-3" />
                             </button>
                           </div>
                         ) : (
-                          <button
-                            type="button"
-                            onClick={() => handleTogglePin(item.id)}
-                            className="p-1.5 md:p-1 rounded text-sky-300/75 hover:text-rose-200 hover:bg-white/12 opacity-80 md:opacity-0 md:group-hover:opacity-100 focus:opacity-100 transition-opacity cursor-pointer shrink-0"
-                            title={`Bỏ ghim "${item.label}" khỏi Truy cập nhanh`}
-                          >
-                            <PinOff className="w-3 h-3" />
-                          </button>
+                          <div className="flex items-center gap-0.5 shrink-0 opacity-80 md:opacity-0 md:group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+                            <button
+                              type="button"
+                              onClick={() => handleTogglePin(item.id)}
+                              className="p-1.5 md:p-1 rounded text-sky-300/75 hover:text-rose-200 hover:bg-white/12 transition-colors cursor-pointer shrink-0"
+                              title={`Bỏ ghim "${item.label}" khỏi Truy cập nhanh`}
+                              aria-label={`Bỏ ghim "${item.label}"`}
+                            >
+                              <PinOff className="w-3 h-3" />
+                            </button>
+                          </div>
                         )}
                       </div>
                     );
                   })}
+                </div>
+              )}
+
+              {/* Reorder Customization Action Bar */}
+              {isReorderingPins && (
+                <div className="rounded-lg border border-amber-300/30 bg-[#09233E] dark:bg-slate-900/95 p-2 space-y-2 shadow-inner">
+                  <div className="flex items-center justify-between gap-2 text-[10px] text-amber-200/95">
+                    <span className="font-medium">
+                      Kéo thả hoặc nhấn ↑ ↓ để đổi vị trí
+                    </span>
+                    {hasUnsavedOrderChanges && (
+                      <span className="text-amber-300 font-semibold shrink-0">Chưa lưu</span>
+                    )}
+                  </div>
+                  <div className="flex items-center justify-between gap-1.5 pt-1 border-t border-white/10">
+                    <button
+                      type="button"
+                      onClick={handleResetPins}
+                      disabled={isSavingPins}
+                      className="inline-flex items-center gap-1 px-1.5 py-1 rounded text-[10px] font-medium text-sky-300 hover:text-white hover:bg-white/10 transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50"
+                      title="Khôi phục thứ tự mặc định"
+                    >
+                      <RotateCcw className="w-2.5 h-2.5" />
+                      <span>Mặc định</span>
+                    </button>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={handleCancelReorderPins}
+                        disabled={isSavingPins}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded text-[10px] font-semibold bg-white/10 text-sky-100 hover:bg-white/20 hover:text-white transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50"
+                      >
+                        <X className="w-3 h-3" />
+                        <span>Hủy</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleSaveReorderPins()}
+                        disabled={isSavingPins}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-[10px] font-bold bg-emerald-400 hover:bg-emerald-300 text-slate-950 transition-colors cursor-pointer whitespace-nowrap disabled:opacity-60"
+                      >
+                        <Save className="w-3 h-3" />
+                        <span>{isSavingPins ? 'Đang lưu...' : 'Lưu lại'}</span>
+                      </button>
+                    </div>
+                  </div>
                 </div>
               )}
 
@@ -547,12 +845,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 <div className="mt-1.5 rounded-lg border border-white/15 bg-[#09233E] dark:bg-slate-900/95 p-2 space-y-2 shadow-inner">
                   <div className="flex items-center justify-between gap-2 pb-1 border-b border-white/10">
                     <span className="text-[10px] font-semibold uppercase tracking-wide text-amber-200">
-                      Chọn menu con để ghim
+                      Chọn &amp; ghim menu con
                     </span>
                     <button
                       type="button"
                       onClick={handleResetPins}
-                      className="inline-flex items-center gap-1 text-[10px] text-sky-300 hover:text-white cursor-pointer"
+                      disabled={isSavingPins}
+                      className="inline-flex items-center gap-1 text-[10px] text-sky-300 hover:text-white cursor-pointer disabled:opacity-50"
                       title="Khôi phục danh sách mặc định"
                     >
                       <RotateCcw className="w-2.5 h-2.5" />
@@ -602,6 +901,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
                         })}
                       </div>
                     ))}
+                  </div>
+
+                  <div className="flex items-center justify-end gap-1.5 pt-1.5 border-t border-white/10">
+                    <button
+                      type="button"
+                      onClick={() => void handleSaveEditingPins()}
+                      disabled={isSavingPins}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-[10px] font-bold bg-emerald-400 hover:bg-emerald-300 text-slate-950 transition-colors cursor-pointer whitespace-nowrap disabled:opacity-60"
+                    >
+                      <Save className="w-3 h-3" />
+                      <span>{isSavingPins ? 'Đang lưu...' : 'Lưu lại'}</span>
+                    </button>
                   </div>
                 </div>
               )}

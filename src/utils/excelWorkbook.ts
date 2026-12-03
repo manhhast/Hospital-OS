@@ -1,6 +1,15 @@
-import writeXlsxFile, { type Cell, type Row } from 'write-excel-file/browser';
+import writeXlsxFile, {
+  type Cell,
+  type CellObject,
+  type Options,
+  type Row,
+  type SheetData,
+  type SheetOptions,
+} from 'write-excel-file/browser';
 import { readSheet } from 'read-excel-file/browser';
 import { csvTextToObjects } from './csvParser';
+
+export type { Cell, CellObject, Options, Row, SheetData, SheetOptions };
 
 export function sanitizeExcelSheetName(name: string): string {
   const cleaned = String(name || 'Sheet1')
@@ -55,6 +64,43 @@ function toWriteCell(raw: unknown, options?: { isHeader?: boolean; forceText?: b
     type: String,
     ...baseStyle,
   };
+}
+
+export async function exportStyledSheetToXlsx(params: {
+  sheetData: SheetData;
+  fileName: string;
+  sheetName: string;
+  columns?: Array<{ width: number }>;
+  orientation?: 'landscape';
+  stickyRowsCount?: number;
+  stickyColumnsCount?: number;
+  fontFamily?: string;
+  fontSize?: number;
+  showGridLines?: boolean;
+}): Promise<void> {
+  const safeSheet = sanitizeExcelSheetName(params.sheetName);
+
+  await writeXlsxFile(
+    params.sheetData,
+    {
+      sheet: safeSheet,
+      ...(params.columns ? { columns: params.columns } : {}),
+      ...(params.orientation ? { orientation: params.orientation } : {}),
+      ...(typeof params.stickyRowsCount === 'number'
+        ? { stickyRowsCount: params.stickyRowsCount }
+        : {}),
+      ...(typeof params.stickyColumnsCount === 'number'
+        ? { stickyColumnsCount: params.stickyColumnsCount }
+        : {}),
+      ...(typeof params.showGridLines === 'boolean'
+        ? { showGridLines: params.showGridLines }
+        : {}),
+    },
+    {
+      fontFamily: params.fontFamily || 'Times New Roman',
+      fontSize: params.fontSize || 10,
+    }
+  ).toFile(params.fileName);
 }
 
 export async function exportObjectsToXlsxFile(
@@ -176,3 +222,27 @@ export async function readSpreadsheetFileToObjects(
 
   return result;
 }
+
+export async function readSpreadsheetFileToMatrix(file: File): Promise<unknown[][]> {
+  const lowerName = file.name.toLowerCase();
+
+  if (lowerName.endsWith('.csv')) {
+    const csvText = await file.text();
+    const lines = csvText.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+    return lines.map((line) => line.split(','));
+  }
+
+  if (lowerName.endsWith('.xls') && !lowerName.endsWith('.xlsx')) {
+    throw new Error(
+      'Định dạng .xls cũ không còn được hỗ trợ vì lý do bảo mật; vui lòng lưu lại tệp dưới dạng .xlsx hoặc .csv và thử lại.'
+    );
+  }
+
+  if (!lowerName.endsWith('.xlsx')) {
+    throw new Error('Vui lòng chọn tệp định dạng .xlsx hoặc .csv.');
+  }
+
+  const rows = await readSheet(file);
+  return Array.isArray(rows) ? rows : [];
+}
+

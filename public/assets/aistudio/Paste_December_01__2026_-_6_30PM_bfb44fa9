@@ -1,0 +1,878 @@
+# MASTER PROMPT – DEVELOP A PROFESSIONAL ATTENDANCE & ANNUAL LEAVE MANAGEMENT MODULE FOR AN EXISTING HIS SYSTEM
+
+## 1. ROLE & PROJECT OBJECTIVE
+
+Act as a Senior Full-Stack Software Architect, Enterprise HIS System Developer, HR Management System Specialist, Database Architect, and UI/UX Designer with extensive experience in developing enterprise-grade hospital management applications.
+
+Your task is to analyze the existing application and develop a new, fully integrated module named:
+
+**CHẤM CÔNG & QUẢN LÝ PHÉP NĂM (ATTENDANCE & ANNUAL LEAVE MANAGEMENT).**
+
+This module must be developed based on the attached Excel file:
+
+**BangchamcongkhoaCLSnam2026.xlsx**
+
+The Excel file represents the actual attendance and annual leave management workflow of the hospital's Clinical Laboratory Department.
+
+The new module must preserve the existing Excel-based working experience while improving data accuracy, usability, automation, reporting, and centralized data management.
+
+IMPORTANT: This is an extension of an existing HIS application, NOT a request to rebuild the application.
+
+---
+
+# 2. CRITICAL REQUIREMENTS – PROTECT THE EXISTING APPLICATION
+
+This requirement has the highest priority.
+
+Before writing or modifying any code:
+
+1. Thoroughly analyze the existing application's architecture, source code, database structure, routing, authentication, authorization, employee management, menu configuration, and UI components.
+2. Identify how the existing employee directory is stored and accessed.
+3. Identify the existing database and data persistence mechanisms.
+4. Identify reusable components and existing design conventions.
+5. Understand the current navigation structure and the existing "NHÂN SỰ & CÔNG TÁC" menu.
+
+Strictly follow these restrictions:
+
+- Do not rebuild the existing application.
+- Do not replace the current technology stack.
+- Do not modify existing business logic.
+- Do not rename or remove existing components, routes, database tables, fields, or functions unless absolutely necessary and explicitly justified.
+- Do not overwrite existing data.
+- Do not modify existing employee records.
+- Do not change authentication, user permissions, or login mechanisms.
+- Do not alter other modules.
+- Do not introduce breaking changes to existing APIs.
+- Do not remove or replace existing functionality.
+- Do not change the existing application's data storage mechanism without a thorough compatibility assessment.
+
+Develop the attendance module as an independent, modular extension.
+
+Reuse the existing employee directory through read-only integration wherever possible.
+
+All new data must be stored persistently and remain available across different computers, browsers, and user sessions.
+
+Never use temporary browser storage as the only database for important attendance or leave records.
+
+Before implementation, establish a clear separation between existing data and new module data.
+
+If database changes are necessary, use backward-compatible migrations and preserve all existing records.
+
+If a requirement cannot be implemented safely without changing existing functionality, stop and explain the technical issue instead of making an unauthorized change.
+
+---
+
+# 3. MENU INTEGRATION
+
+Add a new menu item under the existing:
+
+**NHÂN SỰ & CÔNG TÁC**
+
+New menu structure:
+
+NHÂN SỰ & CÔNG TÁC
+- Danh sách nhân viên (existing functionality – unchanged)
+- Các chức năng hiện có (unchanged)
+- CHẤM CÔNG & QUẢN LÝ PHÉP NĂM (NEW)
+
+The new module should have the following submenus:
+
+1. Tổng quan chấm công
+2. Bảng chấm công tháng
+3. Quản lý phép năm
+4. Đăng ký nghỉ phép
+5. Tổng hợp công – phép
+6. Danh mục ký hiệu chấm công
+7. Cấu hình chấm công
+
+Only add these new navigation entries. Do not restructure or remove existing menus.
+
+---
+
+# 4. ATTENDANCE DASHBOARD
+
+Create a professional dashboard providing a quick overview of employee attendance.
+
+Display summary cards:
+
+- Tổng số nhân viên.
+- Số nhân viên đã chấm công.
+- Số nhân viên chưa hoàn thành chấm công.
+- Tổng ngày công.
+- Tổng ngày nghỉ phép.
+- Tổng ngày nghỉ không lương.
+- Số ngày nghỉ phép còn lại.
+- Số đơn nghỉ phép đang chờ duyệt.
+
+Provide filters:
+
+- Năm.
+- Tháng.
+- Khoa/phòng.
+- Nhóm nhân viên.
+- Trạng thái chấm công.
+
+Include graphical reports:
+
+- Attendance overview by month.
+- Attendance comparison between departments.
+- Annual leave usage.
+- Remaining annual leave.
+- Employee attendance completion status.
+
+All statistics must be calculated from actual stored records.
+
+Do not use fabricated or hardcoded numbers.
+
+---
+
+# 5. MONTHLY ATTENDANCE MANAGEMENT
+
+This is the most important component of the module.
+
+Develop a professional attendance table based on the structure and workflow of the attached Excel spreadsheet.
+
+## 5.1. Attendance table structure
+
+The table must include:
+
+- STT.
+- Họ và tên.
+- Khoa/phòng.
+- Ngày 01.
+- Ngày 02.
+- Ngày 03.
+- ...
+- Ngày cuối cùng của tháng.
+- Tổng ngày công.
+- Các chỉ tiêu tổng hợp liên quan.
+
+The number of day columns must automatically adapt to each month:
+
+- 28 days.
+- 29 days.
+- 30 days.
+- 31 days.
+
+Automatically identify Saturdays, Sundays, and configured public holidays.
+
+Employee information must be loaded from the existing employee management module.
+
+Do not create a separate employee directory or duplicate employee profiles.
+
+Each attendance record must be linked to a stable employee ID, not merely the employee's name.
+
+Provide filtering by department and employee.
+
+## 5.2. Excel-like data entry experience
+
+The attendance table must support professional spreadsheet-style editing.
+
+This is a mandatory requirement.
+
+Implement the following capabilities:
+
+1. Click any attendance cell to enter or edit a symbol.
+2. Support keyboard navigation using Arrow keys, Enter, Tab, and Shift + Tab.
+3. Support selecting multiple cells.
+4. Support copying multiple cells.
+5. Support pasting multiple cells copied directly from Microsoft Excel.
+6. Support pasting rectangular data ranges containing multiple rows and columns.
+7. Preserve the correct row and column positions when pasting.
+8. Support bulk clearing of selected cells.
+9. Support copying attendance data between employees and between date ranges.
+10. Support undo and redo for recent editing operations where technically feasible.
+11. Automatically validate attendance symbols after pasting.
+12. Automatically recalculate relevant totals after successful changes.
+
+### CRITICAL: BULK PASTE FROM EXCEL
+
+The system must support the following real-world workflow:
+
+A user selects a rectangular range of cells in Microsoft Excel, presses CTRL + C, switches to the HIS application, selects the corresponding starting cell, and presses CTRL + V.
+
+The application must:
+
+- Read clipboard data in tab-separated and newline-separated formats.
+- Correctly interpret rows and columns.
+- Map the pasted data to the corresponding employees and dates.
+- Preserve empty cells.
+- Preserve the original cell positions.
+- Support large data ranges.
+- Avoid inserting all pasted content into a single cell.
+- Avoid shifting data to incorrect employees or dates.
+- Validate every pasted attendance symbol before committing the data.
+
+If the browser blocks clipboard access, provide a clear fallback paste workflow through a dedicated paste dialog or textarea.
+
+### 5.3. UNKNOWN ATTENDANCE SYMBOL HANDLING
+
+This is an especially important business requirement.
+
+When a user pastes attendance data from Excel, the system must compare every symbol against the currently configured attendance symbol dictionary.
+
+If an unknown symbol is detected, DO NOT silently accept it, delete it, or automatically replace it with an arbitrary symbol.
+
+Instead, display a professional validation dialog.
+
+Example:
+
+**PHÁT HIỆN KÝ HIỆU CHẤM CÔNG CHƯA ĐƯỢC KHAI BÁO**
+
+| Nội dung | Giá trị |
+|---|---|
+| Nhân viên | Nguyễn Văn A |
+| Ngày | 15/11/2026 |
+| Ký hiệu chưa hợp lệ | ABC |
+| Trạng thái | Chưa có trong danh mục |
+
+Provide the following options:
+
+- Select an existing valid attendance symbol to replace the unknown symbol.
+- Apply the selected replacement to all occurrences of the same unknown symbol in the current paste operation.
+- Apply replacement individually to each occurrence.
+- Skip the affected cell.
+- Cancel the entire paste operation.
+
+The replacement list must be populated dynamically from the existing attendance symbol dictionary.
+
+For example, if the unknown symbol is ABC, the user may select X, P, KL, NB, or another valid symbol.
+
+Show the meaning of each replacement symbol to help users select correctly.
+
+IMPORTANT:
+
+- Never silently modify the original Excel clipboard data.
+- Never save invalid symbols.
+- Never modify the global symbol dictionary automatically.
+- Do not commit any portion of the bulk paste until the user has reviewed and confirmed the validation results.
+- Display a preview of the changes before saving.
+
+If multiple unknown symbols exist, group them by symbol to simplify correction.
+
+## 5.4. Attendance editing controls
+
+Provide:
+
+- Save changes.
+- Save all.
+- Cancel changes.
+- Copy attendance.
+- Paste attendance.
+- Clear selected cells.
+- Import Excel.
+- Export Excel.
+- Print attendance sheet.
+
+Implement automatic saving carefully, with visible saving and saved status indicators.
+
+Prevent duplicate submissions and conflicting updates.
+
+Warn users before overwriting records modified by another user.
+
+---
+
+# 6. ATTENDANCE SYMBOL DICTIONARY
+
+Build a centralized attendance symbol management system based on the attached Excel sheet named "KH".
+
+The attached spreadsheet includes the following existing attendance symbols and meanings.
+
+Preserve their meanings and original notation.
+
+| Attendance description | Symbol |
+|---|---|
+| Đi làm | X |
+| Làm nửa ngày | X/2 |
+| Nghỉ việc riêng | O |
+| Nghỉ không lương | KL |
+| Ngừng việc | NV |
+| Phép | P |
+| Đi làm 1/2, phép 1/2 | X/2 + 1/2P |
+| Nghỉ phép 1/2 | 1/2P |
+| Lễ tết | LT |
+| Nghỉ bù nửa ngày | 1/2NB |
+| Nghỉ bù | NB |
+| Làm 1/2, nghỉ bù 1/2 | X/2 + 1/2NB |
+| Khám tuyến | T |
+| Khám tuyến nửa ngày | 1/2T |
+| Làm 1/2, tuyến 1/2 | X/2 + 1/2T |
+| Tuyến 1/2, thực hành 1/2 | 1/2T + 1/2TH |
+| Thực hành nửa ngày | 1/2TH |
+| Thực hành | TH |
+| Học | H |
+| Học nửa ngày | 1/2H |
+| Công tác, hội nghị, hội thảo, họp | CT |
+| Làm 1/2, công tác 1/2 | X/2 + 1/2CT |
+| CR, HN, HT, họp 1/2 | 1/2CT |
+| Học 1/2, làm 1/2 | X/2 + 1/2H |
+| Ốm, điều dưỡng | Ô |
+| Thai sản | TS |
+| Khám thai | KT |
+| Dưỡng sức sau sinh | DS |
+| Con ốm | CÔ |
+| Vợ sinh | VS |
+| Tai nạn | TN |
+| Đám hiếu | ĐH |
+| Đám hỉ | C |
+| Đi làm 1/2, thực hành 1/2 | X/2 + 1/2TH |
+| Nghỉ bù 1/2, phép 1/2 | 1/2P + 1/2NB |
+| Đi làm 1/2, nghỉ lễ tết 1/2 | X/2 + 1/2LT |
+| Cách ly | CL |
+| Đi làm 1/2, con ốm 1/2 | X/2 + 1/2CÔ |
+| Khám tuyến 1/2, nghỉ bù 1/2 | 1/2T + 1/2NB |
+| Khám tuyến 1/2, nghỉ phép 1/2 | 1/2T + 1/2P |
+
+Note: The actual Excel file uses multi-line cell values for some combined symbols. Preserve the original notation and formatting when importing or exporting.
+
+The system must support:
+
+- Adding new symbols.
+- Editing symbol descriptions.
+- Activating/deactivating symbols.
+- Defining whether a symbol represents a full day, half day, or another attendance category.
+- Defining whether a symbol consumes annual leave.
+- Defining whether a symbol contributes to working days.
+- Defining the corresponding calculation weight.
+- Defining reporting categories.
+
+Never hardcode attendance calculations based solely on the visible symbol text.
+
+Use a configurable symbol dictionary with explicit calculation rules.
+
+Changes to the dictionary must not retroactively alter historical attendance records without an authorized recalculation process.
+
+---
+
+# 7. AUTOMATIC ATTENDANCE CALCULATION
+
+Develop a reliable calculation engine.
+
+The system must calculate:
+
+- Total working days.
+- Half-day working days.
+- Annual leave days.
+- Half-day annual leave.
+- Unpaid leave.
+- Compensatory leave.
+- Holidays.
+- Other attendance categories.
+
+Use configurable calculation weights.
+
+Examples:
+
+- X = 1 working day.
+- X/2 = 0.5 working day.
+- P = 1 annual leave day.
+- 1/2P = 0.5 annual leave day.
+- X/2 + 1/2P = 0.5 working day + 0.5 annual leave day.
+- X/2 + 1/2NB = 0.5 working day + 0.5 compensatory leave.
+
+These examples must be configurable, not permanently hardcoded.
+
+Combined symbols must be calculated according to their component meanings.
+
+Avoid double-counting.
+
+Provide an explanation or breakdown of how each total is calculated.
+
+The calculation engine must be tested against the actual examples and business rules in the attached spreadsheet.
+
+---
+
+# 8. ANNUAL LEAVE MANAGEMENT
+
+Develop a complete annual leave management subsystem.
+
+This is a critical part of the project.
+
+## 8.1. Employee annual leave balance
+
+For each employee, maintain:
+
+- Employee ID.
+- Employee name.
+- Department.
+- Year.
+- Opening annual leave balance.
+- Annual leave entitlement for the year.
+- Additional leave adjustments.
+- Annual leave transferred from the previous year, if applicable.
+- Total available annual leave.
+- Annual leave taken.
+- Remaining annual leave.
+- Pending approved leave.
+- Leave history.
+
+Formula:
+
+Total available leave = Opening balance + Annual entitlement + Approved adjustments + Eligible carry-over.
+
+Remaining leave = Total available leave - Actual annual leave taken.
+
+Pending leave must be displayed separately and must not be deducted twice.
+
+All leave entitlement rules must be configurable.
+
+Do not assume that every employee has the same entitlement.
+
+Do not automatically apply a legal entitlement formula without first making it configurable and allowing the hospital to establish its approved policy.
+
+Provide a configuration area for:
+
+- Annual leave entitlement.
+- Eligibility conditions.
+- Seniority-based additional leave, if applicable.
+- Carry-over rules.
+- Expiration rules.
+- Effective dates.
+- Leave calculation by full day or half day.
+- Holiday and weekly rest-day treatment.
+
+The system must support historical balances for multiple years.
+
+## 8.2. Annual leave overview
+
+Create a detailed annual leave table inspired by the Excel sheet "TH phép".
+
+Columns:
+
+- STT.
+- Họ và tên.
+- Khoa/phòng.
+- Còn phép đầu kỳ / số dư.
+- Tháng 1.
+- Tháng 2.
+- Tháng 3.
+- ...
+- Tháng 12.
+- Tổng ngày đã nghỉ.
+- Tổng phép được hưởng.
+- Số phép còn lại.
+
+Allow users to view annual leave usage for each month.
+
+Provide separate display and calculation for:
+
+- Full-day leave.
+- Half-day leave.
+
+Automatically update the annual leave balance when approved annual leave is recorded in attendance.
+
+Prevent duplicate deduction when an approved leave request and an attendance record refer to the same leave event.
+
+## 8.3. Annual leave registration
+
+Build an annual leave registration screen inspired by the Excel sheet "Đăng ký nghỉ phép năm".
+
+Features:
+
+- Select employee.
+- Select department.
+- Select year.
+- Register one or multiple leave dates.
+- Register full-day or half-day leave.
+- Enter leave reason.
+- Display available leave balance.
+- Detect overlapping leave registrations.
+- Detect duplicate leave dates.
+- Display leave history.
+
+Provide an approval workflow:
+
+- Draft.
+- Submitted.
+- Approved.
+- Rejected.
+- Cancelled.
+
+Only approved leave should affect the official leave balance, subject to the configured business rules.
+
+Keep an audit history of approval and modification actions.
+
+---
+
+# 9. EXCEL IMPORT AND EXPORT
+
+Excel compatibility is mandatory.
+
+## 9.1. Import Excel
+
+Provide a dedicated Excel import function.
+
+Support:
+
+- .xlsx
+- .xls, where supported by the existing technology stack.
+- Downloadable import templates.
+- Preview before import.
+- Column mapping.
+- Employee matching.
+- Attendance symbol validation.
+- Duplicate detection.
+- Invalid data reporting.
+- Import history.
+- Rollback or safe cancellation before committing.
+
+Allow Excel files to be used for:
+
+1. Monthly attendance import.
+2. Annual leave entitlement import.
+3. Opening annual leave balance import.
+4. Annual leave history import.
+5. Employee leave registration import.
+
+For employee matching:
+
+- Prioritize stable employee IDs.
+- Use employee names and departments as secondary matching information.
+- Detect duplicate or ambiguous employee matches.
+- Never automatically merge records with uncertain identities.
+
+## 9.2. Import annual leave data
+
+The system must allow administrators to upload an Excel file containing annual leave balances.
+
+Example columns:
+
+| Employee ID | Employee name | Department | Year | Opening balance | Entitlement | Adjustments |
+|---|---|---|---|---:|---:|---:|
+
+Display an import preview.
+
+Show:
+
+- Valid rows.
+- Invalid rows.
+- Duplicate rows.
+- Employees not found.
+- Data conflicts.
+
+Require user confirmation before saving.
+
+## 9.3. Export Excel
+
+Allow export of:
+
+- Monthly attendance.
+- Annual attendance summary.
+- Annual leave balances.
+- Employee leave history.
+- Department reports.
+
+Preserve Vietnamese characters.
+
+Use professional Excel formatting.
+
+Freeze employee identification columns and relevant headers.
+
+Use appropriate number formats and clear column widths.
+
+Provide totals and summary sections.
+
+---
+
+# 10. ATTENDANCE REPORTING
+
+Build a reporting subsystem with filters by:
+
+- Year.
+- Month.
+- Department.
+- Employee.
+- Attendance category.
+
+Reports should include:
+
+1. Monthly attendance summary.
+2. Annual attendance summary.
+3. Annual leave usage report.
+4. Remaining annual leave report.
+5. Unpaid leave report.
+6. Compensatory leave report.
+7. Employee-specific attendance history.
+8. Department attendance comparison.
+
+Allow export to Excel and PDF.
+
+Ensure that all reports use the same calculation engine as the attendance module.
+
+---
+
+# 11. PROFESSIONAL UI/UX DESIGN
+
+Follow the visual language of the existing HIS application.
+
+Design requirements:
+
+- Modern hospital management interface.
+- Professional light theme.
+- Main colors: blue and white.
+- Clean and organized layout.
+- Clear typography.
+- Consistent spacing.
+- Subtle borders and shadows.
+- Good visual hierarchy.
+- Appropriate color coding for attendance statuses.
+
+## Attendance table design
+
+The attendance table must prioritize visibility and efficient data entry.
+
+Implement:
+
+- Sticky employee identification columns.
+- Sticky date header.
+- Horizontal scrolling for daily columns.
+- Vertical scrolling for large employee lists.
+- Fixed employee name and department columns.
+- Compact but readable cell dimensions.
+- Clear distinction between weekdays, weekends, and holidays.
+- Visual highlighting of selected cells.
+- Distinct colors for attendance categories.
+- Tooltips showing full attendance descriptions.
+- Search and department filters.
+- Responsive layouts for desktop, tablet, and mobile.
+
+The table should be easy to observe even when displaying 31 days and a large number of employees.
+
+Avoid excessive decorative elements.
+
+Do not sacrifice table readability for visual effects.
+
+## Mobile interface
+
+On mobile devices:
+
+- Provide a compact attendance viewing interface.
+- Support convenient navigation between dates.
+- Keep employee information visible when possible.
+- Provide touch-friendly editing controls.
+- Support responsive leave registration and approval.
+- Avoid requiring users to scroll horizontally through an unnecessarily wide layout for basic information.
+
+Preserve full Excel-like bulk editing capabilities on desktop.
+
+---
+
+# 12. SECURITY, PERMISSIONS AND AUDIT LOGS
+
+Integrate with the existing authentication and authorization system.
+
+Do not create a separate login system.
+
+Provide configurable permissions for:
+
+- Viewing attendance.
+- Editing attendance.
+- Bulk pasting attendance.
+- Importing Excel.
+- Exporting Excel.
+- Managing attendance symbols.
+- Managing annual leave balances.
+- Approving leave requests.
+- Viewing reports.
+- Configuring attendance rules.
+
+Record audit information:
+
+- User performing the action.
+- Action type.
+- Employee affected.
+- Date and time.
+- Previous value.
+- New value.
+- Import source.
+- Approval history.
+
+Protect employee data and prevent unauthorized access.
+
+---
+
+# 13. DATABASE AND DATA PERSISTENCE
+
+Design a modular database structure for the new functionality.
+
+Suggested entities:
+
+- AttendanceRecords.
+- AttendanceSymbols.
+- AttendanceCalculationRules.
+- AttendancePeriods.
+- AnnualLeaveBalances.
+- AnnualLeaveTransactions.
+- LeaveRequests.
+- LeaveRequestDates.
+- AttendanceImportHistory.
+- AttendanceAuditLogs.
+- AttendanceSettings.
+
+These are conceptual suggestions. Adapt them to the existing database architecture instead of blindly creating duplicate tables.
+
+Important requirements:
+
+- Use stable employee IDs.
+- Define appropriate relationships.
+- Prevent duplicate records.
+- Use transactions for bulk updates.
+- Support concurrent users.
+- Preserve historical records.
+- Implement database indexes where appropriate.
+- Maintain referential integrity.
+- Ensure persistent storage across different devices and browsers.
+
+Never store important attendance data exclusively in localStorage or sessionStorage.
+
+---
+
+# 14. TESTING AND VALIDATION
+
+Before considering the module complete, perform thorough testing.
+
+### Attendance tests
+
+- Enter one attendance symbol.
+- Paste multiple rows and columns from Excel.
+- Paste data containing empty cells.
+- Paste unknown symbols.
+- Replace unknown symbols with valid symbols.
+- Undo and redo changes.
+- Verify all calculated totals.
+- Test months with 28, 29, 30, and 31 days.
+- Test combined full-day and half-day symbols.
+
+### Annual leave tests
+
+- Import employee opening balances.
+- Calculate annual leave entitlement.
+- Register full-day leave.
+- Register half-day leave.
+- Approve and reject leave requests.
+- Deduct approved leave correctly.
+- Prevent duplicate leave deductions.
+- Verify remaining leave balances.
+- Test carry-over and adjustments.
+
+### Integration tests
+
+- Existing employee directory remains unchanged.
+- Existing menus remain functional.
+- Existing authentication remains functional.
+- Existing modules remain functional.
+- Data is available on another computer.
+- Data remains after browser refresh.
+- Data remains after logout and login.
+
+### Excel tests
+
+- Import valid files.
+- Import files with missing employees.
+- Import duplicate records.
+- Import invalid symbols.
+- Export and reopen Excel files.
+- Verify Vietnamese text and formatting.
+
+---
+
+# 15. IMPLEMENTATION WORKFLOW
+
+Follow these stages in order.
+
+**PHASE 1 – ANALYZE**
+
+Inspect the entire existing application.
+
+Identify the architecture, employee database, authentication, permissions, navigation, and data persistence.
+
+Inspect all sheets in the attached Excel workbook, including:
+
+- Tháng 1 through Tháng 11.
+- TH phép.
+- Phép tháng.
+- Đăng ký nghỉ phép năm.
+- KH.
+
+Understand the original attendance symbols, formulas, monthly layout, and leave calculations.
+
+Do not begin modifying existing code before completing this analysis.
+
+**PHASE 2 – DESIGN**
+
+Present:
+
+- Proposed module architecture.
+- Database design.
+- Employee integration approach.
+- Attendance calculation logic.
+- Annual leave calculation logic.
+- Excel import/export workflow.
+- User interface structure.
+- Permission model.
+
+Identify any unclear business rules that require configuration instead of making assumptions.
+
+**PHASE 3 – IMPLEMENT**
+
+Implement the new module independently.
+
+Prioritize:
+
+1. Employee integration.
+2. Attendance symbol dictionary.
+3. Monthly attendance table.
+4. Excel-style bulk paste.
+5. Unknown-symbol validation and replacement.
+6. Automatic attendance calculations.
+7. Annual leave management.
+8. Excel import/export.
+9. Reports.
+10. Audit logs and permissions.
+
+**PHASE 4 – TEST**
+
+Perform all required tests.
+
+Fix any defects before deployment.
+
+**PHASE 5 – FINAL VERIFICATION**
+
+Verify that:
+
+- All existing application functionality remains intact.
+- No existing employee data has been lost or modified.
+- All new data is persistent.
+- Excel bulk paste works correctly.
+- Unknown symbols are handled safely.
+- Annual leave calculations are accurate.
+- The module works across different browsers and computers.
+- The interface is professional and easy to use.
+
+---
+
+# 16. FINAL NON-NEGOTIABLE INSTRUCTIONS
+
+1. Preserve 100% of the existing application's working business logic and functionality.
+2. Do not rebuild or redesign unrelated modules.
+3. Do not delete or overwrite existing data.
+4. Do not create duplicate employee directories.
+5. Do not silently replace invalid attendance symbols.
+6. Do not allow incorrect attendance symbols to enter official records.
+7. Preserve Excel-like bulk copy-and-paste functionality.
+8. Ensure all attendance and annual leave data is stored persistently.
+9. Make all calculation rules configurable.
+10. Ensure all calculations are transparent and auditable.
+11. Keep the user interface professional, consistent, and appropriate for a hospital HIS system.
+
+**IMPORTANT EXECUTION RULE:**
+
+If the existing application is already operational, make changes incrementally and safely.
+
+Do not perform large-scale refactoring.
+
+Do not replace working components simply because a new implementation seems more convenient.
+
+Every new feature must be isolated as much as possible and must be compatible with the existing application.
+
+The final result must be a professional, reliable, user-friendly attendance and annual leave management module that integrates seamlessly into the existing HIS application.

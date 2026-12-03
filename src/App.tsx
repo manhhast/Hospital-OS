@@ -27,6 +27,8 @@ import { MeetingManagementView } from './components/meetings/MeetingManagementVi
 import { ReportsAnalyticsView } from './components/reports/ReportsAnalyticsView';
 import { SyncHistoryView } from './components/reports/SyncHistoryView';
 import { AIEcosystemView } from './components/ai/AIEcosystemView';
+import { AttendanceHubView, ATTENDANCE_MODULE_IDS } from './components/attendance/AttendanceHubView';
+import type { AttendanceModuleId } from './types/attendance';
 import { AuthModal } from './components/auth/AuthModal';
 import { LoginScreen } from './components/auth/LoginScreen';
 import { QuickLockScreen } from './components/auth/QuickLockScreen';
@@ -36,8 +38,12 @@ import { runThreeDaySmartSync } from './services/googleSheetReportService';
 import { scheduleLiveContextSync, syncLiveContextToServer } from './services/aiContextService';
 import { REPORT_ARCHIVE_UPDATED_EVENT } from './services/reportArchiveService';
 import { resolveEffectiveUserAccess } from './utils/rbac';
+import {
+  clearHttpRateLimit,
+  isRateLimitCooldownActive,
+  markHttpRateLimited
+} from './utils/networkRateLimit';
 import { ToastMessage, TaskItem, DocumentItem, NotificationLog, User } from './types/hospital';
-import hospitalTopBanner from './assets/images/hospital_top_banner_1795186653657.jpg';
 
 const ADMIN_ONLY_MODULES: string[] = CONFIG_MODULE_IDS;
 
@@ -160,7 +166,6 @@ export default function App() {
   const [isBrowserOnline, setIsBrowserOnline] = useState<boolean>(() =>
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
-  const [topBannerFailed, setTopBannerFailed] = useState(false);
   const lastConflictIdRef = useRef<number>(0);
 
   // Storage & PostgreSQL server sync lifecycle
@@ -245,9 +250,16 @@ export default function App() {
   useEffect(() => {
     if (!isAuthenticated) return;
     let lastHeartbeatAtMs = 0;
+    let lastBridgeCheckAtMs = 0;
 
-    const verifyAndResyncBridge = async () => {
+    const verifyAndResyncBridge = async (force = false) => {
       if (!storageService.isAuthenticated() || !postgresSyncService.isAuthenticatedSession()) return;
+      if (document.visibilityState !== 'visible') return;
+      if (isRateLimitCooldownActive()) return;
+      const now = Date.now();
+      if (!force && now - lastBridgeCheckAtMs < 20000) return;
+      lastBridgeCheckAtMs = now;
+
       const settings = storageService.getSettings();
       const hasToken =
         (settings.telegramBotToken || '').trim().length > 10 ||
@@ -258,7 +270,12 @@ export default function App() {
           headers: postgresSyncService.getAuthHeaders(),
           credentials: 'include'
         });
+        if (res.status === 429) {
+          markHttpRateLimited(res.headers.get('retry-after'));
+          return;
+        }
         if (!res.ok) return;
+        clearHttpRateLimit();
         const json = await res.json();
         const st = json?.data;
         if (!st) return;
@@ -291,16 +308,16 @@ export default function App() {
     };
 
     const startupTimer = window.setTimeout(() => {
-      void verifyAndResyncBridge();
+      void verifyAndResyncBridge(true);
     }, 2000);
 
     const handleFocus = () => {
-      void verifyAndResyncBridge();
+      void verifyAndResyncBridge(false);
     };
     window.addEventListener('focus', handleFocus);
     const intervalId = window.setInterval(() => {
-      void verifyAndResyncBridge();
-    }, 35000);
+      void verifyAndResyncBridge(false);
+    }, 60000);
 
     return () => {
       window.clearTimeout(startupTimer);
@@ -379,6 +396,15 @@ export default function App() {
 
   // Admin / delegated RBAC access guard
   const canOpenAdminModule = (mod: string) => {
+    if (ATTENDANCE_MODULE_IDS.includes(mod as AttendanceModuleId)) {
+      const access = resolveEffectiveUserAccess(
+        currentUser,
+        storageService.getStaffProfiles(),
+        storageService.getDepartments(),
+        storageService.getRooms()
+      );
+      return access.isSystemAdmin || access.permissions.canViewAttendance !== false;
+    }
     if (!ADMIN_ONLY_MODULES.includes(mod)) return true;
     const access = resolveEffectiveUserAccess(
       currentUser,
@@ -650,47 +676,6 @@ export default function App() {
         )}
 
         <main className="flex-1 md:overflow-y-auto p-3 sm:p-3.5 md:p-4 pb-[calc(5.25rem+env(safe-area-inset-bottom))] md:pb-4 custom-scrollbar">
-          {/* Top Enterprise Hospital Banner */}
-          <div className="relative h-24 sm:h-28 rounded-xl overflow-hidden border border-[#DFE7F0] dark:border-slate-700/80 mb-4 bg-gradient-to-r from-[#0B2A4A] via-[#155A9C] to-[#1976D2] shadow-2xs">
-            {!topBannerFailed && (
-              <img
-                src={hospitalTopBanner}
-                alt="Bệnh viện Đa khoa Sông Thương · Khoa Cận Lâm Sàng"
-                referrerPolicy="no-referrer"
-                onError={() => setTopBannerFailed(true)}
-                className="absolute inset-0 w-full h-full object-cover object-center"
-              />
-            )}
-            <div className="absolute inset-0 bg-gradient-to-r from-[#0B2A4A]/92 via-[#155A9C]/80 to-[#0F355B]/45 dark:from-[#09101E]/95 dark:via-[#0F2442]/85 dark:to-[#09101E]/60" />
-            <div className="relative z-10 h-full px-4 sm:px-6 flex items-center justify-between gap-4">
-              <div className="min-w-0 space-y-0.5">
-                <p className="text-[11px] font-semibold uppercase tracking-wider text-sky-200 truncate">
-                  Bệnh viện Đa khoa Sông Thương · Khoa Cận Lâm Sàng
-                </p>
-                <h2 className="text-base sm:text-lg font-bold text-white tracking-tight truncate">
-                  Hệ thống Quản trị &amp; Điều hành Cận Lâm Sàng (HIS)
-                </h2>
-                <p className="text-xs text-sky-100/95 hidden sm:block truncate">
-                  Chuẩn hóa quy trình ISO 15189:2022 · Quản lý thiết bị, nhân sự, lịch trực &amp; đồng bộ số liệu trực tuyến
-                </p>
-              </div>
-              <div className="hidden md:flex flex-col items-end text-right shrink-0 text-white">
-                <span className="text-xs font-bold tabular-nums">
-                  {new Date().toLocaleDateString('vi-VN', {
-                    weekday: 'long',
-                    day: '2-digit',
-                    month: '2-digit',
-                    year: 'numeric',
-                    timeZone: 'Asia/Ho_Chi_Minh'
-                  })}
-                </span>
-                <span className="text-[11px] text-sky-200 truncate max-w-[220px]">
-                  Cán bộ: {currentUser.name}
-                </span>
-              </div>
-            </div>
-          </div>
-
           <ErrorBoundary fallbackTitle="Không thể hiển thị phân hệ này">
           {activeModule === 'dashboard' && (
             <DashboardView
@@ -783,6 +768,14 @@ export default function App() {
 
           {activeModule === 'discussion' && (
             <DiscussionView />
+          )}
+
+          {ATTENDANCE_MODULE_IDS.includes(activeModule as AttendanceModuleId) && (
+            <AttendanceHubView
+              activeModule={activeModule as AttendanceModuleId}
+              onSelectModule={setActiveModule}
+              onShowToast={showToast}
+            />
           )}
 
           {CONFIG_MODULE_IDS.includes(activeModule as ConfigModuleId) && (

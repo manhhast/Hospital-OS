@@ -1,4 +1,4 @@
-import { StaffProfile, User } from '../types/hospital';
+import { EmploymentStatus, StaffProfile, User } from '../types/hospital';
 
 const normalizeText = (value?: string | null): string =>
   (value || '')
@@ -150,3 +150,75 @@ export const filterActiveStaffDisplayName = (
   if (!trimmed) return '';
   return isStaffNameInactive(trimmed, inactiveNames) ? '' : trimmed;
 };
+
+export const SUGGESTED_CLS_DEGREES: readonly string[] = [
+  'Cử nhân Kỹ thuật Y học',
+  'Cử nhân Xét nghiệm Y học',
+  'Cử nhân Kỹ thuật Hình ảnh Y học',
+  'Cử nhân Điều dưỡng',
+  'Cao đẳng Kỹ thuật Y học',
+  'Bác sĩ Đa khoa',
+  'Bác sĩ CKI Chẩn đoán Hình ảnh',
+  'Thạc sĩ Y Khoa',
+  'Tiến sĩ Y Khoa',
+];
+
+/**
+ * Trims, deduplicates (case-insensitive), and optionally appends a pending draft degree entry.
+ */
+export const normalizeDegreeList = (
+  degrees: Array<string | null | undefined> = [],
+  pendingDraft?: string | null
+): string[] => {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  const candidates = pendingDraft ? [...degrees, pendingDraft] : degrees;
+  for (const raw of candidates) {
+    const clean = (raw || '').trim().replace(/\s+/g, ' ');
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(clean);
+  }
+  return result;
+};
+
+export const EMPLOYMENT_STATUS_OPTIONS: ReadonlyArray<{
+  value: EmploymentStatus;
+  label: string;
+  editLabel: string;
+}> = [
+  { value: 'Đang làm việc', label: 'Đang làm việc', editLabel: '🟢 Đang làm việc bình thường' },
+  { value: 'Đang thử việc', label: 'Đang thử việc', editLabel: '🔵 Đang trong thời gian thử việc' },
+  { value: 'Part-time', label: 'Part-time (Bán thời gian)', editLabel: '🟡 Làm việc Part-time (Bán thời gian)' },
+  { value: 'Nghỉ không lương', label: 'Nghỉ không lương', editLabel: '🟠 Tạm nghỉ không hưởng lương' },
+  { value: 'Nghỉ thai sản', label: 'Nghỉ thai sản', editLabel: '🟣 Chế độ nghỉ thai sản' },
+  { value: 'Đã nghỉ việc', label: 'Đã nghỉ việc', editLabel: '⚪ Đã kết thúc hợp đồng / Nghỉ việc' },
+];
+
+export const normalizeEmploymentStatus = (rawStatus?: string | null): EmploymentStatus => {
+  const norm = normalizeText(rawStatus);
+  if (!norm) return 'Đang làm việc';
+  if (norm.includes('thu viec')) return 'Đang thử việc';
+  if (
+    norm.includes('part-time') ||
+    norm.includes('part time') ||
+    norm.includes('parttime') ||
+    norm.includes('ban thoi gian')
+  ) {
+    return 'Part-time';
+  }
+  if (norm.includes('thai san')) return 'Nghỉ thai sản';
+  if (norm.includes('khong luong') || norm.includes('khong huong luong')) return 'Nghỉ không lương';
+  if (
+    norm.includes('nghi viec') ||
+    norm.includes('ket thuc hop dong') ||
+    norm.includes('thoi viec') ||
+    norm.includes('nghi huu')
+  ) {
+    return 'Đã nghỉ việc';
+  }
+  return 'Đang làm việc';
+};
+
