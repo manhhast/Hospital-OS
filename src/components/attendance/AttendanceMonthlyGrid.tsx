@@ -1,6 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
   Check,
   CheckCircle2,
   ChevronLeft,
@@ -10,6 +13,7 @@ import {
   Download,
   Eraser,
   FileSpreadsheet,
+  GripVertical,
   Loader2,
   Lock,
   Printer,
@@ -20,6 +24,7 @@ import {
   Undo2,
   Unlock,
   Upload,
+  X,
 } from 'lucide-react';
 import type { StaffProfile } from '../../types/hospital';
 import type {
@@ -56,6 +61,12 @@ import {
   parseMonthlyAttendanceExcelFile,
   type MonthlyAttendanceImportPreview,
 } from '../../utils/attendanceExcel';
+import {
+  applyAttendanceStaffOrder,
+  moveStaffOrderItem,
+  reorderStaffOrderIds,
+  sortStaffIdsByPreset,
+} from '../../utils/attendanceStaffOrder';
 import { AttendanceUnknownSymbolModal } from './AttendanceUnknownSymbolModal';
 import { AttendancePasteModal } from './AttendancePasteModal';
 import { AttendanceCopyRangeModal } from './AttendanceCopyRangeModal';
@@ -65,6 +76,7 @@ interface AttendanceMonthlyGridProps {
   month: number;
   onChangePeriod: (year: number, month: number) => void;
   staffList: StaffProfile[];
+  defaultStaffOrderIds?: string[];
   cells: AttendanceRecordCell[];
   symbols: AttendanceSymbolRule[];
   settings: AttendanceSettingsConfig;
@@ -82,6 +94,7 @@ interface AttendanceMonthlyGridProps {
       skippedCount: number;
     };
   }) => Promise<void>;
+  onSaveStaffOrder?: (reorderedVisibleIds: string[], resetToDefault?: boolean) => Promise<void>;
   onUpdatePeriodMeta: (patch: {
     status?: 'open' | 'locked';
     signers?: Partial<AttendancePeriodMeta['signers']>;
@@ -111,12 +124,14 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
   month,
   onChangePeriod,
   staffList,
+  defaultStaffOrderIds,
   cells,
   symbols,
   settings,
   periodMeta,
   permissions,
   onSaveBatch,
+  onSaveStaffOrder,
   onUpdatePeriodMeta,
   onReloadMonth,
   onShowToast,
@@ -143,6 +158,14 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
   const [editingCell, setEditingCell] = useState<CellCoord | null>(null);
   const [editingText, setEditingText] = useState('');
   const [hoveredSummaryUserId, setHoveredSummaryUserId] = useState<string | null>(null);
+
+  // Employee Row Reorder Mode (strictly locked unless Sort Mode is active)
+  const [isReorderingStaff, setIsReorderingStaff] = useState(false);
+  const [draftStaffOrderIds, setDraftStaffOrderIds] = useState<string[] | null>(null);
+  const [draggingStaffId, setDraggingStaffId] = useState<string | null>(null);
+  const [dragOverStaffId, setDragOverStaffId] = useState<string | null>(null);
+  const [isSavingStaffOrder, setIsSavingStaffOrder] = useState(false);
+  const [pendingResetDefaultOrder, setPendingResetDefaultOrder] = useState(false);
 
   // Modals
   const [isPasteModalOpen, setIsPasteModalOpen] = useState(false);
@@ -171,6 +194,11 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
     setEditingCell(null);
     setSaveState('idle');
     setConflictMessage('');
+    setIsReorderingStaff(false);
+    setDraftStaffOrderIds(null);
+    setDraggingStaffId(null);
+    setDragOverStaffId(null);
+    setPendingResetDefaultOrder(false);
   }, [year, month, daysInMonth]);
 
   useEffect(() => {
@@ -215,6 +243,13 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
       );
     });
   }, [staffList, departmentFilter, searchQuery]);
+
+  const displayedStaff = useMemo(() => {
+    if (!isReorderingStaff || !draftStaffOrderIds || draftStaffOrderIds.length === 0) {
+      return filteredStaff;
+    }
+    return applyAttendanceStaffOrder(filteredStaff, draftStaffOrderIds);
+  }, [filteredStaff, isReorderingStaff, draftStaffOrderIds]);
 
   // Saved + Draft merged cell map
   const serverCellMap = useMemo(() => {
@@ -306,8 +341,102 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
   }, [filteredStaff, employeeSummaries]);
 
   const isLocked = periodMeta.status === 'locked';
-  const canEdit = permissions.canEditAttendance && !isLocked;
+  const canReorderStaff = Boolean(
+    onSaveStaffOrder &&
+      (permissions.canEditAttendance || permissions.canConfigureAttendanceRules) &&
+      filteredStaff.length > 1
+  );
+  const canEdit = permissions.canEditAttendance && !isLocked && !isReorderingStaff;
   const draftCount = Object.keys(draftEdits).length;
+
+  const handleStartReorderStaff = () => {
+    if (!canReorderStaff) return;
+    setAnchorCell(null);
+    setFocusCell(null);
+    setEditingCell(null);
+    setIsDraggingSelection(false);
+    setDraftStaffOrderIds(filteredStaff.map((s) => s.userId));
+    setPendingResetDefaultOrder(false);
+    setDraggingStaffId(null);
+    setDragOverStaffId(null);
+    setIsReorderingStaff(true);
+  };
+
+  const handleCancelReorderStaff = () => {
+    setIsReorderingStaff(false);
+    setDraftStaffOrderIds(null);
+    setDraggingStaffId(null);
+    setDragOverStaffId(null);
+    setPendingResetDefaultOrder(false);
+  };
+
+  const handleMoveStaffRow = (userId: string, direction: 'up' | 'down') => {
+    if (!isReorderingStaff) return;
+    setPendingResetDefaultOrder(false);
+    setDraftStaffOrderIds((prev) => {
+      const base = prev && prev.length > 0 ? prev : displayedStaff.map((s) => s.userId);
+      return moveStaffOrderItem(base, userId, direction);
+    });
+  };
+
+  const handleDropStaffRow = (targetUserId: string) => {
+    if (!isReorderingStaff || !draggingStaffId || draggingStaffId === targetUserId) {
+      setDraggingStaffId(null);
+      setDragOverStaffId(null);
+      return;
+    }
+    const sourceId = draggingStaffId;
+    setPendingResetDefaultOrder(false);
+    setDraftStaffOrderIds((prev) => {
+      const base = prev && prev.length > 0 ? prev : displayedStaff.map((s) => s.userId);
+      return reorderStaffOrderIds(base, sourceId, targetUserId);
+    });
+    setDraggingStaffId(null);
+    setDragOverStaffId(null);
+  };
+
+  const handleApplyPresetStaffOrder = (preset: 'room_name' | 'name' | 'default') => {
+    if (!isReorderingStaff) return;
+    if (preset === 'default') {
+      const isShowingFullList = !searchQuery.trim() && departmentFilter === 'ALL';
+      const defaultOrdered =
+        defaultStaffOrderIds && defaultStaffOrderIds.length > 0
+          ? applyAttendanceStaffOrder(filteredStaff, defaultStaffOrderIds).map((s) => s.userId)
+          : filteredStaff.map((s) => s.userId);
+      setDraftStaffOrderIds(defaultOrdered);
+      setPendingResetDefaultOrder(isShowingFullList);
+      return;
+    }
+    setPendingResetDefaultOrder(false);
+    setDraftStaffOrderIds(sortStaffIdsByPreset(filteredStaff, preset, defaultStaffOrderIds));
+  };
+
+  const handleSaveReorderStaff = async () => {
+    if (!onSaveStaffOrder || isSavingStaffOrder) return;
+    const orderedVisibleIds = displayedStaff.map((s) => s.userId);
+    setIsSavingStaffOrder(true);
+    try {
+      await onSaveStaffOrder(orderedVisibleIds, pendingResetDefaultOrder);
+      setIsReorderingStaff(false);
+      setDraftStaffOrderIds(null);
+      setDraggingStaffId(null);
+      setDragOverStaffId(null);
+      setPendingResetDefaultOrder(false);
+      onShowToast(
+        'Đã lưu thứ tự nhân viên',
+        'Bảng chấm công, sao chép/dán Excel và xuất tệp sẽ áp dụng đúng thứ tự này.',
+        'success'
+      );
+    } catch (err: any) {
+      onShowToast(
+        'Không thể lưu thứ tự',
+        err?.message || 'Đã xảy ra lỗi khi lưu thứ tự nhân viên.',
+        'error'
+      );
+    } finally {
+      setIsSavingStaffOrder(false);
+    }
+  };
 
   const selectedBounds = useMemo(() => {
     if (!anchorCell) return null;
@@ -1214,16 +1343,18 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
               <input
                 type="text"
                 value={searchQuery}
+                disabled={isReorderingStaff}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder="Tìm họ tên, mã NV, phòng..."
-                className="w-full pl-8 pr-3 py-1.5 rounded-lg border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-900 text-xs focus:outline-none focus:ring-2 focus:ring-[#1976D2]"
+                className="w-full pl-8 pr-3 py-1.5 rounded-lg border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-900 text-xs focus:outline-none focus:ring-2 focus:ring-[#1976D2] disabled:opacity-50"
               />
             </div>
 
             <select
               value={departmentFilter}
+              disabled={isReorderingStaff}
               onChange={(e) => setDepartmentFilter(e.target.value)}
-              className="px-2.5 py-1.5 rounded-lg border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-medium focus:outline-none focus:ring-2 focus:ring-[#1976D2]"
+              className="px-2.5 py-1.5 rounded-lg border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-medium focus:outline-none focus:ring-2 focus:ring-[#1976D2] disabled:opacity-50"
             >
               <option value="ALL">Tất cả phòng / bộ phận</option>
               {departmentOptions.map((dept) => (
@@ -1232,6 +1363,18 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
                 </option>
               ))}
             </select>
+
+            {canReorderStaff && !isReorderingStaff && (
+              <button
+                type="button"
+                onClick={handleStartReorderStaff}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-[#1976D2]/35 dark:border-sky-700 bg-[#EAF4FF] dark:bg-sky-950/50 text-[#155A9C] dark:text-sky-200 text-xs font-semibold hover:bg-sky-100 dark:hover:bg-sky-900/60 cursor-pointer transition-colors"
+                title="Bật chế độ sắp xếp thứ tự nhân viên và lưu lại"
+              >
+                <ArrowUpDown className="w-3.5 h-3.5" />
+                <span>Sắp xếp NV</span>
+              </button>
+            )}
           </div>
 
           {/* Excel Actions */}
@@ -1354,8 +1497,75 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
           </div>
         </div>
 
+        {/* Staff Reordering Mode Bar (Only shown after user clicks "Sắp xếp NV") */}
+        {isReorderingStaff && (
+          <div className="flex flex-wrap items-center justify-between gap-2.5 pt-2 border-t border-sky-200 dark:border-sky-800/70 bg-sky-50/70 dark:bg-sky-950/30 -mx-3 px-3 pb-1 rounded-b-lg">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span className="inline-flex items-center gap-1.5 font-bold text-[#0F355B] dark:text-sky-200">
+                <ArrowUpDown className="w-3.5 h-3.5 text-[#1976D2]" />
+                Chế độ sắp xếp thứ tự nhân viên
+              </span>
+              <span className="text-[11px] text-[#718096] dark:text-slate-300">
+                Kéo thả dòng hoặc dùng nút ↑ ↓ để đổi vị trí, sau đó nhấn Lưu thứ tự.
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              <div className="inline-flex items-center gap-1 mr-1">
+                <button
+                  type="button"
+                  onClick={() => handleApplyPresetStaffOrder('room_name')}
+                  className="px-2 py-1 rounded-md border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-[11px] font-medium text-slate-700 dark:text-slate-200 cursor-pointer"
+                  title="Gom nhân viên theo phòng/bộ phận"
+                >
+                  Theo phòng
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleApplyPresetStaffOrder('name')}
+                  className="px-2 py-1 rounded-md border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-[11px] font-medium text-slate-700 dark:text-slate-200 cursor-pointer"
+                  title="Sắp xếp theo tên tiếng Việt A-Z"
+                >
+                  Tên A-Z
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleApplyPresetStaffOrder('default')}
+                  className="px-2 py-1 rounded-md border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-[11px] font-medium text-slate-700 dark:text-slate-200 cursor-pointer"
+                  title="Khôi phục theo thứ tự danh bạ mặc định"
+                >
+                  Mặc định
+                </button>
+              </div>
+
+              <button
+                type="button"
+                disabled={isSavingStaffOrder}
+                onClick={handleCancelReorderStaff}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700 cursor-pointer disabled:opacity-50"
+              >
+                <X className="w-3.5 h-3.5" />
+                <span>Hủy</span>
+              </button>
+              <button
+                type="button"
+                disabled={isSavingStaffOrder}
+                onClick={() => void handleSaveReorderStaff()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#1976D2] hover:bg-[#155A9C] text-white text-xs font-bold cursor-pointer disabled:opacity-60 shadow-2xs"
+              >
+                {isSavingStaffOrder ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Save className="w-3.5 h-3.5" />
+                )}
+                <span>{isSavingStaffOrder ? 'Đang lưu...' : 'Lưu thứ tự'}</span>
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Formula Bar / Active Cell Helper */}
-        {anchorCell && (
+        {anchorCell && !isReorderingStaff && (
           <div className="hidden md:flex items-center justify-between gap-3 pt-2 border-t border-[#DFE7F0] dark:border-slate-700/60 text-[11px]">
             <div className="flex items-center gap-2 min-w-0">
               <span className="font-semibold text-[#155A9C] dark:text-sky-300 shrink-0">
@@ -1438,19 +1648,27 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
               <tr>
                 <th
                   rowSpan={2}
-                  className="sticky left-0 z-40 w-[40px] min-w-[40px] border-t border-r border-b border-[#94A3B8] border-b-[#64748B] dark:border-slate-600 dark:border-b-slate-500 bg-[#F1F5F9] dark:bg-slate-900 px-1 py-1.5 font-bold text-center"
+                  className={`sticky left-0 z-40 ${
+                    isReorderingStaff ? 'w-[56px] min-w-[56px]' : 'w-[40px] min-w-[40px]'
+                  } border-t border-r border-b border-[#94A3B8] border-b-[#64748B] dark:border-slate-600 dark:border-b-slate-500 bg-[#F1F5F9] dark:bg-slate-900 px-1 py-1.5 font-bold text-center`}
                 >
                   STT
                 </th>
                 <th
                   rowSpan={2}
-                  className="sticky left-[40px] z-40 w-[165px] min-w-[165px] border-t border-r border-b border-[#94A3B8] border-b-[#64748B] dark:border-slate-600 dark:border-b-slate-500 bg-[#F1F5F9] dark:bg-slate-900 px-2 py-1.5 font-bold text-left"
+                  className={`sticky ${
+                    isReorderingStaff
+                      ? 'left-[56px] w-[224px] min-w-[224px]'
+                      : 'left-[40px] w-[165px] min-w-[165px]'
+                  } z-40 border-t border-r border-b border-[#94A3B8] border-b-[#64748B] dark:border-slate-600 dark:border-b-slate-500 bg-[#F1F5F9] dark:bg-slate-900 px-2 py-1.5 font-bold text-left`}
                 >
                   Họ và tên
                 </th>
                 <th
                   rowSpan={2}
-                  className="sticky left-[205px] z-40 w-[64px] min-w-[64px] border-t border-r-2 border-b border-[#94A3B8] border-r-[#64748B] border-b-[#64748B] dark:border-slate-600 dark:border-r-slate-500 dark:border-b-slate-500 bg-[#F1F5F9] dark:bg-slate-900 px-1.5 py-1.5 font-bold text-center shadow-[2px_0_4px_-2px_rgba(15,23,42,0.12)]"
+                  className={`sticky ${
+                    isReorderingStaff ? 'left-[280px]' : 'left-[205px]'
+                  } z-40 w-[64px] min-w-[64px] border-t border-r-2 border-b border-[#94A3B8] border-r-[#64748B] border-b-[#64748B] dark:border-slate-600 dark:border-r-slate-500 dark:border-b-slate-500 bg-[#F1F5F9] dark:bg-slate-900 px-1.5 py-1.5 font-bold text-center shadow-[2px_0_4px_-2px_rgba(15,23,42,0.12)]`}
                 >
                   Phòng
                 </th>
@@ -1532,22 +1750,114 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
             </thead>
 
             <tbody>
-              {filteredStaff.map((emp, rowIdx) => {
+              {displayedStaff.map((emp, rowIdx) => {
                 const sum = employeeSummaries.get(emp.userId);
+                const isBeingDragged = isReorderingStaff && draggingStaffId === emp.userId;
+                const isDropTarget =
+                  isReorderingStaff && dragOverStaffId === emp.userId && draggingStaffId !== emp.userId;
                 return (
                   <tr
                     key={emp.userId}
-                    className="group hover:bg-sky-50/30 dark:hover:bg-slate-800/30"
+                    draggable={isReorderingStaff}
+                    onDragStart={(e) => {
+                      if (!isReorderingStaff) {
+                        e.preventDefault();
+                        return;
+                      }
+                      setDraggingStaffId(emp.userId);
+                      e.dataTransfer.effectAllowed = 'move';
+                      e.dataTransfer.setData('text/plain', emp.userId);
+                    }}
+                    onDragOver={(e) => {
+                      if (!isReorderingStaff) return;
+                      e.preventDefault();
+                      if (dragOverStaffId !== emp.userId) {
+                        setDragOverStaffId(emp.userId);
+                      }
+                    }}
+                    onDrop={(e) => {
+                      if (!isReorderingStaff) return;
+                      e.preventDefault();
+                      handleDropStaffRow(emp.userId);
+                    }}
+                    onDragEnd={() => {
+                      setDraggingStaffId(null);
+                      setDragOverStaffId(null);
+                    }}
+                    className={`group transition-colors ${
+                      isReorderingStaff
+                        ? isBeingDragged
+                          ? 'opacity-50 bg-sky-100/70 dark:bg-sky-900/40'
+                          : isDropTarget
+                            ? 'bg-sky-100 dark:bg-sky-900/50 ring-2 ring-inset ring-[#1976D2]'
+                            : 'hover:bg-sky-50/60 dark:hover:bg-slate-800/50 cursor-grab active:cursor-grabbing'
+                        : 'hover:bg-sky-50/30 dark:hover:bg-slate-800/30'
+                    }`}
                   >
-                    <td className="sticky left-0 z-20 w-[40px] min-w-[40px] border-r border-b border-[#94A3B8] dark:border-slate-600 bg-white dark:bg-[#162033] px-1 py-1 text-center tabular-nums text-slate-500">
-                      {rowIdx + 1}
+                    <td
+                      className={`sticky left-0 z-20 ${
+                        isReorderingStaff ? 'w-[56px] min-w-[56px]' : 'w-[40px] min-w-[40px]'
+                      } border-r border-b border-[#94A3B8] dark:border-slate-600 ${
+                        isDropTarget ? 'bg-sky-100 dark:bg-sky-900/70' : 'bg-white dark:bg-[#162033]'
+                      } px-1 py-1 text-center tabular-nums text-slate-500`}
+                    >
+                      {isReorderingStaff ? (
+                        <span className="inline-flex items-center justify-center gap-0.5 text-[#155A9C] dark:text-sky-300 font-semibold">
+                          <GripVertical className="w-3.5 h-3.5 opacity-80 shrink-0" />
+                          <span>{rowIdx + 1}</span>
+                        </span>
+                      ) : (
+                        rowIdx + 1
+                      )}
                     </td>
-                    <td className="sticky left-[40px] z-20 w-[165px] min-w-[165px] border-r border-b border-[#94A3B8] dark:border-slate-600 bg-white dark:bg-[#162033] px-2 py-1 font-medium text-slate-900 dark:text-slate-100 truncate">
-                      {emp.fullName}
+                    <td
+                      className={`sticky ${
+                        isReorderingStaff
+                          ? 'left-[56px] w-[224px] min-w-[224px]'
+                          : 'left-[40px] w-[165px] min-w-[165px]'
+                      } z-20 border-r border-b border-[#94A3B8] dark:border-slate-600 ${
+                        isDropTarget ? 'bg-sky-100 dark:bg-sky-900/70' : 'bg-white dark:bg-[#162033]'
+                      } px-2 py-1 font-medium text-slate-900 dark:text-slate-100`}
+                    >
+                      <div className="flex items-center justify-between gap-1.5 min-w-0">
+                        <span className="truncate">{emp.fullName}</span>
+                        {isReorderingStaff && (
+                          <div className="inline-flex items-center gap-0.5 shrink-0">
+                            <button
+                              type="button"
+                              disabled={rowIdx === 0}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleMoveStaffRow(emp.userId, 'up');
+                              }}
+                              className="p-0.5 rounded border border-[#DFE7F0] dark:border-slate-600 bg-slate-50 dark:bg-slate-800 hover:bg-[#EAF4FF] hover:text-[#1976D2] disabled:opacity-30 cursor-pointer"
+                              title="Chuyển lên trên 1 hàng"
+                            >
+                              <ArrowUp className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={rowIdx === displayedStaff.length - 1}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleMoveStaffRow(emp.userId, 'down');
+                              }}
+                              className="p-0.5 rounded border border-[#DFE7F0] dark:border-slate-600 bg-slate-50 dark:bg-slate-800 hover:bg-[#EAF4FF] hover:text-[#1976D2] disabled:opacity-30 cursor-pointer"
+                              title="Chuyển xuống dưới 1 hàng"
+                            >
+                              <ArrowDown className="w-3 h-3" />
+                            </button>
+                          </div>
+                        )}
+                      </div>
                     </td>
                     <td
                       title={emp.room || emp.departmentSection || ''}
-                      className="sticky left-[205px] z-20 w-[64px] min-w-[64px] border-r-2 border-b border-[#94A3B8] border-r-[#64748B] dark:border-slate-600 dark:border-r-slate-500 bg-white dark:bg-[#162033] px-1.5 py-1 text-center font-medium text-slate-600 dark:text-slate-300 truncate shadow-[2px_0_4px_-2px_rgba(15,23,42,0.12)]"
+                      className={`sticky ${
+                        isReorderingStaff ? 'left-[280px]' : 'left-[205px]'
+                      } z-20 w-[64px] min-w-[64px] border-r-2 border-b border-[#94A3B8] border-r-[#64748B] dark:border-slate-600 dark:border-r-slate-500 ${
+                        isDropTarget ? 'bg-sky-100 dark:bg-sky-900/70' : 'bg-white dark:bg-[#162033]'
+                      } px-1.5 py-1 text-center font-medium text-slate-600 dark:text-slate-300 truncate shadow-[2px_0_4px_-2px_rgba(15,23,42,0.12)]`}
                     >
                       {formatAttendanceRoomAbbreviation(emp.room || emp.departmentSection)}
                     </td>
@@ -1586,7 +1896,7 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
                         <td
                           key={coordKey}
                           onMouseDown={(e) => {
-                            if (isEditing) return;
+                            if (isReorderingStaff || isEditing) return;
                             if (e.shiftKey && anchorCell) {
                               setFocusCell({ rowIdx, day });
                             } else {
@@ -1597,12 +1907,12 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
                             gridContainerRef.current?.focus();
                           }}
                           onMouseEnter={() => {
-                            if (isDraggingSelection) {
+                            if (!isReorderingStaff && isDraggingSelection) {
                               setFocusCell({ rowIdx, day });
                             }
                           }}
                           onDoubleClick={() => {
-                            if (!canEdit) return;
+                            if (isReorderingStaff || !canEdit) return;
                             setEditingCell({ rowIdx, day });
                             setEditingText(cell?.symbolCode || '');
                           }}
@@ -1623,7 +1933,7 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
                               : ''
                           } ${isAnchor ? 'ring-2 ring-inset ring-[#155A9C] dark:ring-sky-400' : ''} ${
                             isDraft ? 'underline decoration-amber-500 decoration-2' : ''
-                          } cursor-cell`}
+                          } ${isReorderingStaff ? 'opacity-75 cursor-grab' : 'cursor-cell'}`}
                         >
                           {isEditing ? (
                             <div className="relative w-full h-full">
@@ -1859,7 +2169,7 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
           </div>
         </div>
 
-        {filteredStaff.map((emp) => {
+        {displayedStaff.map((emp, mobIdx) => {
           const cell = mergedCellMap.get(`${emp.userId}:${mobileDay}`);
           const sum = employeeSummaries.get(emp.userId);
           const rule = cell?.symbolCode
@@ -1873,7 +2183,7 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
               <div className="flex items-start justify-between gap-2">
                 <div className="min-w-0">
                   <div className="text-sm font-bold text-[#0F355B] dark:text-white truncate">
-                    {emp.fullName}
+                    {isReorderingStaff ? `${mobIdx + 1}. ` : ''}{emp.fullName}
                   </div>
                   <div className="text-xs text-[#718096] dark:text-slate-400">
                     {emp.room || emp.departmentSection} · Công tháng:{' '}
@@ -1884,18 +2194,41 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
                     <strong className="tabular-nums">{sum?.annualLeaveDays.toFixed(1) || '0.0'}</strong>
                   </div>
                 </div>
-                <span
-                  className={`px-2 py-1 rounded-md border text-xs font-mono font-bold text-center leading-tight whitespace-pre-line shrink-0 ${
-                    rule
-                      ? getSymbolBadgeStyle(rule.colorToken)
-                      : 'bg-slate-50 text-slate-400 border-slate-200 dark:bg-slate-800 dark:border-slate-700'
-                  }`}
-                >
-                  {cell?.symbolCode ? formatAttendanceSymbolTwoLine(cell.symbolCode) : 'Trống'}
-                </span>
+                {isReorderingStaff ? (
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      disabled={mobIdx === 0}
+                      onClick={() => handleMoveStaffRow(emp.userId, 'up')}
+                      className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg border border-[#DFE7F0] dark:border-slate-700 bg-slate-50 dark:bg-slate-800 disabled:opacity-30 cursor-pointer"
+                      title="Lên trên"
+                    >
+                      <ArrowUp className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={mobIdx === displayedStaff.length - 1}
+                      onClick={() => handleMoveStaffRow(emp.userId, 'down')}
+                      className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg border border-[#DFE7F0] dark:border-slate-700 bg-slate-50 dark:bg-slate-800 disabled:opacity-30 cursor-pointer"
+                      title="Xuống dưới"
+                    >
+                      <ArrowDown className="w-4 h-4" />
+                    </button>
+                  </div>
+                ) : (
+                  <span
+                    className={`px-2 py-1 rounded-md border text-xs font-mono font-bold text-center leading-tight whitespace-pre-line shrink-0 ${
+                      rule
+                        ? getSymbolBadgeStyle(rule.colorToken)
+                        : 'bg-slate-50 text-slate-400 border-slate-200 dark:bg-slate-800 dark:border-slate-700'
+                    }`}
+                  >
+                    {cell?.symbolCode ? formatAttendanceSymbolTwoLine(cell.symbolCode) : 'Trống'}
+                  </span>
+                )}
               </div>
 
-              {canEdit && (
+              {canEdit && !isReorderingStaff && (
                 <div className="flex items-center gap-1.5 flex-wrap">
                   {['X', 'X/2', 'P', '1/2P', 'O', 'NB', 'CT', 'Ô'].map((code) => (
                     <button

@@ -17,6 +17,10 @@ import {
 import { storageService } from '../../services/storageService';
 import { filterActiveStaffProfiles } from '../../utils/staffStatus';
 import { isStaffInAccessScope, resolveEffectiveUserAccess } from '../../utils/rbac';
+import {
+  applyAttendanceStaffOrder,
+  mergeReorderedSubsetIntoGlobalOrder,
+} from '../../utils/attendanceStaffOrder';
 import { DEFAULT_ATTENDANCE_SETTINGS, DEFAULT_ATTENDANCE_SYMBOLS } from '../../utils/attendanceSymbolsSeed';
 import { AttendanceOverviewTab } from './AttendanceOverviewTab';
 import { AttendanceMonthlyGrid } from './AttendanceMonthlyGrid';
@@ -143,8 +147,8 @@ export const AttendanceHubView: React.FC<AttendanceHubViewProps> = ({
     );
   }, [currentUser, activeStaffDirectory, settings.userPermissionOverrides]);
 
-  // Scope visible staff according to RBAC rules
-  const scopedStaffList = useMemo(() => {
+  // Scope visible staff according to RBAC rules (before custom order)
+  const baseScopedStaffList = useMemo(() => {
     if (effectiveAccess.isDepartmentWide) {
       return activeStaffDirectory;
     }
@@ -162,6 +166,16 @@ export const AttendanceHubView: React.FC<AttendanceHubViewProps> = ({
     );
     return own.length > 0 ? own : activeStaffDirectory;
   }, [activeStaffDirectory, effectiveAccess, currentUser]);
+
+  const scopedStaffList = useMemo(
+    () => applyAttendanceStaffOrder(baseScopedStaffList, settings.staffDisplayOrder),
+    [baseScopedStaffList, settings.staffDisplayOrder]
+  );
+
+  const defaultScopedStaffOrderIds = useMemo(
+    () => baseScopedStaffList.map((s) => s.userId),
+    [baseScopedStaffList]
+  );
 
   const handleSaveBatch = async (payload: {
     mode: 'manual' | 'bulk_paste' | 'excel_import';
@@ -299,6 +313,19 @@ export const AttendanceHubView: React.FC<AttendanceHubViewProps> = ({
     setSettings(saved);
   };
 
+  const handleSaveStaffOrder = async (reorderedVisibleIds: string[], resetToDefault = false) => {
+    const nextGlobalOrder = resetToDefault
+      ? []
+      : mergeReorderedSubsetIntoGlobalOrder(
+          applyAttendanceStaffOrder(activeStaffDirectory, settings.staffDisplayOrder).map(
+            (s) => s.userId
+          ),
+          reorderedVisibleIds
+        );
+    const saved = await attendanceService.saveStaffOrder(nextGlobalOrder);
+    setSettings(saved);
+  };
+
   const handleChangePeriod = (nextYear: number, nextMonth: number) => {
     setYear(nextYear);
     setMonth(nextMonth);
@@ -348,12 +375,14 @@ export const AttendanceHubView: React.FC<AttendanceHubViewProps> = ({
               month={month}
               onChangePeriod={handleChangePeriod}
               staffList={scopedStaffList}
+              defaultStaffOrderIds={defaultScopedStaffOrderIds}
               cells={monthCells}
               symbols={symbols}
               settings={settings}
               periodMeta={periodMeta}
               permissions={effectiveAccess.permissions}
               onSaveBatch={handleSaveBatch}
+              onSaveStaffOrder={handleSaveStaffOrder}
               onUpdatePeriodMeta={handleUpdatePeriodMeta}
               onReloadMonth={() => loadBootstrap(year, month)}
               onShowToast={onShowToast}

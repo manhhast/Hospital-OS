@@ -1,0 +1,110 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import type { StaffProfile } from '../src/types/hospital';
+import {
+  applyAttendanceStaffOrder,
+  mergeReorderedSubsetIntoGlobalOrder,
+  moveStaffOrderItem,
+  reorderStaffOrderIds,
+  sanitizeAttendanceStaffOrder,
+  sortStaffIdsByPreset,
+} from '../src/utils/attendanceStaffOrder';
+
+function makeStaff(userId: string, fullName: string, room: string): StaffProfile {
+  return {
+    userId,
+    fullName,
+    title: 'Nhân viên',
+    role: 'Staff',
+    departmentSection: room,
+    room,
+    specialty: '',
+    experienceYears: 3,
+    degrees: [],
+    certificates: [],
+    totalShiftsThisMonth: 0,
+    leaveBalanceDays: 12,
+    currentStatus: 'Đang làm việc',
+  };
+}
+
+describe('Attendance Staff Order Helpers (attendanceStaffOrder.ts)', () => {
+  it('sanitizes, trims, removes control chars, and deduplicates staff IDs', () => {
+    assert.deepEqual(
+      sanitizeAttendanceStaffOrder([
+        ' NV-01 ',
+        'NV-02\n\t',
+        'NV-01',
+        '',
+        '   ',
+        123,
+        null,
+        'NV-03',
+      ]),
+      ['NV-01', 'NV-02', 'NV-03']
+    );
+    assert.deepEqual(sanitizeAttendanceStaffOrder('not-an-array'), []);
+  });
+
+  it('applies custom order while keeping newly added unlisted staff stably at the bottom', () => {
+    const staffList = [
+      makeStaff('NV-1', 'Nguyễn A', 'XN'),
+      makeStaff('NV-2', 'Trần B', 'NS'),
+      makeStaff('NV-3', 'Lê C', 'XQ'),
+      makeStaff('NV-4', 'Phạm D', 'SA'),
+    ];
+
+    const ordered = applyAttendanceStaffOrder(staffList, ['NV-3', 'NV-1', 'DELETED-NV']);
+    assert.deepEqual(
+      ordered.map((s) => s.userId),
+      ['NV-3', 'NV-1', 'NV-2', 'NV-4']
+    );
+
+    // Empty or single-item edge cases
+    assert.deepEqual(
+      applyAttendanceStaffOrder(staffList, []).map((s) => s.userId),
+      ['NV-1', 'NV-2', 'NV-3', 'NV-4']
+    );
+    assert.equal(applyAttendanceStaffOrder([], ['NV-1']).length, 0);
+  });
+
+  it('moves items up and down safely and respects list boundaries', () => {
+    const start = ['NV-1', 'NV-2', 'NV-3'];
+    assert.deepEqual(moveStaffOrderItem(start, 'NV-1', 'up'), start);
+    assert.deepEqual(moveStaffOrderItem(start, 'NV-3', 'down'), start);
+    assert.deepEqual(moveStaffOrderItem(start, 'NV-2', 'up'), ['NV-2', 'NV-1', 'NV-3']);
+    assert.deepEqual(moveStaffOrderItem(start, 'NV-2', 'down'), ['NV-1', 'NV-3', 'NV-2']);
+    assert.deepEqual(moveStaffOrderItem(start, 'MISSING', 'up'), start);
+  });
+
+  it('reorders items cleanly for drag-and-drop forward and backward moves', () => {
+    const start = ['NV-1', 'NV-2', 'NV-3', 'NV-4'];
+    assert.deepEqual(reorderStaffOrderIds(start, 'NV-4', 'NV-1'), ['NV-4', 'NV-1', 'NV-2', 'NV-3']);
+    assert.deepEqual(reorderStaffOrderIds(start, 'NV-1', 'NV-3'), ['NV-2', 'NV-3', 'NV-1', 'NV-4']);
+    assert.deepEqual(reorderStaffOrderIds(start, 'NV-2', 'NV-2'), start);
+    assert.deepEqual(reorderStaffOrderIds(start, 'MISSING', 'NV-2'), start);
+  });
+
+  it('merges a filtered or scoped subset reorder without disturbing hidden staff positions', () => {
+    // Global order mixes XN (1, 3, 5) and NS (2, 4)
+    const globalOrder = ['NV-1', 'NV-2', 'NV-3', 'NV-4', 'NV-5'];
+    // User filters to XN and reorders [NV-5, NV-1, NV-3]
+    const merged = mergeReorderedSubsetIntoGlobalOrder(globalOrder, ['NV-5', 'NV-1', 'NV-3']);
+    assert.deepEqual(merged, ['NV-5', 'NV-2', 'NV-1', 'NV-4', 'NV-3']);
+  });
+
+  it('sorts by room_name and Vietnamese given name presets cleanly', () => {
+    const staffList = [
+      makeStaff('NV-1', 'Nguyễn Văn Tươi', 'Phòng Xét Nghiệm'),
+      makeStaff('NV-2', 'Hoàng Thị Ánh', 'Phòng Nội Soi'),
+      makeStaff('NV-3', 'Vũ Văn Bình', 'Phòng Xét Nghiệm'),
+      makeStaff('NV-4', 'Lê Minh Dũng', 'Phòng Nội Soi'),
+    ];
+
+    const byRoom = sortStaffIdsByPreset(staffList, 'room_name');
+    assert.deepEqual(byRoom, ['NV-2', 'NV-4', 'NV-3', 'NV-1']);
+
+    const byName = sortStaffIdsByPreset(staffList, 'name');
+    assert.deepEqual(byName, ['NV-2', 'NV-3', 'NV-4', 'NV-1']);
+  });
+});

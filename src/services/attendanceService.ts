@@ -196,6 +196,16 @@ export const attendanceService = {
     return parseJsonOrThrow<AttendanceSettingsConfig>(res);
   },
 
+  async saveStaffOrder(staffOrder: string[]): Promise<AttendanceSettingsConfig> {
+    const res = await fetch('/api/attendance/staff-order', {
+      method: 'PUT',
+      headers: buildAttendanceHeaders(),
+      credentials: 'include',
+      body: JSON.stringify({ staffOrder }),
+    });
+    return parseJsonOrThrow<AttendanceSettingsConfig>(res);
+  },
+
   async fetchAuditLogs(limit = 150): Promise<AttendanceAuditLogItem[]> {
     const res = await fetch(`/api/attendance/audit-logs?limit=${limit}`, {
       method: 'GET',

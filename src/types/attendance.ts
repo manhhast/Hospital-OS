@@ -221,6 +221,7 @@ export interface AttendanceSettingsConfig {
     autoSaveDebounceMs: number;
   };
   userPermissionOverrides: Record<string, UserPermissionOverrides>;
+  staffDisplayOrder?: string[];
   version: number;
   updatedById?: string;
   updatedByName?: string;

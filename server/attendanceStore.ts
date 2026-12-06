@@ -24,6 +24,10 @@ import {
   normalizeAttendanceSymbolKey,
 } from "../src/utils/attendanceEngine";
 import {
+  mergeReorderedSubsetIntoGlobalOrder,
+  sanitizeAttendanceStaffOrder,
+} from "../src/utils/attendanceStaffOrder";
+import {
   DEFAULT_TIER_PERMISSIONS,
   isStaffInAccessScope,
   resolveEffectiveUserAccess,
@@ -105,6 +109,7 @@ function loadFileStore(): AttendanceFileStoreData {
                 ...(parsed.settings.calculationRules || {}),
               },
               userPermissionOverrides: parsed.settings.userPermissionOverrides || {},
+              staffDisplayOrder: sanitizeAttendanceStaffOrder(parsed.settings.staffDisplayOrder),
             }
           : { ...DEFAULT_ATTENDANCE_SETTINGS, updatedAtMs: Date.now() },
       };
@@ -538,6 +543,7 @@ async function loadAttendanceSettingsInternal(pool: Pool | null): Promise<Attend
       ...(row.payload.calculationRules || {}),
     },
     userPermissionOverrides: row.payload.userPermissionOverrides || {},
+    staffDisplayOrder: sanitizeAttendanceStaffOrder(row.payload.staffDisplayOrder),
     version: Number(row.version) || row.payload.version || 1,
     updatedAtMs: Number(row.updated_at_ms) || row.payload.updatedAtMs || Date.now(),
   };
@@ -2469,6 +2475,9 @@ export function registerAttendanceRoutes(app: Express): void {
           incoming.userPermissionOverrides && typeof incoming.userPermissionOverrides === "object"
             ? incoming.userPermissionOverrides
             : currentSettings.userPermissionOverrides,
+        staffDisplayOrder: Array.isArray(incoming.staffDisplayOrder)
+          ? sanitizeAttendanceStaffOrder(incoming.staffDisplayOrder)
+          : sanitizeAttendanceStaffOrder(currentSettings.staffDisplayOrder),
         version: currentSettings.version + 1,
         updatedById: actor.actorId,
         updatedByName: actor.actorName,
@@ -2521,6 +2530,109 @@ export function registerAttendanceRoutes(app: Express): void {
       return res.json({ success: true, data: nextSettings });
     } catch (err) {
       sendRouteError(res, err, "Không thể lưu cấu hình chấm công.");
+    }
+  });
+
+  // 8b. STAFF DISPLAY ORDER UPDATE (Allows authorized timekeepers & managers to save attendance row order)
+  app.put("/api/attendance/staff-order", requireAppAuth, async (req: Request, res: Response) => {
+    try {
+      const pool = getSharedPgPool();
+      const currentSettings = await loadAttendanceSettingsInternal(pool);
+      const actor = await resolveAttendanceActor(req, currentSettings);
+      if (
+        !actor.permissions.canEditAttendance &&
+        !actor.permissions.canConfigureAttendanceRules &&
+        !actor.access.isSystemAdmin
+      ) {
+        return res.status(403).json({
+          success: false,
+          error: "Bạn không có quyền sắp xếp thứ tự nhân viên trên bảng chấm công.",
+        });
+      }
+
+      const rawStaffOrder = (req.body || {}).staffOrder;
+      if (!Array.isArray(rawStaffOrder)) {
+        return res.status(400).json({
+          success: false,
+          error: "Danh sách thứ tự nhân viên không hợp lệ.",
+        });
+      }
+
+      const incomingOrder = sanitizeAttendanceStaffOrder(rawStaffOrder);
+      let finalOrder = incomingOrder;
+      if (
+        !actor.access.isSystemAdmin &&
+        !actor.access.isDepartmentWide &&
+        actor.staffProfiles.length > 0
+      ) {
+        const scopedIds = incomingOrder.filter((uid) => {
+          const staff = actor.staffProfiles.find((s) => s.userId === uid);
+          return !staff || isStaffInAccessScope(actor.access, staff, actor.rooms);
+        });
+        const existingGlobal = sanitizeAttendanceStaffOrder(currentSettings.staffDisplayOrder);
+        const baseline = existingGlobal.length > 0
+          ? existingGlobal
+          : actor.staffProfiles.map((s) => s.userId);
+        finalOrder = mergeReorderedSubsetIntoGlobalOrder(baseline, scopedIds);
+      }
+
+      const nowMs = Date.now();
+      const nowIso = new Date().toISOString();
+      const nextSettings: AttendanceSettingsConfig = {
+        ...currentSettings,
+        staffDisplayOrder: finalOrder,
+        version: currentSettings.version + 1,
+        updatedById: actor.actorId,
+        updatedByName: actor.actorName,
+        updatedAtMs: nowMs,
+      };
+
+      if (!pool) {
+        await runSerializedFileTx((store) => {
+          store.settings = nextSettings;
+          store.auditLogs.unshift({
+            id: `AUD-${crypto.randomUUID().slice(0, 8)}`,
+            createdAt: nowIso,
+            createdAtMs: nowMs,
+            actorId: actor.actorId,
+            actorName: actor.actorName,
+            actionType: "SETTINGS_UPDATE",
+            detail: `Cập nhật thứ tự hiển thị nhân viên trên bảng chấm công (${finalOrder.length} nhân sự)`,
+          });
+        });
+        return res.json({ success: true, data: nextSettings });
+      }
+
+      await ensureAttendancePgSchema(pool);
+      await pool.query(
+        `INSERT INTO his_attendance_settings (settings_key, payload, version, updated_by_id, updated_by_name, updated_at_ms)
+         VALUES ('default', $1::jsonb, $2, $3, $4, $5)
+         ON CONFLICT (settings_key) DO UPDATE SET
+           payload = EXCLUDED.payload,
+           version = EXCLUDED.version,
+           updated_by_id = EXCLUDED.updated_by_id,
+           updated_by_name = EXCLUDED.updated_by_name,
+           updated_at_ms = EXCLUDED.updated_at_ms`,
+        [JSON.stringify(nextSettings), nextSettings.version, actor.actorId, actor.actorName, nowMs]
+      );
+
+      await pool.query(
+        `INSERT INTO his_attendance_audit_logs (
+          id, created_at, created_at_ms, actor_id, actor_name, action_type, detail
+        ) VALUES ($1,$2,$3,$4,$5,'SETTINGS_UPDATE',$6)`,
+        [
+          `AUD-${crypto.randomUUID().slice(0, 8)}`,
+          nowIso,
+          nowMs,
+          actor.actorId,
+          actor.actorName,
+          `Cập nhật thứ tự hiển thị nhân viên trên bảng chấm công (${finalOrder.length} nhân sự)`,
+        ]
+      );
+
+      return res.json({ success: true, data: nextSettings });
+    } catch (err) {
+      sendRouteError(res, err, "Không thể lưu thứ tự nhân viên trên bảng chấm công.");
     }
   });
 
