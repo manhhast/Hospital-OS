@@ -3,10 +3,13 @@ import { describe, it } from 'node:test';
 import type { StaffProfile } from '../src/types/hospital';
 import {
   applyAttendanceStaffOrder,
+  filterAttendanceVisibleStaff,
+  mergeExcludedSubsetIntoGlobalExcluded,
   mergeReorderedSubsetIntoGlobalOrder,
   moveStaffOrderItem,
   moveStaffOrderToPosition,
   reorderStaffOrderIds,
+  sanitizeAttendanceExcludedStaffIds,
   sanitizeAttendanceStaffOrder,
   sortStaffIdsByPreset,
 } from '../src/utils/attendanceStaffOrder';
@@ -118,5 +121,48 @@ describe('Attendance Staff Order Helpers (attendanceStaffOrder.ts)', () => {
 
     const byName = sortStaffIdsByPreset(staffList, 'name');
     assert.deepEqual(byName, ['NV-2', 'NV-3', 'NV-4', 'NV-1']);
+  });
+
+  it('sanitizes excluded staff IDs and filters attendance lists while showing newly hired staff', () => {
+    assert.deepEqual(
+      sanitizeAttendanceExcludedStaffIds([' NV-2 ', 'NV-2', '', 'NV-4\t', null]),
+      ['NV-2', 'NV-4']
+    );
+
+    const staffList = [
+      makeStaff('NV-1', 'Nguyễn A', 'XN'),
+      makeStaff('NV-2', 'Trần B', 'NS'),
+      makeStaff('NV-3', 'Lê C', 'XQ'),
+      makeStaff('NV-NEW', 'Nhân viên mới', 'SA'),
+    ];
+
+    const visible = filterAttendanceVisibleStaff(staffList, ['NV-2', 'DELETED-NV']);
+    assert.deepEqual(
+      visible.map((s) => s.userId),
+      ['NV-1', 'NV-3', 'NV-NEW']
+    );
+
+    // Restoring by passing empty exclusion shows all staff again
+    assert.deepEqual(
+      filterAttendanceVisibleStaff(staffList, []).map((s) => s.userId),
+      ['NV-1', 'NV-2', 'NV-3', 'NV-NEW']
+    );
+  });
+
+  it('merges scoped exclusion changes without wiping exclusions in other rooms/departments', () => {
+    // NV-1, NV-2 in XN (manager's scope); NV-9 in XQ (excluded by another manager)
+    const globalExcluded = ['NV-2', 'NV-9'];
+    const scopedIds = ['NV-1', 'NV-2', 'NV-3'];
+
+    // Manager restores NV-2 and excludes NV-1
+    const nextMerged = mergeExcludedSubsetIntoGlobalExcluded(globalExcluded, scopedIds, [
+      'NV-1',
+      'NV-999',
+    ]);
+    assert.deepEqual(nextMerged, ['NV-9', 'NV-1']);
+
+    // Manager restores everyone in scope
+    const restoredAll = mergeExcludedSubsetIntoGlobalExcluded(globalExcluded, scopedIds, []);
+    assert.deepEqual(restoredAll, ['NV-9']);
   });
 });

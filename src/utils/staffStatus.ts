@@ -1,4 +1,5 @@
-import { EmploymentStatus, StaffProfile, User } from '../types/hospital';
+import { EmploymentStatus, StaffProfile, User, WorkStatusHistoryItem } from '../types/hospital';
+import { formatDateVN, normalizeFlexibleDateVN, toInputDateFormat } from './dateUtils';
 
 const normalizeText = (value?: string | null): string =>
   (value || '')
@@ -48,6 +49,74 @@ export const canApproveLeaveRequest = (
 };
 
 /**
+ * Returns true strictly when status represents resignation or contract termination
+ * ("Đã nghỉ việc", "Đã kết thúc hợp đồng / Nghỉ việc", "Thôi việc", "Nghỉ hưu"),
+ * excluding temporary unpaid leave ("Nghỉ không lương" / "Nghỉ việc không hưởng lương").
+ */
+export const isTerminationEmploymentStatus = (rawStatus?: string | null): boolean => {
+  if (!rawStatus) return false;
+  if (rawStatus === 'Đã nghỉ việc') return true;
+  const normalized = normalizeText(String(rawStatus));
+  if (normalized.includes('khong luong') || normalized.includes('khong huong luong')) {
+    return false;
+  }
+  return (
+    normalized.includes('nghi viec') ||
+    normalized.includes('ket thuc hop dong') ||
+    normalized.includes('cham dut hop dong') ||
+    normalized.includes('thoi viec') ||
+    normalized.includes('nghi huu')
+  );
+};
+
+const parseYearMonthFromDateInput = (
+  raw?: string | null
+): { year: number; month: number; isoDate: string } | null => {
+  const iso = toInputDateFormat(raw);
+  const match = iso.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  if (!Number.isFinite(year) || !Number.isFinite(month) || month < 1 || month > 12) {
+    return null;
+  }
+  return { year, month, isoDate: iso };
+};
+
+/**
+ * Extracts the effective termination/resignation year & month from a staff profile's
+ * statusHistory when their current status is resigned/contract-ended.
+ */
+export const getStaffTerminationYearMonth = (
+  staff?: (Pick<StaffProfile, 'currentStatus' | 'statusHistory'> & { status?: string }) | null
+): { year: number; month: number } | null => {
+  if (!staff) return null;
+  const rawCurrent = staff.currentStatus || staff.status;
+  if (!isTerminationEmploymentStatus(rawCurrent)) return null;
+
+  const history = Array.isArray(staff.statusHistory) ? staff.statusHistory : [];
+  const terminationEntries = history.filter((item) => isTerminationEmploymentStatus(item?.status));
+  if (terminationEntries.length === 0) return null;
+
+  let best: { year: number; month: number; isoDate: string } | null = null;
+  for (const entry of terminationEntries) {
+    const parsedStart = parseYearMonthFromDateInput(entry.startDate);
+    const parsedEnd = parseYearMonthFromDateInput(entry.endDate);
+    const effective =
+      parsedStart && parsedEnd
+        ? parsedEnd.isoDate >= parsedStart.isoDate
+          ? parsedEnd
+          : parsedStart
+        : parsedStart || parsedEnd;
+    if (!effective) continue;
+    if (!best || effective.isoDate > best.isoDate) {
+      best = effective;
+    }
+  }
+  return best ? { year: best.year, month: best.month } : null;
+};
+
+/**
  * Returns true if the staff profile is marked as resigned / contract ended / unpaid leave
  * ("Đã nghỉ việc" / "Đã kết thúc hợp đồng / Nghỉ việc" / "Nghỉ không lương" / "Tạm nghỉ không hưởng lương").
  */
@@ -63,6 +132,7 @@ export const isResignedOrEndedStaff = (
   return (
     normalized.includes('nghi viec') ||
     normalized.includes('ket thuc hop dong') ||
+    normalized.includes('cham dut hop dong') ||
     normalized.includes('thoi viec') ||
     normalized.includes('nghi huu') ||
     normalized.includes('nghi khong luong') ||
@@ -75,6 +145,32 @@ export const isActiveEmployedStaff = (staff?: StaffProfile | null): boolean =>
 
 export const filterActiveStaffProfiles = (profiles: StaffProfile[]): StaffProfile[] =>
   profiles.filter(isActiveEmployedStaff);
+
+/**
+ * Determines whether an employee should appear in the attendance list for (year, month).
+ * Employees who transitioned to resigned/contract-ended remain visible through their
+ * resignation month and are automatically excluded starting the month after.
+ */
+export const isStaffVisibleInAttendancePeriod = (
+  staff: (Pick<StaffProfile, 'currentStatus' | 'statusHistory'> & { status?: string }) | null | undefined,
+  year: number,
+  month: number
+): boolean => {
+  if (!staff) return false;
+  const rawCurrent = staff.currentStatus || staff.status;
+  if (isTerminationEmploymentStatus(rawCurrent)) {
+    const termYm = getStaffTerminationYearMonth(staff);
+    if (!termYm) return false;
+    return year * 12 + month <= termYm.year * 12 + termYm.month;
+  }
+  return !isResignedOrEndedStaff(staff);
+};
+
+export const filterStaffForAttendancePeriod = (
+  profiles: StaffProfile[],
+  year: number,
+  month: number
+): StaffProfile[] => profiles.filter((s) => isStaffVisibleInAttendancePeriod(s, year, month));
 
 export interface LoginAccountCandidate {
   id: string;
@@ -220,5 +316,152 @@ export const normalizeEmploymentStatus = (rawStatus?: string | null): Employment
     return 'Đã nghỉ việc';
   }
   return 'Đang làm việc';
+};
+
+export interface StatusTransitionMeta {
+  title: string;
+  startLabel: string;
+  endLabel: string;
+  defaultEndText: string;
+  notePlaceholder: string;
+}
+
+export const getStatusTransitionMeta = (status: EmploymentStatus): StatusTransitionMeta => {
+  switch (status) {
+    case 'Đã nghỉ việc':
+      return {
+        title: 'Thời gian nghỉ việc / kết thúc hợp đồng',
+        startLabel: 'Ngày nghỉ việc / kết thúc HĐ',
+        endLabel: 'Ngày hiệu lực kết thúc (tùy chọn)',
+        defaultEndText: 'Đã kết thúc',
+        notePlaceholder: 'VD: Kết thúc hợp đồng lao động / Đơn xin nghỉ việc...',
+      };
+    case 'Nghỉ thai sản':
+      return {
+        title: 'Thời gian nghỉ thai sản',
+        startLabel: 'Từ ngày (bắt đầu nghỉ thai sản)',
+        endLabel: 'Đến ngày (dự kiến đi làm lại)',
+        defaultEndText: 'Hiện tại',
+        notePlaceholder: 'VD: Nghỉ chế độ thai sản 6 tháng...',
+      };
+    case 'Nghỉ không lương':
+      return {
+        title: 'Thời gian nghỉ việc không hưởng lương',
+        startLabel: 'Từ ngày (bắt đầu nghỉ không lương)',
+        endLabel: 'Đến ngày (dự kiến kết thúc)',
+        defaultEndText: 'Hiện tại',
+        notePlaceholder: 'VD: Tạm nghỉ việc riêng không hưởng lương...',
+      };
+    case 'Đang thử việc':
+      return {
+        title: 'Thời gian thử việc',
+        startLabel: 'Từ ngày (bắt đầu thử việc)',
+        endLabel: 'Đến ngày (dự kiến kết thúc)',
+        defaultEndText: 'Hiện tại',
+        notePlaceholder: 'VD: Hợp đồng thử việc 02 tháng...',
+      };
+    case 'Part-time':
+      return {
+        title: 'Thời gian làm việc Part-time',
+        startLabel: 'Từ ngày áp dụng Part-time',
+        endLabel: 'Đến ngày (tùy chọn)',
+        defaultEndText: 'Hiện tại',
+        notePlaceholder: 'VD: Chuyển chế độ làm việc bán thời gian...',
+      };
+    default:
+      return {
+        title: 'Thời gian chuyển sang Đang làm việc',
+        startLabel: 'Từ ngày hiệu lực',
+        endLabel: 'Đến ngày (tùy chọn)',
+        defaultEndText: 'Hiện tại',
+        notePlaceholder: 'VD: Quay lại làm việc chính thức / Gia hạn hợp đồng...',
+      };
+  }
+};
+
+export const validateStatusTransitionDates = (
+  startDateInput?: string | null,
+  endDateInput?: string | null
+): string | null => {
+  const startRaw = (startDateInput || '').trim();
+  if (!startRaw) {
+    return 'Vui lòng nhập ngày bắt đầu áp dụng chế độ làm việc mới!';
+  }
+  const endRaw = (endDateInput || '').trim();
+  if (!endRaw) return null;
+
+  const startIso = toInputDateFormat(startRaw);
+  const endIso = toInputDateFormat(endRaw);
+  if (startIso && endIso && endIso < startIso) {
+    return 'Ngày kết thúc không được nhỏ hơn ngày bắt đầu!';
+  }
+  return null;
+};
+
+const subtractOneDayISO = (isoDate: string): string => {
+  const m = isoDate.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return isoDate;
+  const dt = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+  if (Number.isNaN(dt.getTime())) return isoDate;
+  dt.setUTCDate(dt.getUTCDate() - 1);
+  return dt.toISOString().slice(0, 10);
+};
+
+export const buildStatusTransitionHistory = (params: {
+  existingHistory?: WorkStatusHistoryItem[];
+  nextStatus: EmploymentStatus;
+  departmentSection: string;
+  room?: string;
+  positionOrTitle?: string;
+  startDateInput: string;
+  endDateInput?: string;
+  note?: string;
+  updatedBy?: string;
+  now?: Date;
+}): WorkStatusHistoryItem[] => {
+  const nowDate = params.now || new Date();
+  const meta = getStatusTransitionMeta(params.nextStatus);
+  const startVN = normalizeFlexibleDateVN(params.startDateInput) || formatDateVN(nowDate);
+  const startISO = toInputDateFormat(params.startDateInput);
+  const trimmedEnd = (params.endDateInput || '').trim();
+  const resolvedEnd = trimmedEnd
+    ? normalizeFlexibleDateVN(trimmedEnd) || trimmedEnd
+    : meta.defaultEndText;
+
+  const previousDayVN = startISO ? formatDateVN(subtractOneDayISO(startISO)) : startVN;
+
+  const closedExisting = (params.existingHistory || []).map((item) => {
+    const endTrimmed = (item.endDate || '').trim();
+    if (endTrimmed && endTrimmed !== 'Hiện tại') {
+      return item;
+    }
+    const itemStartISO = toInputDateFormat(item.startDate);
+    let closedEndDate = startVN;
+    if (startISO && itemStartISO && itemStartISO < startISO) {
+      closedEndDate = previousDayVN;
+    }
+    return {
+      ...item,
+      endDate: closedEndDate,
+    };
+  });
+
+  const statusOption = EMPLOYMENT_STATUS_OPTIONS.find((opt) => opt.value === params.nextStatus);
+  const trimmedNote = (params.note || '').trim();
+
+  const newEntry: WorkStatusHistoryItem = {
+    id: `SH-${nowDate.getTime()}`,
+    startDate: startVN,
+    endDate: resolvedEnd,
+    status: params.nextStatus,
+    departmentSection: params.departmentSection,
+    room: params.room,
+    positionOrTitle: params.positionOrTitle,
+    note: trimmedNote || `Chuyển chế độ: ${statusOption?.label || params.nextStatus}`,
+    updatedBy: params.updatedBy,
+    createdAt: nowDate.toLocaleDateString('vi-VN'),
+  };
+
+  return [newEntry, ...closedExisting];
 };
 

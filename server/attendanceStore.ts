@@ -24,7 +24,9 @@ import {
   normalizeAttendanceSymbolKey,
 } from "../src/utils/attendanceEngine";
 import {
+  mergeExcludedSubsetIntoGlobalExcluded,
   mergeReorderedSubsetIntoGlobalOrder,
+  sanitizeAttendanceExcludedStaffIds,
   sanitizeAttendanceStaffOrder,
 } from "../src/utils/attendanceStaffOrder";
 import {
@@ -110,6 +112,7 @@ function loadFileStore(): AttendanceFileStoreData {
               },
               userPermissionOverrides: parsed.settings.userPermissionOverrides || {},
               staffDisplayOrder: sanitizeAttendanceStaffOrder(parsed.settings.staffDisplayOrder),
+              excludedStaffIds: sanitizeAttendanceExcludedStaffIds(parsed.settings.excludedStaffIds),
             }
           : { ...DEFAULT_ATTENDANCE_SETTINGS, updatedAtMs: Date.now() },
       };
@@ -544,6 +547,7 @@ async function loadAttendanceSettingsInternal(pool: Pool | null): Promise<Attend
     },
     userPermissionOverrides: row.payload.userPermissionOverrides || {},
     staffDisplayOrder: sanitizeAttendanceStaffOrder(row.payload.staffDisplayOrder),
+    excludedStaffIds: sanitizeAttendanceExcludedStaffIds(row.payload.excludedStaffIds),
     version: Number(row.version) || row.payload.version || 1,
     updatedAtMs: Number(row.updated_at_ms) || row.payload.updatedAtMs || Date.now(),
   };
@@ -2478,6 +2482,9 @@ export function registerAttendanceRoutes(app: Express): void {
         staffDisplayOrder: Array.isArray(incoming.staffDisplayOrder)
           ? sanitizeAttendanceStaffOrder(incoming.staffDisplayOrder)
           : sanitizeAttendanceStaffOrder(currentSettings.staffDisplayOrder),
+        excludedStaffIds: Array.isArray(incoming.excludedStaffIds)
+          ? sanitizeAttendanceExcludedStaffIds(incoming.excludedStaffIds)
+          : sanitizeAttendanceExcludedStaffIds(currentSettings.excludedStaffIds),
         version: currentSettings.version + 1,
         updatedById: actor.actorId,
         updatedByName: actor.actorName,
@@ -2551,10 +2558,17 @@ export function registerAttendanceRoutes(app: Express): void {
       }
 
       const rawStaffOrder = (req.body || {}).staffOrder;
+      const rawExcludedStaffIds = (req.body || {}).excludedStaffIds;
       if (!Array.isArray(rawStaffOrder)) {
         return res.status(400).json({
           success: false,
           error: "Danh sách thứ tự nhân viên không hợp lệ.",
+        });
+      }
+      if (rawExcludedStaffIds !== undefined && !Array.isArray(rawExcludedStaffIds)) {
+        return res.status(400).json({
+          success: false,
+          error: "Danh sách nhân viên ẩn khỏi bảng chấm công không hợp lệ.",
         });
       }
 
@@ -2576,16 +2590,40 @@ export function registerAttendanceRoutes(app: Express): void {
         finalOrder = mergeReorderedSubsetIntoGlobalOrder(baseline, scopedIds);
       }
 
+      let finalExcluded = sanitizeAttendanceExcludedStaffIds(currentSettings.excludedStaffIds);
+      if (rawExcludedStaffIds !== undefined) {
+        const incomingExcluded = sanitizeAttendanceExcludedStaffIds(rawExcludedStaffIds);
+        if (
+          !actor.access.isSystemAdmin &&
+          !actor.access.isDepartmentWide &&
+          actor.staffProfiles.length > 0
+        ) {
+          const scopedStaffIds = actor.staffProfiles
+            .filter((s) => isStaffInAccessScope(actor.access, s, actor.rooms))
+            .map((s) => s.userId);
+          finalExcluded = mergeExcludedSubsetIntoGlobalExcluded(
+            finalExcluded,
+            scopedStaffIds,
+            incomingExcluded
+          );
+        } else {
+          finalExcluded = incomingExcluded;
+        }
+      }
+
       const nowMs = Date.now();
       const nowIso = new Date().toISOString();
       const nextSettings: AttendanceSettingsConfig = {
         ...currentSettings,
         staffDisplayOrder: finalOrder,
+        excludedStaffIds: finalExcluded,
         version: currentSettings.version + 1,
         updatedById: actor.actorId,
         updatedByName: actor.actorName,
         updatedAtMs: nowMs,
       };
+
+      const auditDetail = `Cập nhật danh sách & thứ tự nhân viên trên bảng chấm công (${finalOrder.length} hiển thị, ${finalExcluded.length} đã ẩn)`;
 
       if (!pool) {
         await runSerializedFileTx((store) => {
@@ -2597,7 +2635,7 @@ export function registerAttendanceRoutes(app: Express): void {
             actorId: actor.actorId,
             actorName: actor.actorName,
             actionType: "SETTINGS_UPDATE",
-            detail: `Cập nhật thứ tự hiển thị nhân viên trên bảng chấm công (${finalOrder.length} nhân sự)`,
+            detail: auditDetail,
           });
         });
         return res.json({ success: true, data: nextSettings });
@@ -2626,7 +2664,7 @@ export function registerAttendanceRoutes(app: Express): void {
           nowMs,
           actor.actorId,
           actor.actorName,
-          `Cập nhật thứ tự hiển thị nhân viên trên bảng chấm công (${finalOrder.length} nhân sự)`,
+          auditDetail,
         ]
       );
 

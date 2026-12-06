@@ -11,7 +11,7 @@ import {
   StaffProfile, LeaveRequest, TrainingCourse, EmploymentStatus, WorkStatusHistoryItem, CLSTitle, UserRole,
   MedicalCertificate, DepartmentUnit, ParaclinicalRoom, User, ManagementTier, UserPermissionOverrides
 } from '../../types/hospital';
-import { formatDateVN, toInputDateFormat, normalizeFlexibleDateVN, normalizeVietnamesePhone } from '../../utils/dateUtils';
+import { formatDateVN, getTodayISODateVN, toInputDateFormat, normalizeFlexibleDateVN, normalizeVietnamesePhone } from '../../utils/dateUtils';
 import { sanitizeExternalUrl, sanitizePhoneHref } from '../../utils/safeUrl';
 import { LeaveCalendarTab } from './LeaveCalendarTab';
 import { SearchableCombobox, ComboboxOption } from '../common/SearchableCombobox';
@@ -19,12 +19,15 @@ import { formatUniqueUnitLabel } from '../../utils/roomDisplay';
 import {
   EMPLOYMENT_STATUS_OPTIONS,
   SUGGESTED_CLS_DEGREES,
+  buildStatusTransitionHistory,
   canApproveLeaveRequest,
   filterActiveStaffProfiles,
   getInactiveStaffMatchers,
+  getStatusTransitionMeta,
   isStrictAdminUser,
   normalizeDegreeList,
-  normalizeEmploymentStatus
+  normalizeEmploymentStatus,
+  validateStatusTransitionDates
 } from '../../utils/staffStatus';
 import {
   MANAGEMENT_TIER_ORDER,
@@ -179,9 +182,21 @@ export const StaffManagementView: React.FC = () => {
   // Edit Staff Modal (Admin only)
   const [editingStaff, setEditingStaff] = useState<StaffProfile | null>(null);
   const [editDegreeDraft, setEditDegreeDraft] = useState('');
+  const [statusEditBaselineStatus, setStatusEditBaselineStatus] = useState<EmploymentStatus>('Đang làm việc');
+  const [recordStatusChangeHistory, setRecordStatusChangeHistory] = useState(true);
+  const [statusChangeStartDate, setStatusChangeStartDate] = useState(() => getTodayISODateVN());
+  const [statusChangeEndDate, setStatusChangeEndDate] = useState('');
+  const [statusChangeNote, setStatusChangeNote] = useState('');
+  const [statusChangeError, setStatusChangeError] = useState<string | null>(null);
 
   useEffect(() => {
     setEditDegreeDraft('');
+    setStatusEditBaselineStatus((editingStaff?.currentStatus || 'Đang làm việc') as EmploymentStatus);
+    setRecordStatusChangeHistory(true);
+    setStatusChangeStartDate(getTodayISODateVN());
+    setStatusChangeEndDate('');
+    setStatusChangeNote('');
+    setStatusChangeError(null);
   }, [editingStaff?.userId]);
   
   // New History Item State inside Edit Modal
@@ -326,6 +341,9 @@ export const StaffManagementView: React.FC = () => {
     joinDate: formatDateVN(new Date()),
     experienceYears: 3,
     currentStatus: 'Đang làm việc' as EmploymentStatus,
+    statusStartDate: getTodayISODateVN(),
+    statusEndDate: '',
+    statusNote: '',
     certName: '',
     certCode: ''
   });
@@ -928,6 +946,9 @@ export const StaffManagementView: React.FC = () => {
       joinDate: formatDateVN(new Date()),
       experienceYears: 3,
       currentStatus: 'Đang làm việc',
+      statusStartDate: getTodayISODateVN(),
+      statusEndDate: '',
+      statusNote: '',
       certName: '',
       certCode: ''
     });
@@ -1342,15 +1363,31 @@ export const StaffManagementView: React.FC = () => {
       status: 'Còn hiệu lực'
     }] : [];
 
+    const hasSpecialNewStatus = ['Đã nghỉ việc', 'Nghỉ thai sản', 'Nghỉ không lương'].includes(newStaffForm.currentStatus);
+    if (hasSpecialNewStatus) {
+      const effectiveStart = newStaffForm.statusStartDate || toInputDateFormat(normalizedJoinDate) || getTodayISODateVN();
+      const dateErr = validateStatusTransitionDates(effectiveStart, newStaffForm.statusEndDate);
+      if (dateErr) {
+        setAddStaffFormError(dateErr);
+        notifyStaffBanner(dateErr, 'error');
+        return;
+      }
+    }
+
+    const statusMeta = getStatusTransitionMeta(newStaffForm.currentStatus);
     const initialHistory: WorkStatusHistoryItem = {
       id: `SH-${Date.now()}`,
-      startDate: normalizedJoinDate || formatDateVN(new Date()),
-      endDate: 'Hiện tại',
+      startDate: hasSpecialNewStatus && newStaffForm.statusStartDate
+        ? normalizeFlexibleDateVN(newStaffForm.statusStartDate)
+        : (normalizedJoinDate || formatDateVN(new Date())),
+      endDate: hasSpecialNewStatus
+        ? (newStaffForm.statusEndDate.trim() ? normalizeFlexibleDateVN(newStaffForm.statusEndDate) : statusMeta.defaultEndText)
+        : 'Hiện tại',
       status: newStaffForm.currentStatus,
       departmentSection: newStaffForm.departmentSection,
       room: newStaffForm.room,
       positionOrTitle: newStaffForm.title,
-      note: 'Khởi tạo hồ sơ nhân sự mới',
+      note: (hasSpecialNewStatus && newStaffForm.statusNote.trim()) ? newStaffForm.statusNote.trim() : 'Khởi tạo hồ sơ nhân sự mới',
       updatedBy: currentUser.name,
       createdAt: new Date().toLocaleDateString('vi-VN')
     };
@@ -1441,11 +1478,36 @@ export const StaffManagementView: React.FC = () => {
 
     const cleanedDegrees = normalizeDegreeList(editingStaff.degrees || [], editDegreeDraft);
 
+    const nextStatus = (editingStaff.currentStatus || 'Đang làm việc') as EmploymentStatus;
+    const isStatusChanged = nextStatus !== statusEditBaselineStatus;
+    let nextStatusHistory = editingStaff.statusHistory || [];
+
+    if (isStatusChanged && recordStatusChangeHistory) {
+      const validationError = validateStatusTransitionDates(statusChangeStartDate, statusChangeEndDate);
+      if (validationError) {
+        setStatusChangeError(validationError);
+        notifyStaffBanner(validationError, 'error');
+        return;
+      }
+      nextStatusHistory = buildStatusTransitionHistory({
+        existingHistory: nextStatusHistory,
+        nextStatus,
+        departmentSection: editingStaff.departmentSection,
+        room: editingStaff.room,
+        positionOrTitle: editingStaff.title,
+        startDateInput: statusChangeStartDate,
+        endDateInput: statusChangeEndDate,
+        note: statusChangeNote,
+        updatedBy: currentUser.name,
+      });
+    }
+
     const staffToSave: StaffProfile = {
       ...editingStaff,
       role: safeRole,
       degrees: cleanedDegrees,
-      joinDate: normalizeFlexibleDateVN(editingStaff.joinDate)
+      joinDate: normalizeFlexibleDateVN(editingStaff.joinDate),
+      statusHistory: nextStatusHistory
     };
     storageService.saveStaffProfile(staffToSave);
     
@@ -1471,7 +1533,11 @@ export const StaffManagementView: React.FC = () => {
     }
     setEditDegreeDraft('');
     setEditingStaff(null);
-    notifyStaffBanner(`Đã cập nhật thông tin cán bộ ${staffToSave.fullName} thành công!`);
+    notifyStaffBanner(
+      isStatusChanged && recordStatusChangeHistory
+        ? `Đã cập nhật thông tin & ghi lịch sử chuyển chế độ (${nextStatus}) cho ${staffToSave.fullName}!`
+        : `Đã cập nhật thông tin cán bộ ${staffToSave.fullName} thành công!`
+    );
   };
 
   // Add history item to editingStaff
@@ -1481,10 +1547,16 @@ export const StaffManagementView: React.FC = () => {
       return;
     }
 
+    const trimmedHistEnd = (histEndDate || '').trim();
+    const normalizedHistEnd =
+      !trimmedHistEnd || trimmedHistEnd === 'Hiện tại' || trimmedHistEnd === 'Đã kết thúc'
+        ? (trimmedHistEnd || (histStatus === 'Đã nghỉ việc' ? 'Đã kết thúc' : 'Hiện tại'))
+        : normalizeFlexibleDateVN(trimmedHistEnd);
+
     const newItem: WorkStatusHistoryItem = {
       id: `SH-${Date.now()}`,
-      startDate: histStartDate,
-      endDate: histEndDate || 'Hiện tại',
+      startDate: normalizeFlexibleDateVN(histStartDate) || histStartDate,
+      endDate: normalizedHistEnd,
       status: histStatus,
       departmentSection: histDept || editingStaff.departmentSection,
       room: histRoom || editingStaff.room,
@@ -1503,6 +1575,8 @@ export const StaffManagementView: React.FC = () => {
       title: newItem.positionOrTitle || editingStaff.title,
       statusHistory: updatedHistory
     });
+    setStatusEditBaselineStatus(histStatus);
+    setStatusChangeError(null);
 
     // Reset history subform
     setShowAddHistoryForm(false);
@@ -3296,7 +3370,14 @@ export const StaffManagementView: React.FC = () => {
                   </label>
                   <select
                     value={editingStaff.currentStatus || 'Đang làm việc'}
-                    onChange={e => setEditingStaff({ ...editingStaff, currentStatus: e.target.value as EmploymentStatus })}
+                    onChange={e => {
+                      const next = e.target.value as EmploymentStatus;
+                      setEditingStaff({ ...editingStaff, currentStatus: next });
+                      setStatusChangeError(null);
+                      if (!statusChangeStartDate) {
+                        setStatusChangeStartDate(getTodayISODateVN());
+                      }
+                    }}
                     className="w-full h-10 px-3 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl outline-none focus:ring-2 focus:ring-indigo-500 font-bold text-indigo-700 dark:text-indigo-300 shadow-2xs cursor-pointer"
                   >
                     {EMPLOYMENT_STATUS_OPTIONS.map(opt => (
@@ -3305,6 +3386,121 @@ export const StaffManagementView: React.FC = () => {
                   </select>
                 </div>
               </div>
+
+              {/* Khung nhập thời gian hiệu lực khi chuyển chế độ làm việc */}
+              {(() => {
+                const nextStatus = (editingStaff.currentStatus || 'Đang làm việc') as EmploymentStatus;
+                if (nextStatus === statusEditBaselineStatus) return null;
+                const statusMeta = getStatusTransitionMeta(nextStatus);
+                return (
+                  <div className="p-3.5 rounded-xl border border-indigo-200 dark:border-indigo-800/70 bg-indigo-50/70 dark:bg-indigo-950/30 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <Clock className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                        <span className="font-bold text-xs text-indigo-950 dark:text-indigo-200">
+                          {statusMeta.title}
+                        </span>
+                      </div>
+                      <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-white dark:bg-slate-800 border border-indigo-200 dark:border-indigo-700 text-indigo-700 dark:text-indigo-300">
+                        {statusEditBaselineStatus} ➔ {nextStatus}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <div className="flex items-center justify-between mb-1">
+                          <label className="text-[11px] font-semibold text-slate-700 dark:text-slate-300">
+                            {statusMeta.startLabel} <span className="text-rose-500">*</span>
+                          </label>
+                          {statusChangeStartDate && (
+                            <span className="text-[10px] font-mono text-indigo-600 dark:text-indigo-400">
+                              {formatDateVN(statusChangeStartDate)}
+                            </span>
+                          )}
+                        </div>
+                        <input
+                          type="date"
+                          value={statusChangeStartDate}
+                          disabled={!recordStatusChangeHistory}
+                          onChange={e => {
+                            setStatusChangeStartDate(e.target.value);
+                            setStatusChangeError(null);
+                          }}
+                          className="w-full h-9 px-2.5 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-medium text-slate-800 dark:text-slate-100 outline-none focus:ring-2 focus:ring-indigo-500 disabled:opacity-50"
+                        />
+                      </div>
+
+                      <div>
+                        <div className="flex items-center justify-between mb-1">
+                          <label className="text-[11px] font-semibold text-slate-700 dark:text-slate-300">
+                            {statusMeta.endLabel}
+                          </label>
+                          {statusChangeEndDate ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setStatusChangeEndDate('');
+                                setStatusChangeError(null);
+                              }}
+                              className="text-[10px] text-slate-500 hover:text-rose-600 cursor-pointer"
+                            >
+                              Xóa ngày
+                            </button>
+                          ) : (
+                            <span className="text-[10px] text-slate-500 dark:text-slate-400">
+                              Trống = {statusMeta.defaultEndText}
+                            </span>
+                          )}
+                        </div>
+                        <input
+                          type="date"
+                          value={statusChangeEndDate}
+                          disabled={!recordStatusChangeHistory}
+                          onChange={e => {
+                            setStatusChangeEndDate(e.target.value);
+                            setStatusChangeError(null);
+                          }}
+                          className="w-full h-9 px-2.5 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-medium text-slate-800 dark:text-slate-100 outline-none focus:ring-2 focus:ring-indigo-500 disabled:opacity-50"
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        Lý do / Số quyết định / Ghi chú (lưu vào lịch sử):
+                      </label>
+                      <input
+                        type="text"
+                        value={statusChangeNote}
+                        disabled={!recordStatusChangeHistory}
+                        onChange={e => setStatusChangeNote(e.target.value)}
+                        placeholder={statusMeta.notePlaceholder}
+                        className="w-full h-9 px-2.5 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-800 dark:text-slate-100 outline-none focus:ring-2 focus:ring-indigo-500 disabled:opacity-50"
+                      />
+                    </div>
+
+                    {statusChangeError && (
+                      <div className="p-2 rounded-lg bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 text-[11px] font-medium flex items-center gap-1.5">
+                        <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                        <span>{statusChangeError}</span>
+                      </div>
+                    )}
+
+                    <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={recordStatusChangeHistory}
+                        onChange={e => {
+                          setRecordStatusChangeHistory(e.target.checked);
+                          setStatusChangeError(null);
+                        }}
+                        className="w-4 h-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                      />
+                      <span>Tự động ghi mốc thời gian này vào lịch sử công tác của nhân viên khi lưu</span>
+                    </label>
+                  </div>
+                );
+              })()}
 
               {/* SECTION 4: Diễn biến lịch sử công tác & Trạng thái */}
               <div className="p-3.5 bg-[#F4F7FB] dark:bg-slate-800/40 rounded-xl border border-[#DFE7F0] dark:border-slate-700/80 space-y-3">
@@ -3415,7 +3611,9 @@ export const StaffManagementView: React.FC = () => {
                       <div key={item.id ? `${item.id}-${idx}` : idx} className="p-3 bg-white dark:bg-slate-850 rounded-lg border border-[#DFE7F0] dark:border-slate-750 flex items-center justify-between text-xs hover:border-[#1976D2]/40 dark:hover:border-slate-600 transition-colors">
                         <div className="space-y-1">
                           <div className="flex items-center gap-2">
-                            <span className="font-bold text-[#263445] dark:text-white font-mono">{item.startDate} ➔ {item.endDate}</span>
+                            <span className="font-bold text-[#263445] dark:text-white font-mono">
+                              {formatDateVN(item.startDate)} ➔ {item.endDate === 'Hiện tại' || item.endDate === 'Đã kết thúc' ? item.endDate : formatDateVN(item.endDate)}
+                            </span>
                             {getEmploymentStatusBadge(item.status)}
                           </div>
                           <p className="text-[#718096] dark:text-slate-300">
@@ -3760,7 +3958,7 @@ export const StaffManagementView: React.FC = () => {
                       <div className="bg-slate-50 dark:bg-slate-800/80 p-4 rounded-xl border border-slate-200 dark:border-slate-700 space-y-2 hover:border-indigo-300 dark:hover:border-indigo-500 transition-all shadow-xs">
                         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200/60 dark:border-slate-700/60 pb-2">
                           <span className="font-extrabold text-slate-900 dark:text-white text-xs">
-                            📅 {formatDateVN(hItem.startDate)} ➔ {hItem.endDate === 'Hiện tại' ? 'Hiện tại' : formatDateVN(hItem.endDate)}
+                            📅 {formatDateVN(hItem.startDate)} ➔ {hItem.endDate === 'Hiện tại' || hItem.endDate === 'Đã kết thúc' ? hItem.endDate : formatDateVN(hItem.endDate)}
                           </span>
                           {getEmploymentStatusBadge(hItem.status)}
                         </div>
@@ -4715,7 +4913,7 @@ export const StaffManagementView: React.FC = () => {
                           <div className="bg-slate-50 dark:bg-slate-800/60 p-3.5 rounded-2xl border border-slate-200 dark:border-slate-700 space-y-1.5">
                             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200/60 dark:border-slate-700/60 pb-2">
                               <span className="font-extrabold text-slate-900 dark:text-white text-xs">
-                                📅 {formatDateVN(hItem.startDate)} ➔ {hItem.endDate === 'Hiện tại' ? 'Hiện tại' : formatDateVN(hItem.endDate)}
+                                📅 {formatDateVN(hItem.startDate)} ➔ {hItem.endDate === 'Hiện tại' || hItem.endDate === 'Đã kết thúc' ? hItem.endDate : formatDateVN(hItem.endDate)}
                               </span>
                               {getEmploymentStatusBadge(hItem.status)}
                             </div>
@@ -5479,6 +5677,54 @@ export const StaffManagementView: React.FC = () => {
                     ))}
                   </select>
                 </div>
+
+                {['Đã nghỉ việc', 'Nghỉ thai sản', 'Nghỉ không lương'].includes(newStaffForm.currentStatus) && (() => {
+                  const newStatusMeta = getStatusTransitionMeta(newStaffForm.currentStatus);
+                  return (
+                    <div className="md:col-span-2 p-3 rounded-xl border border-indigo-200 dark:border-indigo-800/70 bg-indigo-50/70 dark:bg-indigo-950/30 space-y-2.5">
+                      <div className="flex items-center gap-1.5 text-xs font-bold text-indigo-900 dark:text-indigo-200">
+                        <Clock className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+                        <span>{newStatusMeta.title} (ghi vào lịch sử nhân viên)</span>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                            {newStatusMeta.startLabel}
+                          </label>
+                          <input
+                            type="date"
+                            value={newStaffForm.statusStartDate}
+                            onChange={e => setNewStaffForm({ ...newStaffForm, statusStartDate: e.target.value })}
+                            className="w-full px-2.5 py-1.5 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-800 dark:text-white"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                            {newStatusMeta.endLabel}
+                          </label>
+                          <input
+                            type="date"
+                            value={newStaffForm.statusEndDate}
+                            onChange={e => setNewStaffForm({ ...newStaffForm, statusEndDate: e.target.value })}
+                            className="w-full px-2.5 py-1.5 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-800 dark:text-white"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                            Ghi chú / Lý do
+                          </label>
+                          <input
+                            type="text"
+                            value={newStaffForm.statusNote}
+                            onChange={e => setNewStaffForm({ ...newStaffForm, statusNote: e.target.value })}
+                            placeholder={newStatusMeta.notePlaceholder}
+                            className="w-full px-2.5 py-1.5 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-800 dark:text-white"
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 {/* Giới tính */}
                 <div>

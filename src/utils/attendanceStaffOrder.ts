@@ -162,3 +162,39 @@ export function sortStaffIdsByPreset(
   }
   return list.map((s) => s.userId);
 }
+
+export function sanitizeAttendanceExcludedStaffIds(rawExcluded: unknown): string[] {
+  return sanitizeAttendanceStaffOrder(rawExcluded);
+}
+
+export function filterAttendanceVisibleStaff(
+  staffList: StaffProfile[],
+  excludedStaffIds?: string[]
+): StaffProfile[] {
+  if (!Array.isArray(staffList) || staffList.length === 0) return staffList;
+  const cleanExcluded = sanitizeAttendanceExcludedStaffIds(excludedStaffIds);
+  if (cleanExcluded.length === 0) return staffList;
+  const excludedSet = new Set(cleanExcluded);
+  return staffList.filter((s) => !excludedSet.has(s.userId));
+}
+
+/**
+ * Merges excluded staff changes within a manager's visible scope into the global excluded list,
+ * leaving exclusions for out-of-scope employees untouched.
+ */
+export function mergeExcludedSubsetIntoGlobalExcluded(
+  globalExcludedIds: string[],
+  scopedStaffIds: string[],
+  nextScopedExcludedIds: string[]
+): string[] {
+  const cleanGlobal = sanitizeAttendanceExcludedStaffIds(globalExcludedIds);
+  const cleanScoped = sanitizeAttendanceStaffOrder(scopedStaffIds);
+  if (cleanScoped.length === 0) return cleanGlobal;
+
+  const scopedSet = new Set(cleanScoped);
+  const nextScopedSet = new Set(sanitizeAttendanceExcludedStaffIds(nextScopedExcludedIds));
+  const outOfScopeExcluded = cleanGlobal.filter((id) => !scopedSet.has(id));
+  const inScopeExcluded = Array.from(nextScopedSet).filter((id) => scopedSet.has(id));
+  return sanitizeAttendanceExcludedStaffIds([...outOfScopeExcluded, ...inScopeExcluded]);
+}
+

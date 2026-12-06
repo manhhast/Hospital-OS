@@ -15,10 +15,12 @@ import {
   type BatchRecordChangeInput,
 } from '../../services/attendanceService';
 import { storageService } from '../../services/storageService';
-import { filterActiveStaffProfiles } from '../../utils/staffStatus';
+import { filterActiveStaffProfiles, filterStaffForAttendancePeriod } from '../../utils/staffStatus';
 import { isStaffInAccessScope, resolveEffectiveUserAccess } from '../../utils/rbac';
 import {
   applyAttendanceStaffOrder,
+  filterAttendanceVisibleStaff,
+  mergeExcludedSubsetIntoGlobalExcluded,
   mergeReorderedSubsetIntoGlobalOrder,
 } from '../../utils/attendanceStaffOrder';
 import { DEFAULT_ATTENDANCE_SETTINGS, DEFAULT_ATTENDANCE_SYMBOLS } from '../../utils/attendanceSymbolsSeed';
@@ -118,6 +120,11 @@ export const AttendanceHubView: React.FC<AttendanceHubViewProps> = ({
     [allStaffProfiles]
   );
 
+  const periodAttendanceStaffDirectory = useMemo(
+    () => filterStaffForAttendancePeriod(allStaffProfiles, year, month),
+    [allStaffProfiles, year, month]
+  );
+
   // Merge per-user Attendance permission overrides configured in AttendanceSettingsTab
   const effectiveAccess = useMemo(() => {
     const matchedStaff = activeStaffDirectory.find(
@@ -147,29 +154,34 @@ export const AttendanceHubView: React.FC<AttendanceHubViewProps> = ({
     );
   }, [currentUser, activeStaffDirectory, settings.userPermissionOverrides]);
 
-  // Scope visible staff according to RBAC rules (before custom order)
+  // Scope visible staff according to RBAC rules + selected attendance period (before custom order)
   const baseScopedStaffList = useMemo(() => {
     if (effectiveAccess.isDepartmentWide) {
-      return activeStaffDirectory;
+      return periodAttendanceStaffDirectory;
     }
     if (effectiveAccess.tier === 'section_head' || effectiveAccess.tier === 'room_head') {
-      const deptScoped = activeStaffDirectory.filter((s) =>
+      const deptScoped = periodAttendanceStaffDirectory.filter((s) =>
         isStaffInAccessScope(effectiveAccess, s, storageService.getRooms())
       );
       if (deptScoped.length > 0) return deptScoped;
     }
     // Regular staff: own record first (or fallback to full list if matched profile not found for read-only views)
-    const own = activeStaffDirectory.filter(
+    const own = periodAttendanceStaffDirectory.filter(
       (s) =>
         s.userId === currentUser.id ||
         s.fullName.trim().toLowerCase() === currentUser.name.trim().toLowerCase()
     );
-    return own.length > 0 ? own : activeStaffDirectory;
-  }, [activeStaffDirectory, effectiveAccess, currentUser]);
+    return own.length > 0 ? own : periodAttendanceStaffDirectory;
+  }, [periodAttendanceStaffDirectory, effectiveAccess, currentUser]);
 
-  const scopedStaffList = useMemo(
+  const orderedScopedStaffList = useMemo(
     () => applyAttendanceStaffOrder(baseScopedStaffList, settings.staffDisplayOrder),
     [baseScopedStaffList, settings.staffDisplayOrder]
+  );
+
+  const scopedStaffList = useMemo(
+    () => filterAttendanceVisibleStaff(orderedScopedStaffList, settings.excludedStaffIds),
+    [orderedScopedStaffList, settings.excludedStaffIds]
   );
 
   const defaultScopedStaffOrderIds = useMemo(
@@ -313,16 +325,28 @@ export const AttendanceHubView: React.FC<AttendanceHubViewProps> = ({
     setSettings(saved);
   };
 
-  const handleSaveStaffOrder = async (reorderedVisibleIds: string[], resetToDefault = false) => {
+  const handleSaveStaffOrder = async (
+    reorderedVisibleIds: string[],
+    resetToDefault = false,
+    nextExcludedIds?: string[]
+  ) => {
     const nextGlobalOrder = resetToDefault
       ? []
       : mergeReorderedSubsetIntoGlobalOrder(
-          applyAttendanceStaffOrder(activeStaffDirectory, settings.staffDisplayOrder).map(
+          applyAttendanceStaffOrder(allStaffProfiles, settings.staffDisplayOrder).map(
             (s) => s.userId
           ),
           reorderedVisibleIds
         );
-    const saved = await attendanceService.saveStaffOrder(nextGlobalOrder);
+    const nextGlobalExcluded =
+      nextExcludedIds !== undefined
+        ? mergeExcludedSubsetIntoGlobalExcluded(
+            settings.excludedStaffIds || [],
+            baseScopedStaffList.map((s) => s.userId),
+            nextExcludedIds
+          )
+        : settings.excludedStaffIds;
+    const saved = await attendanceService.saveStaffOrder(nextGlobalOrder, nextGlobalExcluded);
     setSettings(saved);
   };
 
@@ -375,6 +399,8 @@ export const AttendanceHubView: React.FC<AttendanceHubViewProps> = ({
               month={month}
               onChangePeriod={handleChangePeriod}
               staffList={scopedStaffList}
+              allScopedStaffList={orderedScopedStaffList}
+              excludedStaffIds={settings.excludedStaffIds || []}
               defaultStaffOrderIds={defaultScopedStaffOrderIds}
               cells={monthCells}
               symbols={symbols}
