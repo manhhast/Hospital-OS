@@ -1,3 +1,4 @@
+import crypto from "crypto";
 import { ThinkingLevel } from "@google/genai";
 import type { Express, Request } from "express";
 import type {
@@ -1266,7 +1267,7 @@ async function syncRecentThreeDaysFromSheetForServer(
       }
 
       const historyEntry: SyncHistoryEntry = {
-        id: `SRV-SYNC-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        id: `SRV-SYNC-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`,
         timestamp: new Date().toISOString(),
         displayTime,
         trigger: "startup_3d_auto",

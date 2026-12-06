@@ -142,19 +142,37 @@ const telegramTakeoverSubscribers = new Set<
 let notifyListenerClient: PoolClient | null = null;
 let notifyListenerStarting = false;
 
-function registerActiveSseStream(userId: string, closeFn: () => void): () => void {
+export const MAX_SSE_STREAMS_PER_USER = 8;
+export const MAX_TOTAL_SSE_STREAMS = 200;
+
+export function registerActiveSseStream(
+  userId: string,
+  closeFn: () => void,
+  registry: Map<string, Set<() => void>> = activeSseStreamsByUser,
+  maxPerUser = MAX_SSE_STREAMS_PER_USER
+): () => void {
   if (!userId) return () => {};
-  let set = activeSseStreamsByUser.get(userId);
+  let set = registry.get(userId);
   if (!set) {
     set = new Set();
-    activeSseStreamsByUser.set(userId, set);
+    registry.set(userId, set);
+  }
+  while (set.size >= Math.max(1, maxPerUser)) {
+    const oldestClose = set.values().next().value;
+    if (!oldestClose) break;
+    set.delete(oldestClose);
+    try {
+      oldestClose();
+    } catch {
+      // ignore stale stream close error
+    }
   }
   set.add(closeFn);
   return () => {
-    const cur = activeSseStreamsByUser.get(userId);
+    const cur = registry.get(userId);
     if (!cur) return;
     cur.delete(closeFn);
-    if (cur.size === 0) activeSseStreamsByUser.delete(userId);
+    if (cur.size === 0) registry.delete(userId);
   };
 }
 
@@ -4377,6 +4395,12 @@ export function registerPostgresSyncRoutes(app: Express): void {
 
   // 10. Real-Time Live Sync Server-Sent Events Stream (authenticated)
   app.get("/api/db/stream", requirePgAuth, async (req: AuthedRequest, res) => {
+    if (syncStreamClients.size >= MAX_TOTAL_SSE_STREAMS) {
+      return res.status(429).json({
+        success: false,
+        error: "Số lượng kết nối đồng bộ trực tiếp đang đạt ngưỡng tối đa. Vui lòng đóng bớt tab không dùng.",
+      });
+    }
     const pool = getPool();
     if (!pool) {
       return res.status(503).end();

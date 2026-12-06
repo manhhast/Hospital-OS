@@ -11,7 +11,11 @@ import {
   generateLiveMorningBriefing,
   getGeminiClient,
 } from "./server/assistantEngine";
-import { telegramManager, verifyTelegramWebhookRequest } from "./server/telegramBot";
+import {
+  sanitizeTelegramErrorMessage,
+  telegramManager,
+  verifyTelegramWebhookRequest,
+} from "./server/telegramBot";
 import {
   canSessionUpdateGlobalContext,
   consumeFixedWindowRateLimit,
@@ -236,7 +240,7 @@ app.post("/api/telegram/test", requireAdminAuth, async (req, res) => {
   } catch (error: any) {
     res.status(400).json({
       success: false,
-      error: error?.message || "Không thể kết nối Telegram Bot",
+      error: sanitizeTelegramErrorMessage(error, "Không thể kết nối Telegram Bot"),
       status: telegramManager.getStatus(),
     });
   }
@@ -285,7 +289,7 @@ app.post("/api/telegram/retry", requireAdminAuth, async (req, res) => {
   } catch (error: any) {
     res.status(400).json({
       success: false,
-      error: error?.message || "Không thể kết nối lại Telegram Bot",
+      error: sanitizeTelegramErrorMessage(error, "Không thể kết nối lại Telegram Bot"),
       data: telegramManager.getStatus(),
     });
   }
@@ -304,7 +308,7 @@ app.post("/api/telegram/verify-exclusivity", requireAdminAuth, async (req, res) 
   } catch (error: any) {
     res.status(400).json({
       success: false,
-      error: error?.message || "Không thể kiểm tra độc quyền Telegram Bot",
+      error: sanitizeTelegramErrorMessage(error, "Không thể kiểm tra độc quyền Telegram Bot"),
       status: telegramManager.getStatus(),
     });
   }
@@ -321,7 +325,7 @@ app.post("/api/telegram/detect-chats", requireAdminAuth, async (req, res) => {
   } catch (error: any) {
     res.status(400).json({
       success: false,
-      error: error?.message || "Không thể dò Chat ID từ Telegram",
+      error: sanitizeTelegramErrorMessage(error, "Không thể dò Chat ID từ Telegram"),
     });
   }
 });
@@ -356,7 +360,8 @@ app.post("/api/telegram/webhook", async (req, res) => {
     await telegramManager.handleIncomingUpdate(body);
     res.json({ ok: true });
   } catch (error: any) {
-    res.status(200).json({ ok: true, warning: error?.message });
+    console.error("[TelegramWebhook] Update handling warning:", sanitizeTelegramErrorMessage(error, "Unknown error"));
+    res.status(200).json({ ok: true });
   }
 });
 
@@ -897,6 +902,40 @@ app.post("/api/ai/predictive-maintenance", requireAppAuth, async (req, res) => {
     console.error("Error in /api/ai/predictive-maintenance:", error);
     res.status(500).json({ success: false, error: sanitizePublicServerError(error, "Internal AI Error") });
   }
+});
+
+// JSON 404 & Malformed Payload Middleware for /api/* (before SPA fallback)
+app.use("/api", (_req, res) => {
+  res.status(404).json({
+    success: false,
+    error: "Không tìm thấy đường dẫn API.",
+  });
+});
+
+app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (res.headersSent) {
+    return next(err);
+  }
+  if (err?.type === "entity.parse.failed" || (err instanceof SyntaxError && "body" in err)) {
+    return res.status(400).json({
+      success: false,
+      error: "Dữ liệu JSON gửi lên không hợp lệ.",
+    });
+  }
+  if (err?.type === "entity.too.large") {
+    return res.status(413).json({
+      success: false,
+      error: "Dung lượng dữ liệu gửi lên vượt quá giới hạn cho phép.",
+    });
+  }
+  if (req.path.startsWith("/api/") || req.originalUrl.startsWith("/api/")) {
+    console.error("[Server] Unhandled API error:", err?.message || err);
+    return res.status(500).json({
+      success: false,
+      error: sanitizePublicServerError(err, "Đã xảy ra lỗi xử lý trên máy chủ."),
+    });
+  }
+  return next(err);
 });
 
 // Vite Middleware setup for Development vs Production

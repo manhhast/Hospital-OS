@@ -387,6 +387,12 @@ class TelegramAssistantManager {
   }
 
   private async telegramApiCall(token: string, method: string, body?: any, signal?: AbortSignal) {
+    if (!isValidTelegramBotToken(token)) {
+      throw new Error("Telegram Bot Token không đúng định dạng hợp lệ.");
+    }
+    if (!/^[a-zA-Z0-9_]{2,64}$/.test(method)) {
+      throw new Error("Phương thức Telegram API không hợp lệ.");
+    }
     const url = `https://api.telegram.org/bot${token}/${method}`;
     const timeoutMs = method === "getUpdates" ? 35000 : 15000;
     const controller = new AbortController();
@@ -409,7 +415,10 @@ class TelegramAssistantManager {
       });
       const data: any = await res.json();
       if (!res.ok || !data?.ok) {
-        const errMsg = data?.description || `Telegram HTTP ${res.status}`;
+        const errMsg = sanitizeTelegramErrorMessage(
+          data?.description,
+          `Telegram HTTP ${res.status}`
+        );
         const err: any = new Error(errMsg);
         err.statusCode = data?.error_code || res.status;
         throw err;
@@ -418,6 +427,14 @@ class TelegramAssistantManager {
     } catch (err: any) {
       if (err?.name === "AbortError" && !signal?.aborted) {
         throw new Error(`Telegram ${method} timeout sau ${Math.round(timeoutMs / 1000)}s`);
+      }
+      if (err instanceof Error) {
+        const cleanMsg = sanitizeTelegramErrorMessage(err, `Lỗi kết nối Telegram (${method}).`);
+        if (cleanMsg !== err.message) {
+          const wrapped: any = new Error(cleanMsg);
+          wrapped.statusCode = err && typeof (err as any).statusCode === "number" ? (err as any).statusCode : undefined;
+          throw wrapped;
+        }
       }
       throw err;
     } finally {
@@ -441,11 +458,14 @@ class TelegramAssistantManager {
     const withLinkTokens = String(text || "").replace(
       /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
       (_m, label, url) => {
+        const safeUrl = sanitizeTelegramLinkUrl(url);
+        if (!safeUrl) {
+          return this.escapeHtml(label);
+        }
         const token = `@@TGLINK_${linkPlaceholders.length}@@`;
-        const safeUrl = url.replace(/"/g, "&quot;");
         linkPlaceholders.push({
           token,
-          html: `<a href="${safeUrl}">${this.escapeHtml(label)}</a>`,
+          html: `<a href="${safeUrl.replace(/"/g, "&quot;")}">${this.escapeHtml(label)}</a>`,
         });
         return token;
       }
@@ -1800,7 +1820,10 @@ class TelegramAssistantManager {
           if (err?.name === "AbortError" || myGen !== this.pollLoopGeneration) {
             break;
           }
-          this.lastError = err?.message || "Mất kết nối tạm thời khi lắng nghe Telegram";
+          this.lastError = sanitizeTelegramErrorMessage(
+            err,
+            "Mất kết nối tạm thời khi lắng nghe Telegram"
+          );
           const shouldContinue = await this.abortableSleep(4000, myGen);
           if (!shouldContinue) break;
         }
@@ -1849,4 +1872,48 @@ export function verifyTelegramWebhookRequest(params: {
   return { valid: true };
 }
 
+const TELEGRAM_BOT_TOKEN_RE = /^\d{5,16}:[A-Za-z0-9_-]{20,80}$/;
+
+export function isValidTelegramBotToken(raw?: string): boolean {
+  const clean = String(raw || "")
+    .trim()
+    .replace(/^["']|["']$/g, "")
+    .replace(/^bot(?=\d+:)/i, "")
+    .trim();
+  return TELEGRAM_BOT_TOKEN_RE.test(clean);
+}
+
+export function sanitizeTelegramLinkUrl(rawUrl?: string): string | null {
+  const clean = String(rawUrl || "").replace(/[\u0000-\u001F\u007F]/g, "").trim();
+  if (!clean || clean.length > 1000) return null;
+  try {
+    const parsed = new URL(clean);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
+    if (parsed.username || parsed.password) return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+export function sanitizeTelegramErrorMessage(
+  err: unknown,
+  fallback = "Lỗi kết nối Telegram Bot."
+): string {
+  const raw =
+    typeof err === "string"
+      ? err
+      : typeof (err as { message?: unknown })?.message === "string"
+        ? (err as { message: string }).message
+        : "";
+  const trimmed = raw.replace(/[\u0000-\u001F\u007F]/g, " ").trim();
+  if (!trimmed) return fallback;
+  const redacted = trimmed.replace(/\bbot\d{5,16}:[A-Za-z0-9_-]{10,120}/gi, "bot[REDACTED]");
+  if (/(SELECT|INSERT|UPDATE|DELETE|relation\s+"|column\s+"|ECONN|at\s+\S+\.(ts|js|cjs):\d+)/i.test(redacted)) {
+    return fallback;
+  }
+  return redacted.slice(0, 220);
+}
+
 export const telegramManager = new TelegramAssistantManager();
+

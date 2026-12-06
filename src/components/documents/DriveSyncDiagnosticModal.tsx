@@ -13,6 +13,7 @@ import {
   type GoogleDriveAuthState
 } from '../../services/googleDriveService';
 import { GoogleSignInButton } from '../common/GoogleSignInButton';
+import { sanitizeExternalUrl } from '../../utils/safeUrl';
 
 interface DriveSyncDiagnosticModalProps {
   isOpen: boolean;
@@ -61,9 +62,12 @@ export const DriveSyncDiagnosticModal: React.FC<DriveSyncDiagnosticModalProps> =
   const settings = storageService.getSettings();
   const configuredFolderId = (settings.googleDriveFolderId || '').trim();
   const hasValidFolder = isValidGoogleDriveId(configuredFolderId);
-  const driveFolderUrl = hasValidFolder
-    ? `https://drive.google.com/drive/folders/${configuredFolderId}`
-    : 'https://drive.google.com/drive/my-drive';
+  const driveFolderUrl = sanitizeExternalUrl(
+    hasValidFolder
+      ? `https://drive.google.com/drive/folders/${configuredFolderId}`
+      : 'https://drive.google.com/drive/my-drive',
+    { allowInternalFiles: false, fallback: 'https://drive.google.com/drive/my-drive' }
+  );
 
   const realDriveCount = documents.filter((d) => isValidGoogleDriveId(d.driveFileId)).length;
 
@@ -565,7 +569,7 @@ export const DriveSyncDiagnosticModal: React.FC<DriveSyncDiagnosticModalProps> =
                                   <a
                                     href={googleDriveService.getViewUrl(doc)}
                                     target="_blank"
-                                    rel="noreferrer"
+                                    rel="noopener noreferrer"
                                     className="p-1.5 text-[#718096] hover:text-[#1976D2] hover:bg-[#EAF4FF] dark:hover:bg-slate-800 rounded-lg"
                                     title="Mở tệp trên Google Drive"
                                   >
@@ -606,7 +610,7 @@ export const DriveSyncDiagnosticModal: React.FC<DriveSyncDiagnosticModalProps> =
             <a
               href={driveFolderUrl}
               target="_blank"
-              rel="noreferrer"
+              rel="noopener noreferrer"
               className="px-4 py-1.5 bg-[#1976D2] hover:bg-[#155A9C] text-white rounded-lg font-bold flex items-center gap-1.5 shadow-xs transition-all"
             >
               <ExternalLink className="w-4 h-4" />

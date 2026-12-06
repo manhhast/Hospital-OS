@@ -17,6 +17,7 @@ import { postgresSyncService, type PostgresSyncState } from '../../services/post
 import { GoogleSignInButton } from '../common/GoogleSignInButton';
 import { DriveSyncDiagnosticModal } from './DriveSyncDiagnosticModal';
 import { DocumentPreviewModal } from './DocumentPreviewModal';
+import { sanitizeExternalUrl } from '../../utils/safeUrl';
 
 interface DocumentManagementViewProps {
   documents: DocumentItem[];
@@ -89,9 +90,12 @@ export const DocumentManagementView: React.FC<DocumentManagementViewProps> = ({
   const settings = storageService.getSettings();
   const rawFolderId = (settings.googleDriveFolderId || '').trim();
   const hasValidFolder = isValidGoogleDriveId(rawFolderId);
-  const driveFolderUrl = hasValidFolder
-    ? `https://drive.google.com/drive/folders/${rawFolderId}`
-    : 'https://drive.google.com/drive/my-drive';
+  const driveFolderUrl = sanitizeExternalUrl(
+    hasValidFolder
+      ? `https://drive.google.com/drive/folders/${rawFolderId}`
+      : 'https://drive.google.com/drive/my-drive',
+    { allowInternalFiles: false, fallback: 'https://drive.google.com/drive/my-drive' }
+  );
   const showUploadModal = isUploadOpen || localUploadOpen;
   const hasWriteSession = driveAuth.isSignedIn && driveAuth.hasAccessToken;
   const hasPostgresFileUpload = pgState.configured && pgState.authenticated && pgState.connected;
@@ -584,7 +588,7 @@ export const DocumentManagementView: React.FC<DocumentManagementViewProps> = ({
           <a
             href={driveFolderUrl}
             target="_blank"
-            rel="noreferrer"
+            rel="noopener noreferrer"
             className="p-2 text-[#718096] hover:text-[#1976D2] dark:text-slate-300 dark:hover:text-blue-400 hover:bg-[#EAF4FF] dark:hover:bg-slate-800 rounded-lg transition-colors border border-[#DFE7F0] dark:border-slate-700"
             title="Mở thư mục lưu trữ trên Google Drive trong tab mới"
           >
@@ -761,7 +765,7 @@ export const DocumentManagementView: React.FC<DocumentManagementViewProps> = ({
                       <a
                         href={googleDriveService.getViewUrl(doc)}
                         target="_blank"
-                        rel="noreferrer"
+                        rel="noopener noreferrer"
                         className="p-1.5 hover:text-[#1976D2] hover:bg-[#EAF4FF] dark:hover:bg-slate-800 rounded-md transition-colors"
                         title="Mở tệp trực tiếp trên Google Drive"
                       >

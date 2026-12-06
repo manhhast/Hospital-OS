@@ -298,7 +298,7 @@ export const AnnualLeaveBalanceTab: React.FC<AnnualLeaveBalanceTabProps> = ({
                 <input
                   ref={fileInputRef}
                   type="file"
-                  accept=".xlsx,.xls,.csv"
+                  accept=".xlsx,.csv"
                   onChange={handleSelectExcelFile}
                   className="hidden"
                 />

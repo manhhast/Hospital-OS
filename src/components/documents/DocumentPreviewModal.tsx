@@ -288,7 +288,7 @@ const DocumentPreviewModalContent: React.FC<DocumentPreviewModalContentProps> = 
               <a
                 href={driveFileUrl}
                 target="_blank"
-                rel="noreferrer"
+                rel="noopener noreferrer"
                 className="px-2.5 py-1.5 bg-[#EAF4FF] hover:bg-[#1976D2]/15 dark:bg-blue-950/60 dark:hover:bg-blue-900 text-[#155A9C] dark:text-blue-300 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors border border-[#1976D2]/25 dark:border-blue-800"
                 title="Mở tệp trực tiếp trong Google Drive"
               >
@@ -396,7 +396,7 @@ const DocumentPreviewModalContent: React.FC<DocumentPreviewModalContentProps> = 
                         <a
                           href={realFileUrl || driveFileUrl}
                           target="_blank"
-                          rel="noreferrer"
+                          rel="noopener noreferrer"
                           className="px-3 py-1 bg-white dark:bg-slate-800 hover:bg-[#EAF4FF] dark:hover:bg-slate-700 border border-[#DFE7F0] dark:border-slate-700 text-[#263445] dark:text-slate-200 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors shadow-2xs"
                         >
                           <ExternalLink className="w-3.5 h-3.5" /> Mở tab mới
@@ -576,7 +576,7 @@ const DocumentPreviewModalContent: React.FC<DocumentPreviewModalContentProps> = 
                         <a
                           href={driveFileUrl}
                           target="_blank"
-                          rel="noreferrer"
+                          rel="noopener noreferrer"
                           className="px-3 py-1 bg-white dark:bg-slate-800 border border-[#DFE7F0] dark:border-slate-700 rounded-lg font-semibold flex items-center gap-1 hover:bg-[#EAF4FF]"
                         >
                           <ExternalLink className="w-3.5 h-3.5" /> Mở trên Google Docs
@@ -639,7 +639,7 @@ const DocumentPreviewModalContent: React.FC<DocumentPreviewModalContentProps> = 
                         <a
                           href={driveFileUrl}
                           target="_blank"
-                          rel="noreferrer"
+                          rel="noopener noreferrer"
                           className="px-5 py-2.5 bg-white dark:bg-slate-800 hover:bg-[#EAF4FF] dark:hover:bg-slate-700 border border-[#DFE7F0] dark:border-slate-700 text-[#263445] dark:text-slate-200 rounded-lg text-xs font-semibold flex items-center gap-2 transition-colors shadow-2xs"
                         >
                           <ExternalLink className="w-4 h-4" /> Mở trên Google Drive
@@ -660,7 +660,7 @@ const DocumentPreviewModalContent: React.FC<DocumentPreviewModalContentProps> = 
                         <a
                           href={driveFileUrl}
                           target="_blank"
-                          rel="noreferrer"
+                          rel="noopener noreferrer"
                           className="px-3 py-1 bg-white dark:bg-slate-800 border border-[#DFE7F0] dark:border-slate-700 rounded-lg font-semibold flex items-center gap-1 hover:bg-[#EAF4FF]"
                         >
                           <ExternalLink className="w-3.5 h-3.5" /> Mở trên Google Sheets
@@ -966,7 +966,7 @@ const DocumentPreviewModalContent: React.FC<DocumentPreviewModalContentProps> = 
                       <a
                         href={driveFileUrl}
                         target="_blank"
-                        rel="noreferrer"
+                        rel="noopener noreferrer"
                         className="w-full py-2.5 bg-[#1976D2] hover:bg-[#155A9C] text-white rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 shadow-xs transition-colors"
                       >
                         <ExternalLink className="w-4 h-4" />
@@ -1053,7 +1053,7 @@ const DocumentPreviewModalContent: React.FC<DocumentPreviewModalContentProps> = 
                   <a
                     href={driveFileUrl}
                     target="_blank"
-                    rel="noreferrer"
+                    rel="noopener noreferrer"
                     className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold shrink-0 transition-colors"
                   >
                     Mở trên Drive
@@ -1143,7 +1143,7 @@ const DocumentPreviewModalContent: React.FC<DocumentPreviewModalContentProps> = 
               <a
                 href={driveFileUrl}
                 target="_blank"
-                rel="noreferrer"
+                rel="noopener noreferrer"
                 className="px-4 py-1.5 bg-[#1976D2] hover:bg-[#155A9C] text-white rounded-lg font-bold flex items-center gap-1.5 shadow-xs transition-colors"
               >
                 <ExternalLink className="w-3.5 h-3.5" />
