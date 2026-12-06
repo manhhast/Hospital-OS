@@ -77,6 +77,25 @@ export function reorderStaffOrderIds(
   return next;
 }
 
+export function moveStaffOrderToPosition(
+  orderedIds: string[],
+  targetId: string,
+  oneBasedPosition: number
+): string[] {
+  if (!targetId || orderedIds.length <= 1 || !Number.isFinite(oneBasedPosition)) {
+    return orderedIds;
+  }
+  const fromIdx = orderedIds.indexOf(targetId);
+  if (fromIdx < 0) return orderedIds;
+  const clampedPos = Math.max(1, Math.min(orderedIds.length, Math.round(oneBasedPosition)));
+  const toIdx = clampedPos - 1;
+  if (fromIdx === toIdx) return orderedIds;
+  const next = [...orderedIds];
+  const [moved] = next.splice(fromIdx, 1);
+  next.splice(toIdx, 0, moved);
+  return next;
+}
+
 /**
  * Merges a reordered visible subset of userIds back into the full staff order list,
  * preserving the exact relative positions of any hidden/filtered employees.

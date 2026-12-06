@@ -64,6 +64,7 @@ import {
 import {
   applyAttendanceStaffOrder,
   moveStaffOrderItem,
+  moveStaffOrderToPosition,
   reorderStaffOrderIds,
   sortStaffIdsByPreset,
 } from '../../utils/attendanceStaffOrder';
@@ -166,6 +167,7 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
   const [dragOverStaffId, setDragOverStaffId] = useState<string | null>(null);
   const [isSavingStaffOrder, setIsSavingStaffOrder] = useState(false);
   const [pendingResetDefaultOrder, setPendingResetDefaultOrder] = useState(false);
+  const [editingRankInput, setEditingRankInput] = useState<{ userId: string; value: string } | null>(null);
 
   // Modals
   const [isPasteModalOpen, setIsPasteModalOpen] = useState(false);
@@ -181,6 +183,7 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const autoSaveTimerRef = useRef<number | null>(null);
   const gridContainerRef = useRef<HTMLDivElement | null>(null);
+  const skipRankBlurRef = useRef<boolean>(false);
 
   const daysInMonth = useMemo(() => getDaysInMonth(year, month), [year, month]);
 
@@ -199,6 +202,7 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
     setDraggingStaffId(null);
     setDragOverStaffId(null);
     setPendingResetDefaultOrder(false);
+    setEditingRankInput(null);
   }, [year, month, daysInMonth]);
 
   useEffect(() => {
@@ -359,6 +363,7 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
     setPendingResetDefaultOrder(false);
     setDraggingStaffId(null);
     setDragOverStaffId(null);
+    setEditingRankInput(null);
     setIsReorderingStaff(true);
   };
 
@@ -368,14 +373,30 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
     setDraggingStaffId(null);
     setDragOverStaffId(null);
     setPendingResetDefaultOrder(false);
+    setEditingRankInput(null);
   };
 
   const handleMoveStaffRow = (userId: string, direction: 'up' | 'down') => {
     if (!isReorderingStaff) return;
     setPendingResetDefaultOrder(false);
+    setEditingRankInput(null);
     setDraftStaffOrderIds((prev) => {
       const base = prev && prev.length > 0 ? prev : displayedStaff.map((s) => s.userId);
       return moveStaffOrderItem(base, userId, direction);
+    });
+  };
+
+  const handleCommitStaffPosition = (userId: string, rawValue: string) => {
+    setEditingRankInput(null);
+    if (!isReorderingStaff) return;
+    const trimmed = rawValue.trim();
+    if (!trimmed) return;
+    const parsed = Number.parseInt(trimmed, 10);
+    if (!Number.isFinite(parsed)) return;
+    setPendingResetDefaultOrder(false);
+    setDraftStaffOrderIds((prev) => {
+      const base = prev && prev.length > 0 ? prev : displayedStaff.map((s) => s.userId);
+      return moveStaffOrderToPosition(base, userId, parsed);
     });
   };
 
@@ -387,6 +408,7 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
     }
     const sourceId = draggingStaffId;
     setPendingResetDefaultOrder(false);
+    setEditingRankInput(null);
     setDraftStaffOrderIds((prev) => {
       const base = prev && prev.length > 0 ? prev : displayedStaff.map((s) => s.userId);
       return reorderStaffOrderIds(base, sourceId, targetUserId);
@@ -397,6 +419,7 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
 
   const handleApplyPresetStaffOrder = (preset: 'room_name' | 'name' | 'default') => {
     if (!isReorderingStaff) return;
+    setEditingRankInput(null);
     if (preset === 'default') {
       const isShowingFullList = !searchQuery.trim() && departmentFilter === 'ALL';
       const defaultOrdered =
@@ -413,7 +436,18 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
 
   const handleSaveReorderStaff = async () => {
     if (!onSaveStaffOrder || isSavingStaffOrder) return;
-    const orderedVisibleIds = displayedStaff.map((s) => s.userId);
+    let orderedVisibleIds = displayedStaff.map((s) => s.userId);
+    if (editingRankInput && editingRankInput.value.trim()) {
+      const pendingPos = Number.parseInt(editingRankInput.value.trim(), 10);
+      if (Number.isFinite(pendingPos)) {
+        orderedVisibleIds = moveStaffOrderToPosition(
+          orderedVisibleIds,
+          editingRankInput.userId,
+          pendingPos
+        );
+      }
+    }
+    setEditingRankInput(null);
     setIsSavingStaffOrder(true);
     try {
       await onSaveStaffOrder(orderedVisibleIds, pendingResetDefaultOrder);
@@ -1506,7 +1540,7 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
                 Chế độ sắp xếp thứ tự nhân viên
               </span>
               <span className="text-[11px] text-[#718096] dark:text-slate-300">
-                Kéo thả dòng hoặc dùng nút ↑ ↓ để đổi vị trí, sau đó nhấn Lưu thứ tự.
+                Kéo thả dòng, nhập STT hoặc dùng nút ↑ ↓ để đổi vị trí, sau đó nhấn Lưu thứ tự.
               </span>
             </div>
 
@@ -1649,7 +1683,7 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
                 <th
                   rowSpan={2}
                   className={`sticky left-0 z-40 ${
-                    isReorderingStaff ? 'w-[56px] min-w-[56px]' : 'w-[40px] min-w-[40px]'
+                    isReorderingStaff ? 'w-[68px] min-w-[68px]' : 'w-[40px] min-w-[40px]'
                   } border-t border-r border-b border-[#94A3B8] border-b-[#64748B] dark:border-slate-600 dark:border-b-slate-500 bg-[#F1F5F9] dark:bg-slate-900 px-1 py-1.5 font-bold text-center`}
                 >
                   STT
@@ -1658,7 +1692,7 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
                   rowSpan={2}
                   className={`sticky ${
                     isReorderingStaff
-                      ? 'left-[56px] w-[224px] min-w-[224px]'
+                      ? 'left-[68px] w-[224px] min-w-[224px]'
                       : 'left-[40px] w-[165px] min-w-[165px]'
                   } z-40 border-t border-r border-b border-[#94A3B8] border-b-[#64748B] dark:border-slate-600 dark:border-b-slate-500 bg-[#F1F5F9] dark:bg-slate-900 px-2 py-1.5 font-bold text-left`}
                 >
@@ -1667,7 +1701,7 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
                 <th
                   rowSpan={2}
                   className={`sticky ${
-                    isReorderingStaff ? 'left-[280px]' : 'left-[205px]'
+                    isReorderingStaff ? 'left-[292px]' : 'left-[205px]'
                   } z-40 w-[64px] min-w-[64px] border-t border-r-2 border-b border-[#94A3B8] border-r-[#64748B] border-b-[#64748B] dark:border-slate-600 dark:border-r-slate-500 dark:border-b-slate-500 bg-[#F1F5F9] dark:bg-slate-900 px-1.5 py-1.5 font-bold text-center shadow-[2px_0_4px_-2px_rgba(15,23,42,0.12)]`}
                 >
                   Phòng
@@ -1758,9 +1792,9 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
                 return (
                   <tr
                     key={emp.userId}
-                    draggable={isReorderingStaff}
+                    draggable={isReorderingStaff && editingRankInput?.userId !== emp.userId}
                     onDragStart={(e) => {
-                      if (!isReorderingStaff) {
+                      if (!isReorderingStaff || (e.target as HTMLElement)?.tagName === 'INPUT') {
                         e.preventDefault();
                         return;
                       }
@@ -1796,16 +1830,59 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
                   >
                     <td
                       className={`sticky left-0 z-20 ${
-                        isReorderingStaff ? 'w-[56px] min-w-[56px]' : 'w-[40px] min-w-[40px]'
+                        isReorderingStaff ? 'w-[68px] min-w-[68px]' : 'w-[40px] min-w-[40px]'
                       } border-r border-b border-[#94A3B8] dark:border-slate-600 ${
                         isDropTarget ? 'bg-sky-100 dark:bg-sky-900/70' : 'bg-white dark:bg-[#162033]'
                       } px-1 py-1 text-center tabular-nums text-slate-500`}
                     >
                       {isReorderingStaff ? (
-                        <span className="inline-flex items-center justify-center gap-0.5 text-[#155A9C] dark:text-sky-300 font-semibold">
-                          <GripVertical className="w-3.5 h-3.5 opacity-80 shrink-0" />
-                          <span>{rowIdx + 1}</span>
-                        </span>
+                        <div className="inline-flex items-center justify-center gap-0.5">
+                          <GripVertical className="w-3.5 h-3.5 text-[#155A9C] dark:text-sky-300 opacity-80 shrink-0" />
+                          <input
+                            type="text"
+                            inputMode="numeric"
+                            aria-label={`Số thứ tự của ${emp.fullName}`}
+                            title="Nhập số thứ tự mới rồi nhấn Enter hoặc rời ô"
+                            value={
+                              editingRankInput?.userId === emp.userId
+                                ? editingRankInput.value
+                                : String(rowIdx + 1)
+                            }
+                            onMouseDown={(e) => e.stopPropagation()}
+                            onFocus={(e) => {
+                              skipRankBlurRef.current = false;
+                              setEditingRankInput({ userId: emp.userId, value: String(rowIdx + 1) });
+                              e.currentTarget.select();
+                            }}
+                            onChange={(e) => {
+                              const digits = e.target.value.replace(/[^\d]/g, '');
+                              setEditingRankInput({ userId: emp.userId, value: digits });
+                            }}
+                            onBlur={(e) => {
+                              if (skipRankBlurRef.current) {
+                                skipRankBlurRef.current = false;
+                                return;
+                              }
+                              handleCommitStaffPosition(emp.userId, e.currentTarget.value);
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                skipRankBlurRef.current = true;
+                                handleCommitStaffPosition(emp.userId, e.currentTarget.value);
+                                e.currentTarget.blur();
+                              } else if (e.key === 'Escape') {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                skipRankBlurRef.current = true;
+                                setEditingRankInput(null);
+                                e.currentTarget.blur();
+                              }
+                            }}
+                            className="w-9 h-6 rounded border border-[#1976D2]/40 dark:border-sky-700 bg-sky-50/70 dark:bg-slate-800 text-center text-[11px] font-bold text-[#0F355B] dark:text-sky-200 tabular-nums focus:outline-none focus:ring-2 focus:ring-[#1976D2] focus:bg-white dark:focus:bg-slate-900"
+                          />
+                        </div>
                       ) : (
                         rowIdx + 1
                       )}
@@ -1813,7 +1890,7 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
                     <td
                       className={`sticky ${
                         isReorderingStaff
-                          ? 'left-[56px] w-[224px] min-w-[224px]'
+                          ? 'left-[68px] w-[224px] min-w-[224px]'
                           : 'left-[40px] w-[165px] min-w-[165px]'
                       } z-20 border-r border-b border-[#94A3B8] dark:border-slate-600 ${
                         isDropTarget ? 'bg-sky-100 dark:bg-sky-900/70' : 'bg-white dark:bg-[#162033]'
@@ -1854,7 +1931,7 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
                     <td
                       title={emp.room || emp.departmentSection || ''}
                       className={`sticky ${
-                        isReorderingStaff ? 'left-[280px]' : 'left-[205px]'
+                        isReorderingStaff ? 'left-[292px]' : 'left-[205px]'
                       } z-20 w-[64px] min-w-[64px] border-r-2 border-b border-[#94A3B8] border-r-[#64748B] dark:border-slate-600 dark:border-r-slate-500 ${
                         isDropTarget ? 'bg-sky-100 dark:bg-sky-900/70' : 'bg-white dark:bg-[#162033]'
                       } px-1.5 py-1 text-center font-medium text-slate-600 dark:text-slate-300 truncate shadow-[2px_0_4px_-2px_rgba(15,23,42,0.12)]`}
@@ -2183,7 +2260,7 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
               <div className="flex items-start justify-between gap-2">
                 <div className="min-w-0">
                   <div className="text-sm font-bold text-[#0F355B] dark:text-white truncate">
-                    {isReorderingStaff ? `${mobIdx + 1}. ` : ''}{emp.fullName}
+                    {emp.fullName}
                   </div>
                   <div className="text-xs text-[#718096] dark:text-slate-400">
                     {emp.room || emp.departmentSection} · Công tháng:{' '}
@@ -2196,6 +2273,49 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
                 </div>
                 {isReorderingStaff ? (
                   <div className="flex items-center gap-1 shrink-0">
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      aria-label={`Số thứ tự của ${emp.fullName}`}
+                      title="Nhập số thứ tự mới"
+                      value={
+                        editingRankInput?.userId === emp.userId
+                          ? editingRankInput.value
+                          : String(mobIdx + 1)
+                      }
+                      onFocus={(e) => {
+                        skipRankBlurRef.current = false;
+                        setEditingRankInput({ userId: emp.userId, value: String(mobIdx + 1) });
+                        e.currentTarget.select();
+                      }}
+                      onChange={(e) => {
+                        const digits = e.target.value.replace(/[^\d]/g, '');
+                        setEditingRankInput({ userId: emp.userId, value: digits });
+                      }}
+                      onBlur={(e) => {
+                        if (skipRankBlurRef.current) {
+                          skipRankBlurRef.current = false;
+                          return;
+                        }
+                        handleCommitStaffPosition(emp.userId, e.currentTarget.value);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          skipRankBlurRef.current = true;
+                          handleCommitStaffPosition(emp.userId, e.currentTarget.value);
+                          e.currentTarget.blur();
+                        } else if (e.key === 'Escape') {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          skipRankBlurRef.current = true;
+                          setEditingRankInput(null);
+                          e.currentTarget.blur();
+                        }
+                      }}
+                      className="w-11 min-h-[36px] rounded-lg border border-[#1976D2]/40 dark:border-sky-700 bg-sky-50/70 dark:bg-slate-800 text-center text-xs font-bold text-[#0F355B] dark:text-sky-200 tabular-nums focus:outline-none focus:ring-2 focus:ring-[#1976D2]"
+                    />
                     <button
                       type="button"
                       disabled={mobIdx === 0}

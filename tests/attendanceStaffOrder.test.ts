@@ -5,6 +5,7 @@ import {
   applyAttendanceStaffOrder,
   mergeReorderedSubsetIntoGlobalOrder,
   moveStaffOrderItem,
+  moveStaffOrderToPosition,
   reorderStaffOrderIds,
   sanitizeAttendanceStaffOrder,
   sortStaffIdsByPreset,
@@ -83,6 +84,17 @@ describe('Attendance Staff Order Helpers (attendanceStaffOrder.ts)', () => {
     assert.deepEqual(reorderStaffOrderIds(start, 'NV-1', 'NV-3'), ['NV-2', 'NV-3', 'NV-1', 'NV-4']);
     assert.deepEqual(reorderStaffOrderIds(start, 'NV-2', 'NV-2'), start);
     assert.deepEqual(reorderStaffOrderIds(start, 'MISSING', 'NV-2'), start);
+  });
+
+  it('moves an employee directly to a typed 1-based STT position with bounds clamping', () => {
+    const start = ['NV-1', 'NV-2', 'NV-3', 'NV-4'];
+    assert.deepEqual(moveStaffOrderToPosition(start, 'NV-4', 1), ['NV-4', 'NV-1', 'NV-2', 'NV-3']);
+    assert.deepEqual(moveStaffOrderToPosition(start, 'NV-1', 3), ['NV-2', 'NV-3', 'NV-1', 'NV-4']);
+    assert.deepEqual(moveStaffOrderToPosition(start, 'NV-3', 0), ['NV-3', 'NV-1', 'NV-2', 'NV-4']);
+    assert.deepEqual(moveStaffOrderToPosition(start, 'NV-1', 99), ['NV-2', 'NV-3', 'NV-4', 'NV-1']);
+    assert.deepEqual(moveStaffOrderToPosition(start, 'NV-2', 2), start);
+    assert.deepEqual(moveStaffOrderToPosition(start, 'NV-2', Number.NaN), start);
+    assert.deepEqual(moveStaffOrderToPosition(start, 'MISSING', 1), start);
   });
 
   it('merges a filtered or scoped subset reorder without disturbing hidden staff positions', () => {
