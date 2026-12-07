@@ -36,6 +36,7 @@ import {
   triggerScheduledAlertsCatchUp,
 } from "./server/scheduledAlerts";
 import { registerAttendanceRoutes } from "./server/attendanceStore";
+import { registerWeeklyRosterRoutes } from "./server/weeklyRosterStore";
 
 function getRequestHostLabel(req: express.Request): string {
   const fwd = String(req.headers["x-forwarded-host"] || "").split(",")[0].trim();
@@ -88,6 +89,7 @@ app.use("/api/ai/", requireAppAuth, aiRateLimitMiddleware);
 registerPostgresSyncRoutes(app);
 registerScheduledAlertRoutes(app);
 registerAttendanceRoutes(app);
+registerWeeklyRosterRoutes(app);
 
 // Health Check API
 app.get("/api/health", (_req, res) => {

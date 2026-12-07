@@ -19,6 +19,7 @@ import { TaskManagementView } from './components/tasks/TaskManagementView';
 import { DocumentManagementView } from './components/documents/DocumentManagementView';
 import { SystemConfigHubView, CONFIG_MODULE_IDS, ConfigModuleId } from './components/settings/SystemConfigHubView';
 import { ScheduleView } from './components/schedule/ScheduleView';
+import { WeeklyRosterView } from './components/schedule/WeeklyRosterView';
 import { DiscussionView } from './components/discussion/DiscussionView';
 import { EquipmentManagementView } from './components/equipment/EquipmentManagementView';
 import { RoomManagementView } from './components/rooms/RoomManagementView';
@@ -589,7 +590,7 @@ export default function App() {
   }
 
   return (
-    <div className="flex min-h-dvh md:h-dvh bg-[#F4F7FB] dark:bg-[#0F172A] text-[#263445] dark:text-slate-100 font-sans md:overflow-hidden transition-colors">
+    <div className="flex min-h-dvh md:h-dvh bg-[#F4F7FB] dark:bg-[#0F172A] text-[#263445] dark:text-slate-100 font-sans md:overflow-hidden transition-colors print:h-auto print:overflow-visible print:bg-white">
       {/* Sidebar Navigation (Desktop rail + Mobile slide-out drawer) */}
       <Sidebar
         activeModule={activeModule}
@@ -602,7 +603,7 @@ export default function App() {
       />
 
       {/* Main Content Area */}
-      <div className="flex-1 flex flex-col min-h-dvh md:h-dvh md:overflow-hidden min-w-0">
+      <div className="flex-1 flex flex-col min-h-dvh md:h-dvh md:overflow-hidden min-w-0 print:h-auto print:overflow-visible">
         <Header
           onSearchChange={(q) => console.log("Search query:", q)}
           onOpenSearchModal={(query) => {
@@ -685,7 +686,7 @@ export default function App() {
           </div>
         )}
 
-        <main className="flex-1 md:overflow-y-auto p-3 sm:p-3.5 md:p-4 pb-[calc(5.25rem+env(safe-area-inset-bottom))] md:pb-4 custom-scrollbar">
+        <main className="flex-1 md:overflow-y-auto p-3 sm:p-3.5 md:p-4 pb-[calc(5.25rem+env(safe-area-inset-bottom))] md:pb-4 custom-scrollbar print:overflow-visible print:p-0">
           <ErrorBoundary fallbackTitle="Không thể hiển thị phân hệ này">
           {activeModule === 'dashboard' && (
             <DashboardView
@@ -774,6 +775,10 @@ export default function App() {
 
           {activeModule === 'schedule' && (
             <ScheduleView onShowToast={showToast} onConfirmAction={triggerConfirm} />
+          )}
+
+          {activeModule === 'weekly-roster' && (
+            <WeeklyRosterView onShowToast={showToast} />
           )}
 
           {activeModule === 'discussion' && (

@@ -140,6 +140,13 @@ export class MedicalSearchEngine {
       module: 'schedule'
     },
     {
+      id: 'nav-weekly-roster',
+      title: 'Đăng Ký & Theo Dõi Lịch Làm Việc',
+      description: 'Đăng ký kế hoạch làm việc tuần với Phòng Điều dưỡng, đồng bộ 2 chiều Google Sheet, xuất Excel/PDF',
+      keywords: ['dang ky lich', 'lich lam viec tuan', 'dieu duong', 'weekly roster', 'google sheet', 'nghi bu', 'nghi phep'],
+      module: 'weekly-roster'
+    },
+    {
       id: 'nav-meetings',
       title: 'Cuộc Họp & Hội Chẩn Chuyên Môn',
       description: 'Lịch giao ban khoa, hội chẩn liên viện, họp đánh giá ISO và biên bản kết luận',

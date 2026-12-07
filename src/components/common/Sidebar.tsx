@@ -38,7 +38,8 @@ import {
   CalendarPlus,
   Table2,
   BookOpen,
-  ClipboardList
+  ClipboardList,
+  CalendarCheck
 } from 'lucide-react';
 import { usePWAInstall } from '../../hooks/usePWAInstall';
 import { storageService } from '../../services/storageService';
@@ -219,6 +220,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         items: [
           { id: 'tasks', label: 'Công việc & Kế hoạch', icon: CheckSquare },
           { id: 'schedule', label: 'Lịch trực & Ca công tác', icon: Calendar },
+          { id: 'weekly-roster', label: 'Đăng Ký & Theo Dõi Lịch Làm Việc', icon: CalendarCheck },
           { id: 'hr', label: 'Nhân sự & Đào tạo', icon: UserCheck },
           { id: 'meetings', label: 'Cuộc họp & Hội chẩn', icon: FileCheck },
           { id: 'discussion', label: 'Trao đổi Nội bộ', icon: MessageSquare }
@@ -443,8 +445,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
         aria-label={isMobileDrawer ? 'Menu điều hướng trên di động' : 'Thanh điều hướng HIS'}
         className={
           isMobileDrawer
-            ? 'md:hidden fixed inset-y-0 left-0 z-[75] w-[min(86vw,300px)] flex flex-col h-dvh bg-[#0F355B] dark:bg-[#0D1628] text-slate-100 dark:text-slate-200 border-r border-[#0B2A4A] dark:border-slate-800 shadow-2xl pt-safe pb-safe pl-safe select-none animate-in slide-in-from-left duration-200'
-            : `hidden md:flex relative flex-col h-dvh bg-[#0F355B] dark:bg-[#0D1628] text-slate-100 dark:text-slate-200 border-r border-[#0B2A4A] dark:border-slate-800 transition-all duration-200 z-40 select-none shrink-0 shadow-xs ${
+            ? 'print:hidden md:hidden fixed inset-y-0 left-0 z-[75] w-[min(86vw,300px)] flex flex-col h-dvh bg-[#0F355B] dark:bg-[#0D1628] text-slate-100 dark:text-slate-200 border-r border-[#0B2A4A] dark:border-slate-800 shadow-2xl pt-safe pb-safe pl-safe select-none animate-in slide-in-from-left duration-200'
+            : `print:hidden hidden md:flex relative flex-col h-dvh bg-[#0F355B] dark:bg-[#0D1628] text-slate-100 dark:text-slate-200 border-r border-[#0B2A4A] dark:border-slate-800 transition-all duration-200 z-40 select-none shrink-0 shadow-xs ${
                 effectiveCollapsed ? 'w-[68px]' : 'w-64'
               }`
         }

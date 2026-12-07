@@ -191,6 +191,7 @@ export const Header: React.FC<HeaderProps> = ({
       case 'rooms': return 'Phòng / Bộ phận Trực thuộc';
       case 'hr': return 'Nhân sự & Đào tạo Khoa';
       case 'schedule': return 'Lịch trực & Ca công tác';
+      case 'weekly-roster': return 'Đăng ký & Theo dõi Lịch làm việc';
       case 'meetings': return 'Cuộc họp & Hội chẩn';
       case 'reports': return 'Báo cáo & Thống kê';
       case 'sync-history': return 'Lịch sử Đồng bộ Dữ liệu';
@@ -224,7 +225,7 @@ export const Header: React.FC<HeaderProps> = ({
   };
 
   return (
-    <header className="md:sticky md:top-0 z-30 flex flex-col bg-white dark:bg-[#162033] border-b border-[#DFE7F0] dark:border-slate-700/80 transition-colors shrink-0 shadow-2xs pt-safe">
+    <header className="md:sticky md:top-0 z-30 flex flex-col bg-white dark:bg-[#162033] border-b border-[#DFE7F0] dark:border-slate-700/80 transition-colors shrink-0 shadow-2xs pt-safe print:hidden">
       {/* Row 1: Prominent Module Title & System Controls with Architectural Header Backdrop */}
       <div className="relative">
         <div
