@@ -1,6 +1,7 @@
 import { EquipmentItem, SafetyViolationItem, OeeMetricItem, ReliabilityMetricItem, DepreciationMetricItem } from '../types/hospital';
 import { storageService } from '../services/storageService';
 import { isDatePastVN, getTodayISODateVN, getNowVNString } from './dateUtils';
+import { resolveEquipmentTrackingToggles } from './operationalAlerts';
 
 // Standard mapping between equipment and case report service categories
 export interface EquipmentCaseMapping {
@@ -154,10 +155,11 @@ export const checkEquipmentSafetyInterlock = (
   const today = getTodayISODateVN();
 
   equipmentList.forEach(eq => {
+    const tracking = resolveEquipmentTrackingToggles(eq);
     const { todayCases, monthlyCases } = getActiveCasesForEquipment(eq, monthlyStore);
 
     // 1. VI PHẠM AN TOÀN BỨC XẠ (CỤC ATBX & HẠT NHÂN / BỘ KH&CN)
-    if (eq.radiationLicenseExpiry) {
+    if (tracking.radiation && eq.radiationLicenseExpiry) {
       const isPast = isDatePastVN(eq.radiationLicenseExpiry);
       const expiryDate = new Date(eq.radiationLicenseExpiry);
       const nowDate = new Date(today);
@@ -236,7 +238,7 @@ export const checkEquipmentSafetyInterlock = (
     }
 
     // 3. VI PHẠM QUÁ HẠN KIỂM ĐỊNH & KIỂM CHUẨN ISO 15189
-    if (eq.calibrationExpiry && isDatePastVN(eq.calibrationExpiry)) {
+    if (tracking.calibration && eq.calibrationExpiry && isDatePastVN(eq.calibrationExpiry)) {
       violations.push({
         id: `VIO-ISO-${eq.id}`,
         equipmentId: eq.id,
@@ -256,7 +258,7 @@ export const checkEquipmentSafetyInterlock = (
         managerInCharge: eq.managerInCharge || 'Trưởng khoa CLS',
         isLockedOut: eq.isLockedOut || false
       });
-    } else if (eq.nextMaintenanceDate && isDatePastVN(eq.nextMaintenanceDate)) {
+    } else if (tracking.maintenance && eq.nextMaintenanceDate && isDatePastVN(eq.nextMaintenanceDate)) {
       violations.push({
         id: `VIO-MAINT-${eq.id}`,
         equipmentId: eq.id,

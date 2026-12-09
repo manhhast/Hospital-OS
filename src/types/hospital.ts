@@ -331,6 +331,13 @@ export interface EquipmentDurationDefaults {
   maintenanceMonths: number;
 }
 
+export interface EquipmentTrackingToggles {
+  permit?: boolean;
+  calibration?: boolean;
+  radiation?: boolean;
+  maintenance?: boolean;
+}
+
 export interface EquipmentItem {
   id: string;
   code: string;
@@ -368,6 +375,7 @@ export interface EquipmentItem {
   calibrationIntervalMonths?: number;
   calibrationExpiry?: string;
   calibrationIssuedBy?: string;
+  trackingToggles?: EquipmentTrackingToggles;
   powerSupply?: string;
   specifications?: string;
   notes?: string;

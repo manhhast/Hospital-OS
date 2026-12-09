@@ -594,11 +594,12 @@ async function enrichLiveContextWithPostgres(
             if (!eq) continue;
             const st = String(eq.status || "Đang hoạt động");
             eqStatusCounts[st] = (eqStatusCounts[st] || 0) + 1;
+            const toggles = eq.trackingToggles || {};
             const tracks = [
-              { label: "Hạn kiểm chuẩn", date: eq.calibrationExpiry },
-              { label: "Bảo trì định kỳ", date: eq.nextMaintenanceDate },
-              { label: "Giấy phép bức xạ", date: eq.radiationSurveyExpiry || eq.radiationLicenseExpiry },
-              { label: "Giấy phép hoạt động", date: eq.operatingPermitExpiry },
+              ...(toggles.calibration !== false ? [{ label: "Hạn kiểm chuẩn", date: eq.calibrationExpiry }] : []),
+              ...(toggles.maintenance !== false ? [{ label: "Bảo trì định kỳ", date: eq.nextMaintenanceDate }] : []),
+              ...(toggles.radiation !== false ? [{ label: "Giấy phép bức xạ", date: eq.radiationSurveyExpiry || eq.radiationLicenseExpiry }] : []),
+              ...(toggles.permit !== false ? [{ label: "Giấy phép hoạt động", date: eq.operatingPermitExpiry }] : []),
             ];
             let soonestReason = "";
             let minDays = 999;

@@ -30,6 +30,7 @@ import {
   dispatchEquipmentReminder,
   getEquipmentReminderInfo,
   getDaysDiffFromTodayVN,
+  resolveEquipmentTrackingToggles,
   EquipmentExpirationAlert
 } from '../../utils/operationalAlerts';
 
@@ -122,6 +123,12 @@ export const EquipmentManagementView: React.FC = () => {
 
   // 2.5 Ghi chú
   const [newEqNotes, setNewEqNotes] = useState('');
+
+  // 2.6 Bật/tắt 4 mục Phần 2 khi thêm mới
+  const [newEqTrackPermit, setNewEqTrackPermit] = useState(true);
+  const [newEqTrackCalibration, setNewEqTrackCalibration] = useState(true);
+  const [newEqTrackRadiation, setNewEqTrackRadiation] = useState(true);
+  const [newEqTrackMaintenance, setNewEqTrackMaintenance] = useState(true);
 
   // Form states for Quick Modals
   const [newRepairDesc, setNewRepairDesc] = useState('');
@@ -300,6 +307,10 @@ export const EquipmentManagementView: React.FC = () => {
     setCalibExpiryManual(false);
     setRadExpiryManual(false);
     setMaintExpiryManual(false);
+    setNewEqTrackPermit(true);
+    setNewEqTrackCalibration(true);
+    setNewEqTrackRadiation(true);
+    setNewEqTrackMaintenance(true);
     if (!actorAccess.isDepartmentWide && selectableRoomsForActor.length > 0 && !newEqRoom) {
       setNewEqRoom(formatRoomStorageValue(selectableRoomsForActor[0]));
     }
@@ -357,21 +368,27 @@ export const EquipmentManagementView: React.FC = () => {
       return;
     }
 
-    const baseMaintDate = newEqLastMaintDate || newEqInstallDate || getTodayISODateVN();
-    const computedNextMaint =
-      newEqNextMaintDate ||
-      addMonthsToISODate(baseMaintDate, newEqInterval) ||
-      getTodayISODateVN();
+    const baseMaintDate = newEqTrackMaintenance
+      ? (newEqLastMaintDate || newEqInstallDate || getTodayISODateVN())
+      : '';
+    const computedNextMaint = newEqTrackMaintenance
+      ? (newEqNextMaintDate ||
+        addMonthsToISODate(baseMaintDate, newEqInterval) ||
+        getTodayISODateVN())
+      : '';
 
-    const computedPermitExpiry =
-      newEqPermitExpiry ||
-      (newEqPermitIssueDate ? addMonthsToISODate(newEqPermitIssueDate, newEqPermitDuration) : '');
-    const computedCalibExpiry =
-      newEqCalibExpiry ||
-      (newEqCalibDate ? addMonthsToISODate(newEqCalibDate, newEqCalibDuration) : '');
-    const computedRadSurveyExpiry =
-      newEqRadSurveyExpiry ||
-      (newEqRadSurveyDate ? addMonthsToISODate(newEqRadSurveyDate, newEqRadSurveyDuration) : '');
+    const computedPermitExpiry = newEqTrackPermit
+      ? (newEqPermitExpiry ||
+        (newEqPermitIssueDate ? addMonthsToISODate(newEqPermitIssueDate, newEqPermitDuration) : ''))
+      : '';
+    const computedCalibExpiry = newEqTrackCalibration
+      ? (newEqCalibExpiry ||
+        (newEqCalibDate ? addMonthsToISODate(newEqCalibDate, newEqCalibDuration) : ''))
+      : '';
+    const computedRadSurveyExpiry = newEqTrackRadiation
+      ? (newEqRadSurveyExpiry ||
+        (newEqRadSurveyDate ? addMonthsToISODate(newEqRadSurveyDate, newEqRadSurveyDuration) : ''))
+      : '';
 
     const newEqId = `EQ-${Date.now().toString().slice(-6)}`;
     const item: EquipmentItem = {
@@ -395,35 +412,43 @@ export const EquipmentManagementView: React.FC = () => {
       maintenanceIntervalMonths: newEqInterval,
       lastMaintenanceDate: baseMaintDate,
       nextMaintenanceDate: computedNextMaint,
-      operatingPermitNumber: newEqPermitNumber.trim() || undefined,
-      operatingPermitIssueDate: newEqPermitIssueDate || undefined,
-      operatingPermitDurationMonths: newEqPermitDuration || undefined,
+      operatingPermitNumber: newEqTrackPermit ? (newEqPermitNumber.trim() || undefined) : undefined,
+      operatingPermitIssueDate: newEqTrackPermit ? (newEqPermitIssueDate || undefined) : undefined,
+      operatingPermitDurationMonths: newEqTrackPermit ? (newEqPermitDuration || undefined) : undefined,
       operatingPermitExpiry: computedPermitExpiry || undefined,
-      radiationLicenseNumber: newEqRadLicense.trim() || undefined,
+      radiationLicenseNumber: newEqTrackRadiation ? (newEqRadLicense.trim() || undefined) : undefined,
       radiationLicenseExpiry: computedRadSurveyExpiry || undefined,
-      radiationSurveyDate: newEqRadSurveyDate || undefined,
-      radiationSurveyIntervalMonths: newEqRadSurveyDuration || undefined,
+      radiationSurveyDate: newEqTrackRadiation ? (newEqRadSurveyDate || undefined) : undefined,
+      radiationSurveyIntervalMonths: newEqTrackRadiation ? (newEqRadSurveyDuration || undefined) : undefined,
       radiationSurveyExpiry: computedRadSurveyExpiry || undefined,
-      calibrationNumber: newEqCalibNumber.trim() || undefined,
-      calibrationDate: newEqCalibDate || undefined,
-      calibrationIntervalMonths: newEqCalibDuration || undefined,
+      calibrationNumber: newEqTrackCalibration ? (newEqCalibNumber.trim() || undefined) : undefined,
+      calibrationDate: newEqTrackCalibration ? (newEqCalibDate || undefined) : undefined,
+      calibrationIntervalMonths: newEqTrackCalibration ? (newEqCalibDuration || undefined) : undefined,
       calibrationExpiry: computedCalibExpiry || undefined,
-      calibrationIssuedBy: newEqCalibAgency.trim() || undefined,
+      calibrationIssuedBy: newEqTrackCalibration ? (newEqCalibAgency.trim() || undefined) : undefined,
+      trackingToggles: {
+        permit: newEqTrackPermit,
+        calibration: newEqTrackCalibration,
+        radiation: newEqTrackRadiation,
+        maintenance: newEqTrackMaintenance
+      },
       specifications: newEqSpecs || 'Thiết bị y tế phục vụ công tác chẩn đoán và điều trị tại khoa Cận Lâm Sàng.',
       notes: newEqNotes.trim() || undefined,
-      maintenanceHistory: [
-        {
-          id: `MNT-${Date.now()}`,
-          equipmentId: newEqId,
-          equipmentName: newEqName,
-          date: baseMaintDate,
-          type: 'Hiệu chuẩn',
-          performedBy: 'Hội đồng nghiệm thu kỹ thuật bàn giao',
-          result: 'Đạt',
-          notes: 'Nghiệm thu lắp đặt ban đầu, kiểm chuẩn an toàn điện & thông số kỹ thuật xuất xưởng.',
-          nextDueDate: computedNextMaint
-        }
-      ],
+      maintenanceHistory: newEqTrackMaintenance
+        ? [
+            {
+              id: `MNT-${Date.now()}`,
+              equipmentId: newEqId,
+              equipmentName: newEqName,
+              date: baseMaintDate,
+              type: 'Hiệu chuẩn',
+              performedBy: 'Hội đồng nghiệm thu kỹ thuật bàn giao',
+              result: 'Đạt',
+              notes: 'Nghiệm thu lắp đặt ban đầu, kiểm chuẩn an toàn điện & thông số kỹ thuật xuất xưởng.',
+              nextDueDate: computedNextMaint
+            }
+          ]
+        : [],
       repairHistory: []
     };
 
@@ -463,6 +488,10 @@ export const EquipmentManagementView: React.FC = () => {
     setNewEqLastMaintDate(today);
     setNewEqNextMaintDate(addMonthsToISODate(today, latestDefaults.maintenanceMonths));
     setMaintExpiryManual(false);
+    setNewEqTrackPermit(true);
+    setNewEqTrackCalibration(true);
+    setNewEqTrackRadiation(true);
+    setNewEqTrackMaintenance(true);
     setNewEqSpecs('');
     setNewEqNotes('');
     refreshData();
@@ -995,11 +1024,12 @@ export const EquipmentManagementView: React.FC = () => {
                       </tr>
                     ) : (
                       filteredList.map(item => {
-                        const isOverdueMaint = isDatePastVN(item.nextMaintenanceDate);
+                        const tracking = resolveEquipmentTrackingToggles(item);
+                        const isOverdueMaint = tracking.maintenance ? isDatePastVN(item.nextMaintenanceDate) : false;
                         const radExpiryValue = item.radiationSurveyExpiry || item.radiationLicenseExpiry;
-                        const isOverdueRad = radExpiryValue ? isDatePastVN(radExpiryValue) : false;
-                        const isOverduePermit = item.operatingPermitExpiry ? isDatePastVN(item.operatingPermitExpiry) : false;
-                        const isOverdueCalib = item.calibrationExpiry ? isDatePastVN(item.calibrationExpiry) : false;
+                        const isOverdueRad = tracking.radiation && radExpiryValue ? isDatePastVN(radExpiryValue) : false;
+                        const isOverduePermit = tracking.permit && item.operatingPermitExpiry ? isDatePastVN(item.operatingPermitExpiry) : false;
+                        const isOverdueCalib = tracking.calibration && item.calibrationExpiry ? isDatePastVN(item.calibrationExpiry) : false;
                         const oee = calculateEquipmentOEE(item);
 
                         return (
@@ -1103,6 +1133,14 @@ export const EquipmentManagementView: React.FC = () => {
                             {/* Lịch Bảo Dưỡng */}
                             <td className="py-3 px-3 border-r border-[#DFE7F0] dark:border-slate-700/80 tabular-nums">
                               {(() => {
+                                if (!tracking.maintenance) {
+                                  return (
+                                    <div className="space-y-0.5">
+                                      <div className="text-[11px] font-bold text-[#718096] dark:text-slate-300">Lịch BD:</div>
+                                      <span className="text-[11px] text-[#718096] dark:text-slate-500 italic">Không áp dụng</span>
+                                    </div>
+                                  );
+                                }
                                 const maintDays = getDaysDiffFromTodayVN(item.nextMaintenanceDate);
                                 return (
                                   <div className="space-y-0.5">
@@ -1135,8 +1173,8 @@ export const EquipmentManagementView: React.FC = () => {
                             {/* Cột 6: Kiểm Định & Kiểm Xạ */}
                             <td className="py-3 px-3 border-r border-[#DFE7F0] dark:border-slate-700/80 tabular-nums">
                               {(() => {
-                                const calibDays = getDaysDiffFromTodayVN(item.calibrationExpiry);
-                                const radDays = getDaysDiffFromTodayVN(radExpiryValue);
+                                const calibDays = tracking.calibration ? getDaysDiffFromTodayVN(item.calibrationExpiry) : null;
+                                const radDays = tracking.radiation ? getDaysDiffFromTodayVN(radExpiryValue) : null;
                                 return (
                                   <div className="space-y-1.5">
                                     {/* Hạn Kiểm Định */}
@@ -1144,19 +1182,25 @@ export const EquipmentManagementView: React.FC = () => {
                                       <div className="text-[11px] font-bold text-[#155A9C] dark:text-sky-300 flex items-center gap-1">
                                         <span>🔬 Hạn KĐ:</span>
                                       </div>
-                                      <div className={`text-xs font-bold ${isOverdueCalib ? 'text-red-600 dark:text-red-400' : calibDays !== null && calibDays <= 30 ? 'text-amber-700 dark:text-amber-400' : 'text-[#263445] dark:text-slate-200'}`}>
-                                        {formatDateVN(item.calibrationExpiry, 'Hàng năm')}
-                                      </div>
-                                      {calibDays !== null && calibDays <= 60 && (
-                                        <span className={`inline-flex items-center gap-0.5 mt-0.5 px-1.5 py-0.2 rounded text-[10px] font-bold border ${
-                                          calibDays < 0
-                                            ? 'bg-red-100 dark:bg-red-950/80 text-red-700 dark:text-red-400 border-red-200 dark:border-red-900/60'
-                                            : calibDays <= 30
-                                            ? 'bg-amber-100 dark:bg-amber-950/80 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-800/60'
-                                            : 'bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 border-sky-200 dark:border-sky-800/60'
-                                        }`}>
-                                          {formatDaysRemainingLabel(calibDays)}
-                                        </span>
+                                      {tracking.calibration ? (
+                                        <>
+                                          <div className={`text-xs font-bold ${isOverdueCalib ? 'text-red-600 dark:text-red-400' : calibDays !== null && calibDays <= 30 ? 'text-amber-700 dark:text-amber-400' : 'text-[#263445] dark:text-slate-200'}`}>
+                                            {formatDateVN(item.calibrationExpiry, 'Hàng năm')}
+                                          </div>
+                                          {calibDays !== null && calibDays <= 60 && (
+                                            <span className={`inline-flex items-center gap-0.5 mt-0.5 px-1.5 py-0.2 rounded text-[10px] font-bold border ${
+                                              calibDays < 0
+                                                ? 'bg-red-100 dark:bg-red-950/80 text-red-700 dark:text-red-400 border-red-200 dark:border-red-900/60'
+                                                : calibDays <= 30
+                                                ? 'bg-amber-100 dark:bg-amber-950/80 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-800/60'
+                                                : 'bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 border-sky-200 dark:border-sky-800/60'
+                                            }`}>
+                                              {formatDaysRemainingLabel(calibDays)}
+                                            </span>
+                                          )}
+                                        </>
+                                      ) : (
+                                        <span className="text-[11px] text-[#718096] dark:text-slate-500 font-normal italic">K.áp dụng</span>
                                       )}
                                     </div>
 
@@ -1166,7 +1210,7 @@ export const EquipmentManagementView: React.FC = () => {
                                         <span>☢️ Hạn KX:</span>
                                       </div>
                                       <div className="text-xs font-bold">
-                                        {radExpiryValue ? (
+                                        {tracking.radiation && radExpiryValue ? (
                                           <span className={isOverdueRad ? 'text-red-600 dark:text-red-400' : radDays !== null && radDays <= 30 ? 'text-amber-700 dark:text-amber-400' : 'text-[#263445] dark:text-slate-200'}>
                                             {formatDateVN(radExpiryValue)}
                                           </span>
@@ -1174,7 +1218,7 @@ export const EquipmentManagementView: React.FC = () => {
                                           <span className="text-[11px] text-[#718096] dark:text-slate-500 font-normal italic">K.áp dụng</span>
                                         )}
                                       </div>
-                                      {radExpiryValue && radDays !== null && radDays <= 60 && (
+                                      {tracking.radiation && radExpiryValue && radDays !== null && radDays <= 60 && (
                                         <span className={`inline-flex items-center gap-0.5 mt-0.5 px-1.5 py-0.2 rounded text-[10px] font-bold border ${
                                           radDays < 0
                                             ? 'bg-red-100 dark:bg-red-950/80 text-red-700 dark:text-red-400 border-red-200 dark:border-red-900/60'
@@ -1194,7 +1238,17 @@ export const EquipmentManagementView: React.FC = () => {
                             {/* Cột 7: Thời Hạn Cấp Phép */}
                             <td className="py-3 px-3 border-r border-[#DFE7F0] dark:border-slate-700/80 tabular-nums">
                               {(() => {
-                                const permitDate = item.operatingPermitExpiry || item.radiationLicenseExpiry;
+                                if (!tracking.permit) {
+                                  return (
+                                    <div className="space-y-0.5">
+                                      <div className="text-[11px] font-bold text-slate-700 dark:text-slate-300 flex items-center gap-1">
+                                        <span>📋 Hạn GP:</span>
+                                      </div>
+                                      <span className="text-[11px] text-[#718096] dark:text-slate-500 italic">Không áp dụng</span>
+                                    </div>
+                                  );
+                                }
+                                const permitDate = item.operatingPermitExpiry || (tracking.radiation ? item.radiationLicenseExpiry : undefined);
                                 const permitDays = getDaysDiffFromTodayVN(permitDate);
                                 return (
                                   <div className="space-y-1">
@@ -1398,34 +1452,58 @@ export const EquipmentManagementView: React.FC = () => {
                                 'Chưa chỉ định'}
                             </span>
                           </div>
-                          <div className="flex justify-between items-center">
-                            <span className="font-bold text-slate-600 dark:text-slate-300">Lịch Bảo Dưỡng:</span>
-                            <span className={`font-bold ${isDatePastVN(item.nextMaintenanceDate) ? 'text-red-600 dark:text-red-400' : 'text-slate-800 dark:text-slate-200'}`}>
-                              {formatDateVN(item.nextMaintenanceDate)} {isDatePastVN(item.nextMaintenanceDate) && '⚠️ Quá hạn'}
-                            </span>
-                          </div>
-                          <div className="flex justify-between items-center">
-                            <span className="font-bold text-sky-700 dark:text-sky-400">🔬 Hạn Kiểm Định:</span>
-                            <span className={`font-bold ${item.calibrationExpiry && isDatePastVN(item.calibrationExpiry) ? 'text-red-600 dark:text-red-400' : 'text-slate-800 dark:text-slate-200'}`}>
-                              {formatDateVN(item.calibrationExpiry, 'Hàng năm')} {item.calibrationExpiry && isDatePastVN(item.calibrationExpiry) && '⚠️ Quá hạn'}
-                            </span>
-                          </div>
-                          <div className="flex justify-between items-center">
-                            <span className="font-bold text-amber-700 dark:text-amber-400">☢️ Hạn Kiểm Xạ:</span>
-                            {(item.radiationSurveyExpiry || item.radiationLicenseExpiry) ? (
-                              <span className={`font-bold ${isDatePastVN(item.radiationSurveyExpiry || item.radiationLicenseExpiry) ? 'text-red-600 dark:text-red-400' : 'text-slate-800 dark:text-slate-200'}`}>
-                                {formatDateVN(item.radiationSurveyExpiry || item.radiationLicenseExpiry)} {isDatePastVN(item.radiationSurveyExpiry || item.radiationLicenseExpiry) && '⚠️ Quá hạn'}
-                              </span>
-                            ) : (
-                              <span className="text-slate-400 dark:text-slate-500 italic">Không áp dụng</span>
-                            )}
-                          </div>
-                          <div className="flex justify-between items-center">
-                            <span className="font-bold text-slate-700 dark:text-slate-300">📋 Hạn Cấp Phép:</span>
-                            <span className={`font-bold ${item.operatingPermitExpiry && isDatePastVN(item.operatingPermitExpiry) ? 'text-red-600 dark:text-red-400' : 'text-slate-800 dark:text-slate-200'}`}>
-                              {formatDateVN(item.operatingPermitExpiry || item.radiationLicenseExpiry, 'Theo chuẩn BYT')} {item.operatingPermitExpiry && isDatePastVN(item.operatingPermitExpiry) && '⚠️ Quá hạn'}
-                            </span>
-                          </div>
+                          {(() => {
+                            const cardTracking = resolveEquipmentTrackingToggles(item);
+                            const maintOverdue = cardTracking.maintenance && isDatePastVN(item.nextMaintenanceDate);
+                            const calibOverdue = cardTracking.calibration && item.calibrationExpiry && isDatePastVN(item.calibrationExpiry);
+                            const radDate = item.radiationSurveyExpiry || item.radiationLicenseExpiry;
+                            const radOverdue = cardTracking.radiation && radDate && isDatePastVN(radDate);
+                            const permitOverdue = cardTracking.permit && item.operatingPermitExpiry && isDatePastVN(item.operatingPermitExpiry);
+                            return (
+                              <>
+                                <div className="flex justify-between items-center">
+                                  <span className="font-bold text-slate-600 dark:text-slate-300">Lịch Bảo Dưỡng:</span>
+                                  {cardTracking.maintenance ? (
+                                    <span className={`font-bold ${maintOverdue ? 'text-red-600 dark:text-red-400' : 'text-slate-800 dark:text-slate-200'}`}>
+                                      {formatDateVN(item.nextMaintenanceDate)} {maintOverdue && '⚠️ Quá hạn'}
+                                    </span>
+                                  ) : (
+                                    <span className="text-slate-400 dark:text-slate-500 italic">Không áp dụng</span>
+                                  )}
+                                </div>
+                                <div className="flex justify-between items-center">
+                                  <span className="font-bold text-sky-700 dark:text-sky-400">🔬 Hạn Kiểm Định:</span>
+                                  {cardTracking.calibration ? (
+                                    <span className={`font-bold ${calibOverdue ? 'text-red-600 dark:text-red-400' : 'text-slate-800 dark:text-slate-200'}`}>
+                                      {formatDateVN(item.calibrationExpiry, 'Hàng năm')} {calibOverdue && '⚠️ Quá hạn'}
+                                    </span>
+                                  ) : (
+                                    <span className="text-slate-400 dark:text-slate-500 italic">Không áp dụng</span>
+                                  )}
+                                </div>
+                                <div className="flex justify-between items-center">
+                                  <span className="font-bold text-amber-700 dark:text-amber-400">☢️ Hạn Kiểm Xạ:</span>
+                                  {cardTracking.radiation && radDate ? (
+                                    <span className={`font-bold ${radOverdue ? 'text-red-600 dark:text-red-400' : 'text-slate-800 dark:text-slate-200'}`}>
+                                      {formatDateVN(radDate)} {radOverdue && '⚠️ Quá hạn'}
+                                    </span>
+                                  ) : (
+                                    <span className="text-slate-400 dark:text-slate-500 italic">Không áp dụng</span>
+                                  )}
+                                </div>
+                                <div className="flex justify-between items-center">
+                                  <span className="font-bold text-slate-700 dark:text-slate-300">📋 Hạn Cấp Phép:</span>
+                                  {cardTracking.permit ? (
+                                    <span className={`font-bold ${permitOverdue ? 'text-red-600 dark:text-red-400' : 'text-slate-800 dark:text-slate-200'}`}>
+                                      {formatDateVN(item.operatingPermitExpiry || (cardTracking.radiation ? item.radiationLicenseExpiry : undefined), 'Theo chuẩn BYT')} {permitOverdue && '⚠️ Quá hạn'}
+                                    </span>
+                                  ) : (
+                                    <span className="text-slate-400 dark:text-slate-500 italic">Không áp dụng</span>
+                                  )}
+                                </div>
+                              </>
+                            );
+                          })()}
                         </div>
                       </div>
 
@@ -1677,7 +1755,8 @@ export const EquipmentManagementView: React.FC = () => {
                 </thead>
                 <tbody className="divide-y divide-[#DFE7F0] dark:divide-slate-700 bg-white dark:bg-slate-900">
                   {equipmentList.map(item => {
-                    const isOverdue = isDatePastVN(item.nextMaintenanceDate);
+                    const tracking = resolveEquipmentTrackingToggles(item);
+                    const isOverdue = tracking.maintenance ? isDatePastVN(item.nextMaintenanceDate) : false;
                     return (
                       <tr key={item.id} className="hover:bg-[#EAF4FF]/60 dark:hover:bg-slate-800/50 transition-colors">
                         <td className="p-3">
@@ -1690,12 +1769,20 @@ export const EquipmentManagementView: React.FC = () => {
                           <div className="text-[11px] text-[#718096] dark:text-slate-500">{item.code} - {item.model}</div>
                         </td>
                         <td className="p-3 font-medium text-[#263445] dark:text-slate-300">{item.room}</td>
-                        <td className="p-3 text-[#718096] dark:text-slate-400">{item.maintenanceIntervalMonths} tháng/lần</td>
-                        <td className="p-3 text-[#718096] dark:text-slate-400">{formatDateVN(item.lastMaintenanceDate)}</td>
+                        <td className="p-3 text-[#718096] dark:text-slate-400">
+                          {tracking.maintenance ? `${item.maintenanceIntervalMonths} tháng/lần` : 'Không áp dụng'}
+                        </td>
+                        <td className="p-3 text-[#718096] dark:text-slate-400">
+                          {tracking.maintenance ? formatDateVN(item.lastMaintenanceDate) : '—'}
+                        </td>
                         <td className="p-3">
-                          <span className={`font-bold ${isOverdue ? 'text-red-600 dark:text-red-400' : 'text-[#263445] dark:text-slate-200'}`}>
-                            {formatDateVN(item.nextMaintenanceDate)} {isOverdue && '⚠️ Quá hạn'}
-                          </span>
+                          {tracking.maintenance ? (
+                            <span className={`font-bold ${isOverdue ? 'text-red-600 dark:text-red-400' : 'text-[#263445] dark:text-slate-200'}`}>
+                              {formatDateVN(item.nextMaintenanceDate)} {isOverdue && '⚠️ Quá hạn'}
+                            </span>
+                          ) : (
+                            <span className="text-[#718096] dark:text-slate-500 italic">Đã tắt theo dõi</span>
+                          )}
                         </td>
                         <td className="p-3">{getStatusBadge(item.status)}</td>
                         <td className="p-3 text-right space-x-2">
@@ -2013,303 +2100,441 @@ export const EquipmentManagementView: React.FC = () => {
                 </div>
 
                 <div className="p-4 space-y-4">
+                  {/* Thanh bật/tắt nhanh 4 mục */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
+                    <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                      Bật/tắt mục áp dụng ({[newEqTrackPermit, newEqTrackCalibration, newEqTrackRadiation, newEqTrackMaintenance].filter(Boolean).length}/4 đang bật):
+                    </span>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {[
+                        { label: '1. Giấy phép', active: newEqTrackPermit, toggle: () => setNewEqTrackPermit(v => !v) },
+                        { label: '2. Kiểm định', active: newEqTrackCalibration, toggle: () => setNewEqTrackCalibration(v => !v) },
+                        { label: '3. Kiểm xạ', active: newEqTrackRadiation, toggle: () => setNewEqTrackRadiation(v => !v) },
+                        { label: '4. Bảo dưỡng', active: newEqTrackMaintenance, toggle: () => setNewEqTrackMaintenance(v => !v) }
+                      ].map(opt => (
+                        <button
+                          key={opt.label}
+                          type="button"
+                          onClick={opt.toggle}
+                          aria-pressed={opt.active}
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer inline-flex items-center gap-1.5 ${
+                            opt.active
+                              ? 'bg-emerald-600 text-white border-emerald-600'
+                              : 'bg-slate-50 dark:bg-slate-800 text-slate-500 dark:text-slate-400 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700'
+                          }`}
+                        >
+                          <span>{opt.active ? '✓' : '○'}</span>
+                          <span className="whitespace-nowrap">{opt.label}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
                   {/* 2.1 GIẤY PHÉP */}
-                  <div className="p-3.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 space-y-3">
-                    <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-2">
-                      <span className="text-xs font-extrabold text-slate-900 dark:text-white uppercase tracking-wide flex items-center gap-1.5">
-                        <span className="w-2 h-2 rounded-full bg-indigo-500"></span>
-                        1. Giấy Phép
-                      </span>
-                      <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                        Nhập Ngày cấp để tự tính Ngày hết hạn (hoặc nhập thủ công)
-                      </span>
+                  <div className={`p-3.5 rounded-xl border space-y-3 transition-colors ${newEqTrackPermit ? 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700' : 'bg-slate-50/70 dark:bg-slate-900/40 border-dashed border-slate-200 dark:border-slate-800'}`}>
+                    <div className={`flex flex-wrap items-center justify-between gap-2 ${newEqTrackPermit ? 'border-b border-slate-100 dark:border-slate-800 pb-2' : ''}`}>
+                      <div className="flex items-center gap-3">
+                        <span className={`text-xs font-extrabold uppercase tracking-wide flex items-center gap-1.5 ${newEqTrackPermit ? 'text-slate-900 dark:text-white' : 'text-slate-400 dark:text-slate-500'}`}>
+                          <span className={`w-2 h-2 rounded-full ${newEqTrackPermit ? 'bg-indigo-500' : 'bg-slate-300 dark:bg-slate-600'}`}></span>
+                          1. Giấy Phép
+                        </span>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={newEqTrackPermit}
+                          aria-label="Bật hoặc tắt mục 1. Giấy phép"
+                          onClick={() => setNewEqTrackPermit(v => !v)}
+                          className={`inline-flex items-center gap-2 px-2 py-0.5 rounded-lg border text-[11px] font-semibold transition-colors cursor-pointer shrink-0 ${
+                            newEqTrackPermit
+                              ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
+                              : 'bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400'
+                          }`}
+                        >
+                          <span className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors ${newEqTrackPermit ? 'bg-emerald-600' : 'bg-slate-300 dark:bg-slate-600'}`}>
+                            <span className={`inline-block h-3 w-3 transform rounded-full bg-white shadow-xs transition-transform ${newEqTrackPermit ? 'translate-x-3.5' : 'translate-x-0.5'}`} />
+                          </span>
+                          <span className="whitespace-nowrap">{newEqTrackPermit ? 'Đang bật' : 'Đã tắt'}</span>
+                        </button>
+                      </div>
+                      {newEqTrackPermit && (
+                        <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                          Nhập Ngày cấp để tự tính Ngày hết hạn (hoặc nhập thủ công)
+                        </span>
+                      )}
                     </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-                      <div>
-                        <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Số giấy phép:</label>
-                        <input
-                          type="text"
-                          placeholder="VD: GPHĐ-BYT/2026"
-                          value={newEqPermitNumber}
-                          onChange={e => setNewEqPermitNumber(e.target.value)}
-                          className="w-full p-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl outline-none focus:ring-2 focus:ring-indigo-500 font-semibold"
-                        />
+                    {newEqTrackPermit ? (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                        <div>
+                          <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Số giấy phép:</label>
+                          <input
+                            type="text"
+                            placeholder="VD: GPHĐ-BYT/2026"
+                            value={newEqPermitNumber}
+                            onChange={e => setNewEqPermitNumber(e.target.value)}
+                            className="w-full p-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl outline-none focus:ring-2 focus:ring-indigo-500 font-semibold"
+                          />
+                        </div>
+                        <div>
+                          <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Ngày cấp:</label>
+                          <input
+                            type="date"
+                            value={newEqPermitIssueDate}
+                            onChange={e => {
+                              const val = e.target.value;
+                              setNewEqPermitIssueDate(val);
+                              if (val && newEqPermitDuration > 0) {
+                                setNewEqPermitExpiry(addMonthsToISODate(val, newEqPermitDuration));
+                                setPermitExpiryManual(false);
+                              }
+                            }}
+                            className="w-full p-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl outline-none focus:ring-2 focus:ring-indigo-500"
+                          />
+                        </div>
+                        <div>
+                          <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Thời hạn (tháng):</label>
+                          <input
+                            type="number"
+                            min={1}
+                            max={240}
+                            value={newEqPermitDuration}
+                            onChange={e => {
+                              const months = Math.max(1, parseInt(e.target.value, 10) || 1);
+                              setNewEqPermitDuration(months);
+                              if (newEqPermitIssueDate) {
+                                setNewEqPermitExpiry(addMonthsToISODate(newEqPermitIssueDate, months));
+                                setPermitExpiryManual(false);
+                              }
+                            }}
+                            className="w-full p-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl outline-none focus:ring-2 focus:ring-indigo-500 font-bold"
+                          />
+                        </div>
+                        <div>
+                          <label className="flex items-center justify-between font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                            <span>Ngày hết hạn:</span>
+                            {newEqPermitExpiry && (
+                              <span className={`text-[10px] font-bold ${permitExpiryManual ? 'text-amber-600 dark:text-amber-400' : 'text-emerald-600 dark:text-emerald-400'}`}>
+                                {permitExpiryManual ? 'Thủ công' : 'Tự động'}
+                              </span>
+                            )}
+                          </label>
+                          <input
+                            type="date"
+                            value={newEqPermitExpiry}
+                            onChange={e => {
+                              setNewEqPermitExpiry(e.target.value);
+                              setPermitExpiryManual(true);
+                            }}
+                            className="w-full p-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl outline-none focus:ring-2 focus:ring-indigo-500 font-semibold"
+                          />
+                        </div>
                       </div>
-                      <div>
-                        <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Ngày cấp:</label>
-                        <input
-                          type="date"
-                          value={newEqPermitIssueDate}
-                          onChange={e => {
-                            const val = e.target.value;
-                            setNewEqPermitIssueDate(val);
-                            if (val && newEqPermitDuration > 0) {
-                              setNewEqPermitExpiry(addMonthsToISODate(val, newEqPermitDuration));
-                              setPermitExpiryManual(false);
-                            }
-                          }}
-                          className="w-full p-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl outline-none focus:ring-2 focus:ring-indigo-500"
-                        />
-                      </div>
-                      <div>
-                        <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Thời hạn (tháng):</label>
-                        <input
-                          type="number"
-                          min={1}
-                          max={240}
-                          value={newEqPermitDuration}
-                          onChange={e => {
-                            const months = Math.max(1, parseInt(e.target.value, 10) || 1);
-                            setNewEqPermitDuration(months);
-                            if (newEqPermitIssueDate) {
-                              setNewEqPermitExpiry(addMonthsToISODate(newEqPermitIssueDate, months));
-                              setPermitExpiryManual(false);
-                            }
-                          }}
-                          className="w-full p-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl outline-none focus:ring-2 focus:ring-indigo-500 font-bold"
-                        />
-                      </div>
-                      <div>
-                        <label className="flex items-center justify-between font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                          <span>Ngày hết hạn:</span>
-                          {newEqPermitExpiry && (
-                            <span className={`text-[10px] font-bold ${permitExpiryManual ? 'text-amber-600 dark:text-amber-400' : 'text-emerald-600 dark:text-emerald-400'}`}>
-                              {permitExpiryManual ? 'Thủ công' : 'Tự động'}
-                            </span>
-                          )}
-                        </label>
-                        <input
-                          type="date"
-                          value={newEqPermitExpiry}
-                          onChange={e => {
-                            setNewEqPermitExpiry(e.target.value);
-                            setPermitExpiryManual(true);
-                          }}
-                          className="w-full p-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl outline-none focus:ring-2 focus:ring-indigo-500 font-semibold"
-                        />
-                      </div>
-                    </div>
+                    ) : (
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Đã tắt mục Giấy phép — thiết bị này không yêu cầu theo dõi Giấy phép.
+                      </p>
+                    )}
                   </div>
 
                   {/* 2.2 KIỂM ĐỊNH */}
-                  <div className="p-3.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 space-y-3">
-                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-800 pb-2">
-                      <span className="text-xs font-extrabold text-slate-900 dark:text-white uppercase tracking-wide flex items-center gap-1.5">
-                        <span className="w-2 h-2 rounded-full bg-sky-500"></span>
-                        2. Kiểm Định
-                      </span>
-                      <div className="flex items-center gap-2">
-                        <input
-                          type="text"
-                          placeholder="Số chứng chỉ KĐ (tùy chọn)"
-                          value={newEqCalibNumber}
-                          onChange={e => setNewEqCalibNumber(e.target.value)}
-                          className="px-2.5 py-1 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 rounded-lg text-[11px] outline-none focus:ring-2 focus:ring-sky-500 w-40"
-                        />
-                        <input
-                          type="text"
-                          placeholder="Đơn vị KĐ (Quatest...)"
-                          value={newEqCalibAgency}
-                          onChange={e => setNewEqCalibAgency(e.target.value)}
-                          className="px-2.5 py-1 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 rounded-lg text-[11px] outline-none focus:ring-2 focus:ring-sky-500 w-40"
-                        />
+                  <div className={`p-3.5 rounded-xl border space-y-3 transition-colors ${newEqTrackCalibration ? 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700' : 'bg-slate-50/70 dark:bg-slate-900/40 border-dashed border-slate-200 dark:border-slate-800'}`}>
+                    <div className={`flex flex-wrap items-center justify-between gap-2 ${newEqTrackCalibration ? 'border-b border-slate-100 dark:border-slate-800 pb-2' : ''}`}>
+                      <div className="flex items-center gap-3">
+                        <span className={`text-xs font-extrabold uppercase tracking-wide flex items-center gap-1.5 ${newEqTrackCalibration ? 'text-slate-900 dark:text-white' : 'text-slate-400 dark:text-slate-500'}`}>
+                          <span className={`w-2 h-2 rounded-full ${newEqTrackCalibration ? 'bg-sky-500' : 'bg-slate-300 dark:bg-slate-600'}`}></span>
+                          2. Kiểm Định
+                        </span>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={newEqTrackCalibration}
+                          aria-label="Bật hoặc tắt mục 2. Kiểm định"
+                          onClick={() => setNewEqTrackCalibration(v => !v)}
+                          className={`inline-flex items-center gap-2 px-2 py-0.5 rounded-lg border text-[11px] font-semibold transition-colors cursor-pointer shrink-0 ${
+                            newEqTrackCalibration
+                              ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
+                              : 'bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400'
+                          }`}
+                        >
+                          <span className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors ${newEqTrackCalibration ? 'bg-emerald-600' : 'bg-slate-300 dark:bg-slate-600'}`}>
+                            <span className={`inline-block h-3 w-3 transform rounded-full bg-white shadow-xs transition-transform ${newEqTrackCalibration ? 'translate-x-3.5' : 'translate-x-0.5'}`} />
+                          </span>
+                          <span className="whitespace-nowrap">{newEqTrackCalibration ? 'Đang bật' : 'Đã tắt'}</span>
+                        </button>
                       </div>
+                      {newEqTrackCalibration && (
+                        <div className="flex items-center gap-2">
+                          <input
+                            type="text"
+                            placeholder="Số chứng chỉ KĐ (tùy chọn)"
+                            value={newEqCalibNumber}
+                            onChange={e => setNewEqCalibNumber(e.target.value)}
+                            className="px-2.5 py-1 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 rounded-lg text-[11px] outline-none focus:ring-2 focus:ring-sky-500 w-40"
+                          />
+                          <input
+                            type="text"
+                            placeholder="Đơn vị KĐ (Quatest...)"
+                            value={newEqCalibAgency}
+                            onChange={e => setNewEqCalibAgency(e.target.value)}
+                            className="px-2.5 py-1 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 rounded-lg text-[11px] outline-none focus:ring-2 focus:ring-sky-500 w-40"
+                          />
+                        </div>
+                      )}
                     </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                      <div>
-                        <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Ngày kiểm định:</label>
-                        <input
-                          type="date"
-                          value={newEqCalibDate}
-                          onChange={e => {
-                            const val = e.target.value;
-                            setNewEqCalibDate(val);
-                            if (val && newEqCalibDuration > 0) {
-                              setNewEqCalibExpiry(addMonthsToISODate(val, newEqCalibDuration));
-                              setCalibExpiryManual(false);
-                            }
-                          }}
-                          className="w-full p-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl outline-none focus:ring-2 focus:ring-sky-500"
-                        />
+                    {newEqTrackCalibration ? (
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                        <div>
+                          <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Ngày kiểm định:</label>
+                          <input
+                            type="date"
+                            value={newEqCalibDate}
+                            onChange={e => {
+                              const val = e.target.value;
+                              setNewEqCalibDate(val);
+                              if (val && newEqCalibDuration > 0) {
+                                setNewEqCalibExpiry(addMonthsToISODate(val, newEqCalibDuration));
+                                setCalibExpiryManual(false);
+                              }
+                            }}
+                            className="w-full p-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl outline-none focus:ring-2 focus:ring-sky-500"
+                          />
+                        </div>
+                        <div>
+                          <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Thời hạn (tháng):</label>
+                          <input
+                            type="number"
+                            min={1}
+                            max={120}
+                            value={newEqCalibDuration}
+                            onChange={e => {
+                              const months = Math.max(1, parseInt(e.target.value, 10) || 1);
+                              setNewEqCalibDuration(months);
+                              if (newEqCalibDate) {
+                                setNewEqCalibExpiry(addMonthsToISODate(newEqCalibDate, months));
+                                setCalibExpiryManual(false);
+                              }
+                            }}
+                            className="w-full p-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl outline-none focus:ring-2 focus:ring-sky-500 font-bold"
+                          />
+                        </div>
+                        <div>
+                          <label className="flex items-center justify-between font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                            <span>Ngày hết hạn:</span>
+                            {newEqCalibExpiry && (
+                              <span className={`text-[10px] font-bold ${calibExpiryManual ? 'text-amber-600 dark:text-amber-400' : 'text-emerald-600 dark:text-emerald-400'}`}>
+                                {calibExpiryManual ? 'Thủ công' : 'Tự động'}
+                              </span>
+                            )}
+                          </label>
+                          <input
+                            type="date"
+                            value={newEqCalibExpiry}
+                            onChange={e => {
+                              setNewEqCalibExpiry(e.target.value);
+                              setCalibExpiryManual(true);
+                            }}
+                            className="w-full p-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl outline-none focus:ring-2 focus:ring-sky-500 font-semibold"
+                          />
+                        </div>
                       </div>
-                      <div>
-                        <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Thời hạn (tháng):</label>
-                        <input
-                          type="number"
-                          min={1}
-                          max={120}
-                          value={newEqCalibDuration}
-                          onChange={e => {
-                            const months = Math.max(1, parseInt(e.target.value, 10) || 1);
-                            setNewEqCalibDuration(months);
-                            if (newEqCalibDate) {
-                              setNewEqCalibExpiry(addMonthsToISODate(newEqCalibDate, months));
-                              setCalibExpiryManual(false);
-                            }
-                          }}
-                          className="w-full p-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl outline-none focus:ring-2 focus:ring-sky-500 font-bold"
-                        />
-                      </div>
-                      <div>
-                        <label className="flex items-center justify-between font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                          <span>Ngày hết hạn:</span>
-                          {newEqCalibExpiry && (
-                            <span className={`text-[10px] font-bold ${calibExpiryManual ? 'text-amber-600 dark:text-amber-400' : 'text-emerald-600 dark:text-emerald-400'}`}>
-                              {calibExpiryManual ? 'Thủ công' : 'Tự động'}
-                            </span>
-                          )}
-                        </label>
-                        <input
-                          type="date"
-                          value={newEqCalibExpiry}
-                          onChange={e => {
-                            setNewEqCalibExpiry(e.target.value);
-                            setCalibExpiryManual(true);
-                          }}
-                          className="w-full p-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl outline-none focus:ring-2 focus:ring-sky-500 font-semibold"
-                        />
-                      </div>
-                    </div>
+                    ) : (
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Đã tắt mục Kiểm định — thiết bị này không yêu cầu theo dõi Kiểm định / Hiệu chuẩn.
+                      </p>
+                    )}
                   </div>
 
                   {/* 2.3 KIỂM XẠ */}
-                  <div className="p-3.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 space-y-3">
-                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-800 pb-2">
-                      <span className="text-xs font-extrabold text-slate-900 dark:text-white uppercase tracking-wide flex items-center gap-1.5">
-                        <span className="w-2 h-2 rounded-full bg-amber-500"></span>
-                        3. Kiểm Xạ
-                      </span>
-                      <input
-                        type="text"
-                        placeholder="Số GP ATBX (nếu có: GP-ATBX-...)"
-                        value={newEqRadLicense}
-                        onChange={e => setNewEqRadLicense(e.target.value)}
-                        className="px-2.5 py-1 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 rounded-lg text-[11px] outline-none focus:ring-2 focus:ring-amber-500 w-56"
-                      />
+                  <div className={`p-3.5 rounded-xl border space-y-3 transition-colors ${newEqTrackRadiation ? 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700' : 'bg-slate-50/70 dark:bg-slate-900/40 border-dashed border-slate-200 dark:border-slate-800'}`}>
+                    <div className={`flex flex-wrap items-center justify-between gap-2 ${newEqTrackRadiation ? 'border-b border-slate-100 dark:border-slate-800 pb-2' : ''}`}>
+                      <div className="flex items-center gap-3">
+                        <span className={`text-xs font-extrabold uppercase tracking-wide flex items-center gap-1.5 ${newEqTrackRadiation ? 'text-slate-900 dark:text-white' : 'text-slate-400 dark:text-slate-500'}`}>
+                          <span className={`w-2 h-2 rounded-full ${newEqTrackRadiation ? 'bg-amber-500' : 'bg-slate-300 dark:bg-slate-600'}`}></span>
+                          3. Kiểm Xạ
+                        </span>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={newEqTrackRadiation}
+                          aria-label="Bật hoặc tắt mục 3. Kiểm xạ"
+                          onClick={() => setNewEqTrackRadiation(v => !v)}
+                          className={`inline-flex items-center gap-2 px-2 py-0.5 rounded-lg border text-[11px] font-semibold transition-colors cursor-pointer shrink-0 ${
+                            newEqTrackRadiation
+                              ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
+                              : 'bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400'
+                          }`}
+                        >
+                          <span className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors ${newEqTrackRadiation ? 'bg-emerald-600' : 'bg-slate-300 dark:bg-slate-600'}`}>
+                            <span className={`inline-block h-3 w-3 transform rounded-full bg-white shadow-xs transition-transform ${newEqTrackRadiation ? 'translate-x-3.5' : 'translate-x-0.5'}`} />
+                          </span>
+                          <span className="whitespace-nowrap">{newEqTrackRadiation ? 'Đang bật' : 'Đã tắt'}</span>
+                        </button>
+                      </div>
+                      {newEqTrackRadiation && (
+                        <input
+                          type="text"
+                          placeholder="Số GP ATBX (nếu có: GP-ATBX-...)"
+                          value={newEqRadLicense}
+                          onChange={e => setNewEqRadLicense(e.target.value)}
+                          className="px-2.5 py-1 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 rounded-lg text-[11px] outline-none focus:ring-2 focus:ring-amber-500 w-56"
+                        />
+                      )}
                     </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                      <div>
-                        <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Ngày kiểm xạ:</label>
-                        <input
-                          type="date"
-                          value={newEqRadSurveyDate}
-                          onChange={e => {
-                            const val = e.target.value;
-                            setNewEqRadSurveyDate(val);
-                            if (val && newEqRadSurveyDuration > 0) {
-                              setNewEqRadSurveyExpiry(addMonthsToISODate(val, newEqRadSurveyDuration));
-                              setRadExpiryManual(false);
-                            }
-                          }}
-                          className="w-full p-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl outline-none focus:ring-2 focus:ring-amber-500"
-                        />
+                    {newEqTrackRadiation ? (
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                        <div>
+                          <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Ngày kiểm xạ:</label>
+                          <input
+                            type="date"
+                            value={newEqRadSurveyDate}
+                            onChange={e => {
+                              const val = e.target.value;
+                              setNewEqRadSurveyDate(val);
+                              if (val && newEqRadSurveyDuration > 0) {
+                                setNewEqRadSurveyExpiry(addMonthsToISODate(val, newEqRadSurveyDuration));
+                                setRadExpiryManual(false);
+                              }
+                            }}
+                            className="w-full p-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl outline-none focus:ring-2 focus:ring-amber-500"
+                          />
+                        </div>
+                        <div>
+                          <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Thời hạn (tháng):</label>
+                          <input
+                            type="number"
+                            min={1}
+                            max={120}
+                            value={newEqRadSurveyDuration}
+                            onChange={e => {
+                              const months = Math.max(1, parseInt(e.target.value, 10) || 1);
+                              setNewEqRadSurveyDuration(months);
+                              if (newEqRadSurveyDate) {
+                                setNewEqRadSurveyExpiry(addMonthsToISODate(newEqRadSurveyDate, months));
+                                setRadExpiryManual(false);
+                              }
+                            }}
+                            className="w-full p-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl outline-none focus:ring-2 focus:ring-amber-500 font-bold"
+                          />
+                        </div>
+                        <div>
+                          <label className="flex items-center justify-between font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                            <span>Ngày hết hạn:</span>
+                            {newEqRadSurveyExpiry && (
+                              <span className={`text-[10px] font-bold ${radExpiryManual ? 'text-amber-600 dark:text-amber-400' : 'text-emerald-600 dark:text-emerald-400'}`}>
+                                {radExpiryManual ? 'Thủ công' : 'Tự động'}
+                              </span>
+                            )}
+                          </label>
+                          <input
+                            type="date"
+                            value={newEqRadSurveyExpiry}
+                            onChange={e => {
+                              setNewEqRadSurveyExpiry(e.target.value);
+                              setRadExpiryManual(true);
+                            }}
+                            className="w-full p-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl outline-none focus:ring-2 focus:ring-amber-500 font-semibold"
+                          />
+                        </div>
                       </div>
-                      <div>
-                        <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Thời hạn (tháng):</label>
-                        <input
-                          type="number"
-                          min={1}
-                          max={120}
-                          value={newEqRadSurveyDuration}
-                          onChange={e => {
-                            const months = Math.max(1, parseInt(e.target.value, 10) || 1);
-                            setNewEqRadSurveyDuration(months);
-                            if (newEqRadSurveyDate) {
-                              setNewEqRadSurveyExpiry(addMonthsToISODate(newEqRadSurveyDate, months));
-                              setRadExpiryManual(false);
-                            }
-                          }}
-                          className="w-full p-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl outline-none focus:ring-2 focus:ring-amber-500 font-bold"
-                        />
-                      </div>
-                      <div>
-                        <label className="flex items-center justify-between font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                          <span>Ngày hết hạn:</span>
-                          {newEqRadSurveyExpiry && (
-                            <span className={`text-[10px] font-bold ${radExpiryManual ? 'text-amber-600 dark:text-amber-400' : 'text-emerald-600 dark:text-emerald-400'}`}>
-                              {radExpiryManual ? 'Thủ công' : 'Tự động'}
-                            </span>
-                          )}
-                        </label>
-                        <input
-                          type="date"
-                          value={newEqRadSurveyExpiry}
-                          onChange={e => {
-                            setNewEqRadSurveyExpiry(e.target.value);
-                            setRadExpiryManual(true);
-                          }}
-                          className="w-full p-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl outline-none focus:ring-2 focus:ring-amber-500 font-semibold"
-                        />
-                      </div>
-                    </div>
+                    ) : (
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Đã tắt mục Kiểm xạ — thiết bị này không sử dụng nguồn bức xạ / không theo dõi ATBX.
+                      </p>
+                    )}
                   </div>
 
                   {/* 2.4 BẢO DƯỠNG */}
-                  <div className="p-3.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 space-y-3">
-                    <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-2">
-                      <span className="text-xs font-extrabold text-slate-900 dark:text-white uppercase tracking-wide flex items-center gap-1.5">
-                        <span className="w-2 h-2 rounded-full bg-emerald-500"></span>
-                        4. Bảo Dưỡng
-                      </span>
-                      <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                        Tự động tính hạn kế tiếp từ Ngày bảo dưỡng + Thời hạn
-                      </span>
+                  <div className={`p-3.5 rounded-xl border space-y-3 transition-colors ${newEqTrackMaintenance ? 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700' : 'bg-slate-50/70 dark:bg-slate-900/40 border-dashed border-slate-200 dark:border-slate-800'}`}>
+                    <div className={`flex flex-wrap items-center justify-between gap-2 ${newEqTrackMaintenance ? 'border-b border-slate-100 dark:border-slate-800 pb-2' : ''}`}>
+                      <div className="flex items-center gap-3">
+                        <span className={`text-xs font-extrabold uppercase tracking-wide flex items-center gap-1.5 ${newEqTrackMaintenance ? 'text-slate-900 dark:text-white' : 'text-slate-400 dark:text-slate-500'}`}>
+                          <span className={`w-2 h-2 rounded-full ${newEqTrackMaintenance ? 'bg-emerald-500' : 'bg-slate-300 dark:bg-slate-600'}`}></span>
+                          4. Bảo Dưỡng
+                        </span>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={newEqTrackMaintenance}
+                          aria-label="Bật hoặc tắt mục 4. Bảo dưỡng"
+                          onClick={() => setNewEqTrackMaintenance(v => !v)}
+                          className={`inline-flex items-center gap-2 px-2 py-0.5 rounded-lg border text-[11px] font-semibold transition-colors cursor-pointer shrink-0 ${
+                            newEqTrackMaintenance
+                              ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
+                              : 'bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400'
+                          }`}
+                        >
+                          <span className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors ${newEqTrackMaintenance ? 'bg-emerald-600' : 'bg-slate-300 dark:bg-slate-600'}`}>
+                            <span className={`inline-block h-3 w-3 transform rounded-full bg-white shadow-xs transition-transform ${newEqTrackMaintenance ? 'translate-x-3.5' : 'translate-x-0.5'}`} />
+                          </span>
+                          <span className="whitespace-nowrap">{newEqTrackMaintenance ? 'Đang bật' : 'Đã tắt'}</span>
+                        </button>
+                      </div>
+                      {newEqTrackMaintenance && (
+                        <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                          Tự động tính hạn kế tiếp từ Ngày bảo dưỡng + Thời hạn
+                        </span>
+                      )}
                     </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                      <div>
-                        <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Ngày bảo dưỡng:</label>
-                        <input
-                          type="date"
-                          value={newEqLastMaintDate}
-                          onChange={e => {
-                            const val = e.target.value;
-                            setNewEqLastMaintDate(val);
-                            if (val && newEqInterval > 0) {
-                              setNewEqNextMaintDate(addMonthsToISODate(val, newEqInterval));
-                              setMaintExpiryManual(false);
-                            }
-                          }}
-                          className="w-full p-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl outline-none focus:ring-2 focus:ring-emerald-500"
-                        />
+                    {newEqTrackMaintenance ? (
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                        <div>
+                          <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Ngày bảo dưỡng:</label>
+                          <input
+                            type="date"
+                            value={newEqLastMaintDate}
+                            onChange={e => {
+                              const val = e.target.value;
+                              setNewEqLastMaintDate(val);
+                              if (val && newEqInterval > 0) {
+                                setNewEqNextMaintDate(addMonthsToISODate(val, newEqInterval));
+                                setMaintExpiryManual(false);
+                              }
+                            }}
+                            className="w-full p-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl outline-none focus:ring-2 focus:ring-emerald-500"
+                          />
+                        </div>
+                        <div>
+                          <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Thời hạn (tháng):</label>
+                          <input
+                            type="number"
+                            min={1}
+                            max={60}
+                            value={newEqInterval}
+                            onChange={e => {
+                              const months = Math.max(1, parseInt(e.target.value, 10) || 1);
+                              setNewEqInterval(months);
+                              if (newEqLastMaintDate) {
+                                setNewEqNextMaintDate(addMonthsToISODate(newEqLastMaintDate, months));
+                                setMaintExpiryManual(false);
+                              }
+                            }}
+                            className="w-full p-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl outline-none focus:ring-2 focus:ring-emerald-500 font-bold"
+                          />
+                        </div>
+                        <div>
+                          <label className="flex items-center justify-between font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                            <span>Ngày hết hạn:</span>
+                            {newEqNextMaintDate && (
+                              <span className={`text-[10px] font-bold ${maintExpiryManual ? 'text-amber-600 dark:text-amber-400' : 'text-emerald-600 dark:text-emerald-400'}`}>
+                                {maintExpiryManual ? 'Thủ công' : 'Tự động'}
+                              </span>
+                            )}
+                          </label>
+                          <input
+                            type="date"
+                            value={newEqNextMaintDate}
+                            onChange={e => {
+                              setNewEqNextMaintDate(e.target.value);
+                              setMaintExpiryManual(true);
+                            }}
+                            className="w-full p-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl outline-none focus:ring-2 focus:ring-emerald-500 font-semibold"
+                          />
+                        </div>
                       </div>
-                      <div>
-                        <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Thời hạn (tháng):</label>
-                        <input
-                          type="number"
-                          min={1}
-                          max={60}
-                          value={newEqInterval}
-                          onChange={e => {
-                            const months = Math.max(1, parseInt(e.target.value, 10) || 1);
-                            setNewEqInterval(months);
-                            if (newEqLastMaintDate) {
-                              setNewEqNextMaintDate(addMonthsToISODate(newEqLastMaintDate, months));
-                              setMaintExpiryManual(false);
-                            }
-                          }}
-                          className="w-full p-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl outline-none focus:ring-2 focus:ring-emerald-500 font-bold"
-                        />
-                      </div>
-                      <div>
-                        <label className="flex items-center justify-between font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                          <span>Ngày hết hạn:</span>
-                          {newEqNextMaintDate && (
-                            <span className={`text-[10px] font-bold ${maintExpiryManual ? 'text-amber-600 dark:text-amber-400' : 'text-emerald-600 dark:text-emerald-400'}`}>
-                              {maintExpiryManual ? 'Thủ công' : 'Tự động'}
-                            </span>
-                          )}
-                        </label>
-                        <input
-                          type="date"
-                          value={newEqNextMaintDate}
-                          onChange={e => {
-                            setNewEqNextMaintDate(e.target.value);
-                            setMaintExpiryManual(true);
-                          }}
-                          className="w-full p-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl outline-none focus:ring-2 focus:ring-emerald-500 font-semibold"
-                        />
-                      </div>
-                    </div>
+                    ) : (
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Đã tắt mục Bảo dưỡng — thiết bị này không theo dõi chu kỳ bảo dưỡng định kỳ.
+                      </p>
+                    )}
                   </div>
 
                   {/* 2.5 GHI CHÚ */}

@@ -10,6 +10,7 @@ import { formatDateVN, formatDateTimeVN, getTodayISODateVN, getNowVNString, isDa
 import { formatRoomStorageValue, formatUniqueUnitLabel, resolveRoomDisplay } from '../../utils/roomDisplay';
 import { SearchableCombobox, ComboboxOption } from '../common/SearchableCombobox';
 import { filterActiveStaffDisplayName, filterActiveStaffProfiles, getInactiveStaffMatchers } from '../../utils/staffStatus';
+import { resolveEquipmentTrackingToggles } from '../../utils/operationalAlerts';
 import {
   MANAGEMENT_TIER_META,
   resolveEffectiveUserAccess,
@@ -169,6 +170,12 @@ export const EquipmentDetailModal: React.FC<EquipmentDetailModalProps> = ({
   // 2.5 Ghi chú
   const [editNotes, setEditNotes] = useState(equipment.notes || '');
 
+  // 2.6 Bật/tắt theo dõi từng mục trong Phần 2
+  const [editTrackPermit, setEditTrackPermit] = useState<boolean>(equipment.trackingToggles?.permit !== false);
+  const [editTrackCalibration, setEditTrackCalibration] = useState<boolean>(equipment.trackingToggles?.calibration !== false);
+  const [editTrackRadiation, setEditTrackRadiation] = useState<boolean>(equipment.trackingToggles?.radiation !== false);
+  const [editTrackMaintenance, setEditTrackMaintenance] = useState<boolean>(equipment.trackingToggles?.maintenance !== false);
+
   // Quick Status change
   const [isChangingStatus, setIsChangingStatus] = useState(false);
   const [currentStatus, setCurrentStatus] = useState<EquipmentStatus>(equipment.status || 'Hoạt động tốt');
@@ -248,6 +255,10 @@ export const EquipmentDetailModal: React.FC<EquipmentDetailModalProps> = ({
     setEditLastMaintenanceDate(equipment.lastMaintenanceDate || '');
     setEditNextMaintenanceDate(equipment.nextMaintenanceDate || '');
     setEditNotes(equipment.notes || '');
+    setEditTrackPermit(equipment.trackingToggles?.permit !== false);
+    setEditTrackCalibration(equipment.trackingToggles?.calibration !== false);
+    setEditTrackRadiation(equipment.trackingToggles?.radiation !== false);
+    setEditTrackMaintenance(equipment.trackingToggles?.maintenance !== false);
 
     setCurrentStatus(equipment.status || 'Hoạt động tốt');
   }, [equipment]);
@@ -391,6 +402,12 @@ export const EquipmentDetailModal: React.FC<EquipmentDetailModalProps> = ({
       maintenanceIntervalMonths: Number(editMaintenanceIntervalMonths) || 3,
       lastMaintenanceDate: editLastMaintenanceDate || equipment.lastMaintenanceDate,
       nextMaintenanceDate: editNextMaintenanceDate || equipment.nextMaintenanceDate,
+      trackingToggles: {
+        permit: editTrackPermit,
+        calibration: editTrackCalibration,
+        radiation: editTrackRadiation,
+        maintenance: editTrackMaintenance
+      },
       notes: editNotes.trim() || undefined
     };
 
@@ -421,6 +438,10 @@ export const EquipmentDetailModal: React.FC<EquipmentDetailModalProps> = ({
     setEditLastMaintenanceDate(equipment.lastMaintenanceDate || '');
     setEditNextMaintenanceDate(equipment.nextMaintenanceDate || '');
     setEditNotes(equipment.notes || '');
+    setEditTrackPermit(equipment.trackingToggles?.permit !== false);
+    setEditTrackCalibration(equipment.trackingToggles?.calibration !== false);
+    setEditTrackRadiation(equipment.trackingToggles?.radiation !== false);
+    setEditTrackMaintenance(equipment.trackingToggles?.maintenance !== false);
     setIsEditingDocs(false);
   };
 
@@ -641,10 +662,12 @@ export const EquipmentDetailModal: React.FC<EquipmentDetailModalProps> = ({
     return opts;
   }, [selectableRooms, editRoom]);
 
-  const isNextMaintenanceOverdue = isDatePastVN(equipment.nextMaintenanceDate);
+  const tracking = resolveEquipmentTrackingToggles(equipment);
+  const isNextMaintenanceOverdue = tracking.maintenance ? isDatePastVN(equipment.nextMaintenanceDate) : false;
   const radExpirySummary = equipment.radiationSurveyExpiry || equipment.radiationLicenseExpiry;
-  const isRadiationOverdue = radExpirySummary ? isDatePastVN(radExpirySummary) : false;
-  const isCalibrationOverdue = equipment.calibrationExpiry ? isDatePastVN(equipment.calibrationExpiry) : false;
+  const isRadiationOverdue = tracking.radiation && radExpirySummary ? isDatePastVN(radExpirySummary) : false;
+  const isCalibrationOverdue = tracking.calibration && equipment.calibrationExpiry ? isDatePastVN(equipment.calibrationExpiry) : false;
+  const isPermitOverdue = tracking.permit && equipment.operatingPermitExpiry ? isDatePastVN(equipment.operatingPermitExpiry) : false;
 
   return (
     <div id="equipment-detail-modal-backdrop" className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-3 sm:p-5 overflow-y-auto">
@@ -778,8 +801,14 @@ export const EquipmentDetailModal: React.FC<EquipmentDetailModalProps> = ({
             <span className="text-[11px] text-[#263445] dark:text-slate-300 font-bold flex items-center gap-1">
               <Calendar className="w-3 h-3 text-amber-500" /> Lịch Bảo Dưỡng
             </span>
-            <p className={`text-xs font-bold mt-1 ${isNextMaintenanceOverdue ? 'text-red-600 dark:text-red-400' : 'text-[#263445] dark:text-slate-100'}`}>
-              {formatDateVN(equipment.nextMaintenanceDate)} {isNextMaintenanceOverdue && '⚠️ Quá hạn'}
+            <p className={`text-xs font-bold mt-1 ${!tracking.maintenance ? 'text-slate-400 dark:text-slate-500 font-medium' : isNextMaintenanceOverdue ? 'text-red-600 dark:text-red-400' : 'text-[#263445] dark:text-slate-100'}`}>
+              {tracking.maintenance ? (
+                <>
+                  {formatDateVN(equipment.nextMaintenanceDate)} {isNextMaintenanceOverdue && '⚠️ Quá hạn'}
+                </>
+              ) : (
+                'Không áp dụng'
+              )}
             </p>
           </div>
 
@@ -787,8 +816,14 @@ export const EquipmentDetailModal: React.FC<EquipmentDetailModalProps> = ({
             <span className="text-[11px] text-[#155A9C] dark:text-sky-300 font-bold flex items-center gap-1">
               <ShieldCheck className="w-3 h-3 text-[#1976D2]" /> Hạn Kiểm Định
             </span>
-            <p className={`text-xs font-bold mt-1 ${isCalibrationOverdue ? 'text-red-600 dark:text-red-400' : 'text-[#263445] dark:text-slate-100'}`}>
-              {equipment.calibrationExpiry ? formatDateVN(equipment.calibrationExpiry) : 'Định kỳ hàng năm'} {isCalibrationOverdue && '⚠️ Quá hạn'}
+            <p className={`text-xs font-bold mt-1 ${!tracking.calibration ? 'text-slate-400 dark:text-slate-500 font-medium' : isCalibrationOverdue ? 'text-red-600 dark:text-red-400' : 'text-[#263445] dark:text-slate-100'}`}>
+              {tracking.calibration ? (
+                <>
+                  {equipment.calibrationExpiry ? formatDateVN(equipment.calibrationExpiry) : 'Định kỳ hàng năm'} {isCalibrationOverdue && '⚠️ Quá hạn'}
+                </>
+              ) : (
+                'Không áp dụng'
+              )}
             </p>
           </div>
 
@@ -796,8 +831,16 @@ export const EquipmentDetailModal: React.FC<EquipmentDetailModalProps> = ({
             <span className="text-[11px] text-amber-700 dark:text-amber-300 font-bold flex items-center gap-1">
               <Award className="w-3 h-3 text-amber-500" /> Hạn Cấp Phép & Kiểm Xạ
             </span>
-            <p className={`text-xs font-bold mt-1 ${isRadiationOverdue ? 'text-red-600 dark:text-red-400' : 'text-[#263445] dark:text-slate-100'}`}>
-              {radExpirySummary ? `KX: ${formatDateVN(radExpirySummary)}` : (equipment.operatingPermitExpiry ? `GP: ${formatDateVN(equipment.operatingPermitExpiry)}` : 'Đang cập nhật')} {isRadiationOverdue && '⚠️ Quá hạn'}
+            <p className={`text-xs font-bold mt-1 ${!tracking.radiation && !tracking.permit ? 'text-slate-400 dark:text-slate-500 font-medium' : (isRadiationOverdue || isPermitOverdue) ? 'text-red-600 dark:text-red-400' : 'text-[#263445] dark:text-slate-100'}`}>
+              {!tracking.radiation && !tracking.permit ? (
+                'Không áp dụng'
+              ) : tracking.radiation && radExpirySummary ? (
+                <>KX: {formatDateVN(radExpirySummary)} {isRadiationOverdue && '⚠️ Quá hạn'}</>
+              ) : tracking.permit && equipment.operatingPermitExpiry ? (
+                <>GP: {formatDateVN(equipment.operatingPermitExpiry)} {isPermitOverdue && '⚠️ Quá hạn'}</>
+              ) : (
+                'Đang cập nhật'
+              )}
             </p>
           </div>
         </div>
@@ -1296,7 +1339,13 @@ export const EquipmentDetailModal: React.FC<EquipmentDetailModalProps> = ({
                 <div>
                   <h4 className="font-bold text-[#155A9C] dark:text-blue-200 text-sm">Lịch Bảo Dưỡng & Hiệu Chuẩn Định Kỳ</h4>
                   <p className="text-xs text-[#263445] dark:text-blue-300 mt-0.5">
-                    Chu kỳ quy định: <strong className="font-bold">{equipment.maintenanceIntervalMonths} tháng/lần</strong>. Hạn tiếp theo: <strong className="font-bold">{formatDateVN(equipment.nextMaintenanceDate)}</strong>
+                    {tracking.maintenance ? (
+                      <>
+                        Chu kỳ quy định: <strong className="font-bold">{equipment.maintenanceIntervalMonths} tháng/lần</strong>. Hạn tiếp theo: <strong className="font-bold">{formatDateVN(equipment.nextMaintenanceDate)}</strong>
+                      </>
+                    ) : (
+                      'Thiết bị này hiện đang tắt chế độ theo dõi bảo dưỡng định kỳ (có thể bật lại ở Phần 2).'
+                    )}
                   </p>
                 </div>
                 {canMaintEq ? (
@@ -1755,269 +1804,423 @@ export const EquipmentDetailModal: React.FC<EquipmentDetailModalProps> = ({
               </div>
 
               {isEditingDocs ? (
-                /* FORM CHỈNH SỬA PHẦN 2 — 4 MỤC NHỎ RÕ RÀNG + TỰ ĐỘNG TÍNH NGÀY HẾT HẠN */
+                /* FORM CHỈNH SỬA PHẦN 2 — 4 MỤC NHỎ RÕ RÀNG + TÙY CHỌN BẬT/TẮT TỪNG MỤC */
                 <form onSubmit={handleSaveDocs} className="space-y-4 text-xs">
+                  {/* Thanh bật/tắt nhanh 4 mục */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700/80">
+                    <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                      Tùy chọn mục áp dụng cho thiết bị ({[editTrackPermit, editTrackCalibration, editTrackRadiation, editTrackMaintenance].filter(Boolean).length}/4 đang bật):
+                    </span>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {[
+                        { label: '1. Giấy phép', active: editTrackPermit, toggle: () => setEditTrackPermit(v => !v) },
+                        { label: '2. Kiểm định', active: editTrackCalibration, toggle: () => setEditTrackCalibration(v => !v) },
+                        { label: '3. Kiểm xạ', active: editTrackRadiation, toggle: () => setEditTrackRadiation(v => !v) },
+                        { label: '4. Bảo dưỡng', active: editTrackMaintenance, toggle: () => setEditTrackMaintenance(v => !v) }
+                      ].map(opt => (
+                        <button
+                          key={opt.label}
+                          type="button"
+                          onClick={opt.toggle}
+                          aria-pressed={opt.active}
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer inline-flex items-center gap-1.5 ${
+                            opt.active
+                              ? 'bg-emerald-600 text-white border-emerald-600'
+                              : 'bg-white dark:bg-slate-900 text-slate-500 dark:text-slate-400 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+                          }`}
+                        >
+                          <span>{opt.active ? '✓' : '○'}</span>
+                          <span className="whitespace-nowrap">{opt.label}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
                   {/* 1. GIẤY PHÉP */}
-                  <div className="bg-slate-50 dark:bg-slate-800/60 p-4 sm:p-5 rounded-2xl border border-slate-200 dark:border-slate-700/80 space-y-3">
+                  <div className={`p-4 sm:p-5 rounded-2xl border space-y-3 transition-colors ${
+                    editTrackPermit
+                      ? 'bg-slate-50 dark:bg-slate-800/60 border-slate-200 dark:border-slate-700/80'
+                      : 'bg-slate-50/50 dark:bg-slate-900/40 border-dashed border-slate-200 dark:border-slate-800'
+                  }`}>
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <h3 className="text-sm font-bold text-slate-900 dark:text-white uppercase tracking-wider flex items-center gap-2">
-                        <Award className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
-                        1. Giấy Phép
-                      </h3>
-                      <span className="text-[11px] text-slate-500 dark:text-slate-400">Nhập Ngày cấp để tự tính Ngày hết hạn (hoặc nhập thủ công)</span>
+                      <div className="flex items-center gap-3">
+                        <h3 className={`text-sm font-bold uppercase tracking-wider flex items-center gap-2 ${editTrackPermit ? 'text-slate-900 dark:text-white' : 'text-slate-400 dark:text-slate-500'}`}>
+                          <Award className={`w-4 h-4 ${editTrackPermit ? 'text-indigo-600 dark:text-indigo-400' : 'text-slate-400'}`} />
+                          1. Giấy Phép
+                        </h3>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={editTrackPermit}
+                          aria-label="Bật hoặc tắt mục 1. Giấy phép"
+                          onClick={() => setEditTrackPermit(v => !v)}
+                          className={`inline-flex items-center gap-2 px-2.5 py-1 rounded-lg border text-[11px] font-semibold transition-colors cursor-pointer shrink-0 ${
+                            editTrackPermit
+                              ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
+                              : 'bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400'
+                          }`}
+                        >
+                          <span className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors ${editTrackPermit ? 'bg-emerald-600' : 'bg-slate-300 dark:bg-slate-600'}`}>
+                            <span className={`inline-block h-3 w-3 transform rounded-full bg-white shadow-xs transition-transform ${editTrackPermit ? 'translate-x-3.5' : 'translate-x-0.5'}`} />
+                          </span>
+                          <span className="whitespace-nowrap">{editTrackPermit ? 'Đang bật' : 'Đã tắt'}</span>
+                        </button>
+                      </div>
+                      {editTrackPermit && (
+                        <span className="text-[11px] text-slate-500 dark:text-slate-400">Nhập Ngày cấp để tự tính Ngày hết hạn (hoặc nhập thủ công)</span>
+                      )}
                     </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-                      <div>
-                        <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Số giấy phép:</label>
-                        <input
-                          type="text"
-                          value={editOperatingPermitNumber}
-                          onChange={e => setEditOperatingPermitNumber(e.target.value)}
-                          placeholder="VD: GPHĐ-BYT/2026"
-                          className="w-full p-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl outline-none focus:ring-2 focus:ring-indigo-500 font-semibold"
-                        />
+                    {editTrackPermit ? (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                        <div>
+                          <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Số giấy phép:</label>
+                          <input
+                            type="text"
+                            value={editOperatingPermitNumber}
+                            onChange={e => setEditOperatingPermitNumber(e.target.value)}
+                            placeholder="VD: GPHĐ-BYT/2026"
+                            className="w-full p-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl outline-none focus:ring-2 focus:ring-indigo-500 font-semibold"
+                          />
+                        </div>
+                        <div>
+                          <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Ngày cấp:</label>
+                          <input
+                            type="date"
+                            value={editOperatingPermitIssueDate}
+                            onChange={e => {
+                              const val = e.target.value;
+                              setEditOperatingPermitIssueDate(val);
+                              if (val && editOperatingPermitDurationMonths > 0) {
+                                setEditOperatingPermitExpiry(addMonthsToISODate(val, editOperatingPermitDurationMonths));
+                              }
+                            }}
+                            className="w-full p-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl outline-none focus:ring-2 focus:ring-indigo-500 font-semibold"
+                          />
+                        </div>
+                        <div>
+                          <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Thời hạn (tháng):</label>
+                          <input
+                            type="number"
+                            min={1}
+                            max={240}
+                            value={editOperatingPermitDurationMonths}
+                            onChange={e => {
+                              const months = Math.max(1, parseInt(e.target.value, 10) || 1);
+                              setEditOperatingPermitDurationMonths(months);
+                              if (editOperatingPermitIssueDate) {
+                                setEditOperatingPermitExpiry(addMonthsToISODate(editOperatingPermitIssueDate, months));
+                              }
+                            }}
+                            className="w-full p-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl outline-none focus:ring-2 focus:ring-indigo-500 font-bold"
+                          />
+                        </div>
+                        <div>
+                          <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Ngày hết hạn:</label>
+                          <input
+                            type="date"
+                            value={editOperatingPermitExpiry}
+                            onChange={e => setEditOperatingPermitExpiry(e.target.value)}
+                            className="w-full p-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl outline-none focus:ring-2 focus:ring-indigo-500 font-semibold"
+                          />
+                        </div>
                       </div>
-                      <div>
-                        <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Ngày cấp:</label>
-                        <input
-                          type="date"
-                          value={editOperatingPermitIssueDate}
-                          onChange={e => {
-                            const val = e.target.value;
-                            setEditOperatingPermitIssueDate(val);
-                            if (val && editOperatingPermitDurationMonths > 0) {
-                              setEditOperatingPermitExpiry(addMonthsToISODate(val, editOperatingPermitDurationMonths));
-                            }
-                          }}
-                          className="w-full p-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl outline-none focus:ring-2 focus:ring-indigo-500 font-semibold"
-                        />
-                      </div>
-                      <div>
-                        <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Thời hạn (tháng):</label>
-                        <input
-                          type="number"
-                          min={1}
-                          max={240}
-                          value={editOperatingPermitDurationMonths}
-                          onChange={e => {
-                            const months = Math.max(1, parseInt(e.target.value, 10) || 1);
-                            setEditOperatingPermitDurationMonths(months);
-                            if (editOperatingPermitIssueDate) {
-                              setEditOperatingPermitExpiry(addMonthsToISODate(editOperatingPermitIssueDate, months));
-                            }
-                          }}
-                          className="w-full p-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl outline-none focus:ring-2 focus:ring-indigo-500 font-bold"
-                        />
-                      </div>
-                      <div>
-                        <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Ngày hết hạn:</label>
-                        <input
-                          type="date"
-                          value={editOperatingPermitExpiry}
-                          onChange={e => setEditOperatingPermitExpiry(e.target.value)}
-                          className="w-full p-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl outline-none focus:ring-2 focus:ring-indigo-500 font-semibold"
-                        />
-                      </div>
-                    </div>
+                    ) : (
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Đã tắt mục Giấy phép — thiết bị này không yêu cầu theo dõi và sẽ không phát cảnh báo quá hạn Giấy phép.
+                      </p>
+                    )}
                   </div>
 
                   {/* 2. KIỂM ĐỊNH */}
-                  <div className="bg-slate-50 dark:bg-slate-800/60 p-4 sm:p-5 rounded-2xl border border-slate-200 dark:border-slate-700/80 space-y-3">
+                  <div className={`p-4 sm:p-5 rounded-2xl border space-y-3 transition-colors ${
+                    editTrackCalibration
+                      ? 'bg-slate-50 dark:bg-slate-800/60 border-slate-200 dark:border-slate-700/80'
+                      : 'bg-slate-50/50 dark:bg-slate-900/40 border-dashed border-slate-200 dark:border-slate-800'
+                  }`}>
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <h3 className="text-sm font-bold text-slate-900 dark:text-white uppercase tracking-wider flex items-center gap-2">
-                        <ShieldCheck className="w-4 h-4 text-sky-600 dark:text-sky-400" />
-                        2. Kiểm Định
-                      </h3>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <input
-                          type="text"
-                          value={editCalibrationNumber}
-                          onChange={e => setEditCalibrationNumber(e.target.value)}
-                          placeholder="Số chứng chỉ KĐ"
-                          className="px-2.5 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-lg text-[11px] outline-none focus:ring-2 focus:ring-sky-500 font-semibold w-44"
-                        />
-                        <input
-                          type="text"
-                          value={editCalibrationIssuedBy}
-                          onChange={e => setEditCalibrationIssuedBy(e.target.value)}
-                          placeholder="Đơn vị kiểm định (VMI/Quatest)"
-                          className="px-2.5 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-lg text-[11px] outline-none focus:ring-2 focus:ring-sky-500 font-semibold w-52"
-                        />
+                      <div className="flex items-center gap-3">
+                        <h3 className={`text-sm font-bold uppercase tracking-wider flex items-center gap-2 ${editTrackCalibration ? 'text-slate-900 dark:text-white' : 'text-slate-400 dark:text-slate-500'}`}>
+                          <ShieldCheck className={`w-4 h-4 ${editTrackCalibration ? 'text-sky-600 dark:text-sky-400' : 'text-slate-400'}`} />
+                          2. Kiểm Định
+                        </h3>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={editTrackCalibration}
+                          aria-label="Bật hoặc tắt mục 2. Kiểm định"
+                          onClick={() => setEditTrackCalibration(v => !v)}
+                          className={`inline-flex items-center gap-2 px-2.5 py-1 rounded-lg border text-[11px] font-semibold transition-colors cursor-pointer shrink-0 ${
+                            editTrackCalibration
+                              ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
+                              : 'bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400'
+                          }`}
+                        >
+                          <span className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors ${editTrackCalibration ? 'bg-emerald-600' : 'bg-slate-300 dark:bg-slate-600'}`}>
+                            <span className={`inline-block h-3 w-3 transform rounded-full bg-white shadow-xs transition-transform ${editTrackCalibration ? 'translate-x-3.5' : 'translate-x-0.5'}`} />
+                          </span>
+                          <span className="whitespace-nowrap">{editTrackCalibration ? 'Đang bật' : 'Đã tắt'}</span>
+                        </button>
                       </div>
+                      {editTrackCalibration && (
+                        <div className="flex flex-wrap items-center gap-2">
+                          <input
+                            type="text"
+                            value={editCalibrationNumber}
+                            onChange={e => setEditCalibrationNumber(e.target.value)}
+                            placeholder="Số chứng chỉ KĐ"
+                            className="px-2.5 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-lg text-[11px] outline-none focus:ring-2 focus:ring-sky-500 font-semibold w-44"
+                          />
+                          <input
+                            type="text"
+                            value={editCalibrationIssuedBy}
+                            onChange={e => setEditCalibrationIssuedBy(e.target.value)}
+                            placeholder="Đơn vị kiểm định (VMI/Quatest)"
+                            className="px-2.5 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-lg text-[11px] outline-none focus:ring-2 focus:ring-sky-500 font-semibold w-52"
+                          />
+                        </div>
+                      )}
                     </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                      <div>
-                        <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Ngày kiểm định:</label>
-                        <input
-                          type="date"
-                          value={editCalibrationDate}
-                          onChange={e => {
-                            const val = e.target.value;
-                            setEditCalibrationDate(val);
-                            if (val && editCalibrationIntervalMonths > 0) {
-                              setEditCalibrationExpiry(addMonthsToISODate(val, editCalibrationIntervalMonths));
-                            }
-                          }}
-                          className="w-full p-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl outline-none focus:ring-2 focus:ring-sky-500 font-semibold"
-                        />
+                    {editTrackCalibration ? (
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                        <div>
+                          <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Ngày kiểm định:</label>
+                          <input
+                            type="date"
+                            value={editCalibrationDate}
+                            onChange={e => {
+                              const val = e.target.value;
+                              setEditCalibrationDate(val);
+                              if (val && editCalibrationIntervalMonths > 0) {
+                                setEditCalibrationExpiry(addMonthsToISODate(val, editCalibrationIntervalMonths));
+                              }
+                            }}
+                            className="w-full p-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl outline-none focus:ring-2 focus:ring-sky-500 font-semibold"
+                          />
+                        </div>
+                        <div>
+                          <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Thời hạn (tháng):</label>
+                          <input
+                            type="number"
+                            min={1}
+                            max={120}
+                            value={editCalibrationIntervalMonths}
+                            onChange={e => {
+                              const months = Math.max(1, parseInt(e.target.value, 10) || 1);
+                              setEditCalibrationIntervalMonths(months);
+                              if (editCalibrationDate) {
+                                setEditCalibrationExpiry(addMonthsToISODate(editCalibrationDate, months));
+                              }
+                            }}
+                            className="w-full p-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl outline-none focus:ring-2 focus:ring-sky-500 font-bold"
+                          />
+                        </div>
+                        <div>
+                          <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Ngày hết hạn:</label>
+                          <input
+                            type="date"
+                            value={editCalibrationExpiry}
+                            onChange={e => setEditCalibrationExpiry(e.target.value)}
+                            className="w-full p-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl outline-none focus:ring-2 focus:ring-sky-500 font-semibold"
+                          />
+                        </div>
                       </div>
-                      <div>
-                        <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Thời hạn (tháng):</label>
-                        <input
-                          type="number"
-                          min={1}
-                          max={120}
-                          value={editCalibrationIntervalMonths}
-                          onChange={e => {
-                            const months = Math.max(1, parseInt(e.target.value, 10) || 1);
-                            setEditCalibrationIntervalMonths(months);
-                            if (editCalibrationDate) {
-                              setEditCalibrationExpiry(addMonthsToISODate(editCalibrationDate, months));
-                            }
-                          }}
-                          className="w-full p-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl outline-none focus:ring-2 focus:ring-sky-500 font-bold"
-                        />
-                      </div>
-                      <div>
-                        <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Ngày hết hạn:</label>
-                        <input
-                          type="date"
-                          value={editCalibrationExpiry}
-                          onChange={e => setEditCalibrationExpiry(e.target.value)}
-                          className="w-full p-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl outline-none focus:ring-2 focus:ring-sky-500 font-semibold"
-                        />
-                      </div>
-                    </div>
+                    ) : (
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Đã tắt mục Kiểm định — thiết bị này không yêu cầu theo dõi và sẽ không phát cảnh báo quá hạn Kiểm định ISO.
+                      </p>
+                    )}
                   </div>
 
                   {/* 3. KIỂM XẠ */}
-                  <div className="bg-slate-50 dark:bg-slate-800/60 p-4 sm:p-5 rounded-2xl border border-slate-200 dark:border-slate-700/80 space-y-3">
+                  <div className={`p-4 sm:p-5 rounded-2xl border space-y-3 transition-colors ${
+                    editTrackRadiation
+                      ? 'bg-slate-50 dark:bg-slate-800/60 border-slate-200 dark:border-slate-700/80'
+                      : 'bg-slate-50/50 dark:bg-slate-900/40 border-dashed border-slate-200 dark:border-slate-800'
+                  }`}>
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <h3 className="text-sm font-bold text-slate-900 dark:text-white uppercase tracking-wider flex items-center gap-2">
-                        <AlertCircle className="w-4 h-4 text-amber-600 dark:text-amber-400" />
-                        3. Kiểm Xạ
-                      </h3>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <input
-                          type="text"
-                          value={editRadiationLicenseNumber}
-                          onChange={e => setEditRadiationLicenseNumber(e.target.value)}
-                          placeholder="Số GP ATBX (nếu có)"
-                          className="px-2.5 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-lg text-[11px] outline-none focus:ring-2 focus:ring-amber-500 font-semibold w-44"
-                        />
-                        <input
-                          type="text"
-                          value={editRadiationLicenseIssuedBy}
-                          onChange={e => setEditRadiationLicenseIssuedBy(e.target.value)}
-                          placeholder="Đơn vị cấp ATBX"
-                          className="px-2.5 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-lg text-[11px] outline-none focus:ring-2 focus:ring-amber-500 font-semibold w-48"
-                        />
+                      <div className="flex items-center gap-3">
+                        <h3 className={`text-sm font-bold uppercase tracking-wider flex items-center gap-2 ${editTrackRadiation ? 'text-slate-900 dark:text-white' : 'text-slate-400 dark:text-slate-500'}`}>
+                          <AlertCircle className={`w-4 h-4 ${editTrackRadiation ? 'text-amber-600 dark:text-amber-400' : 'text-slate-400'}`} />
+                          3. Kiểm Xạ
+                        </h3>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={editTrackRadiation}
+                          aria-label="Bật hoặc tắt mục 3. Kiểm xạ"
+                          onClick={() => setEditTrackRadiation(v => !v)}
+                          className={`inline-flex items-center gap-2 px-2.5 py-1 rounded-lg border text-[11px] font-semibold transition-colors cursor-pointer shrink-0 ${
+                            editTrackRadiation
+                              ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
+                              : 'bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400'
+                          }`}
+                        >
+                          <span className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors ${editTrackRadiation ? 'bg-emerald-600' : 'bg-slate-300 dark:bg-slate-600'}`}>
+                            <span className={`inline-block h-3 w-3 transform rounded-full bg-white shadow-xs transition-transform ${editTrackRadiation ? 'translate-x-3.5' : 'translate-x-0.5'}`} />
+                          </span>
+                          <span className="whitespace-nowrap">{editTrackRadiation ? 'Đang bật' : 'Đã tắt'}</span>
+                        </button>
                       </div>
+                      {editTrackRadiation && (
+                        <div className="flex flex-wrap items-center gap-2">
+                          <input
+                            type="text"
+                            value={editRadiationLicenseNumber}
+                            onChange={e => setEditRadiationLicenseNumber(e.target.value)}
+                            placeholder="Số GP ATBX (nếu có)"
+                            className="px-2.5 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-lg text-[11px] outline-none focus:ring-2 focus:ring-amber-500 font-semibold w-44"
+                          />
+                          <input
+                            type="text"
+                            value={editRadiationLicenseIssuedBy}
+                            onChange={e => setEditRadiationLicenseIssuedBy(e.target.value)}
+                            placeholder="Đơn vị cấp ATBX"
+                            className="px-2.5 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-lg text-[11px] outline-none focus:ring-2 focus:ring-amber-500 font-semibold w-48"
+                          />
+                        </div>
+                      )}
                     </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                      <div>
-                        <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Ngày kiểm xạ:</label>
-                        <input
-                          type="date"
-                          value={editRadiationSurveyDate}
-                          onChange={e => {
-                            const val = e.target.value;
-                            setEditRadiationSurveyDate(val);
-                            if (val && editRadiationSurveyIntervalMonths > 0) {
-                              const nextExpiry = addMonthsToISODate(val, editRadiationSurveyIntervalMonths);
-                              setEditRadiationSurveyExpiry(nextExpiry);
-                              setEditRadiationLicenseExpiry(nextExpiry);
-                            }
-                          }}
-                          className="w-full p-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl outline-none focus:ring-2 focus:ring-amber-500 font-semibold"
-                        />
+                    {editTrackRadiation ? (
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                        <div>
+                          <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Ngày kiểm xạ:</label>
+                          <input
+                            type="date"
+                            value={editRadiationSurveyDate}
+                            onChange={e => {
+                              const val = e.target.value;
+                              setEditRadiationSurveyDate(val);
+                              if (val && editRadiationSurveyIntervalMonths > 0) {
+                                const nextExpiry = addMonthsToISODate(val, editRadiationSurveyIntervalMonths);
+                                setEditRadiationSurveyExpiry(nextExpiry);
+                                setEditRadiationLicenseExpiry(nextExpiry);
+                              }
+                            }}
+                            className="w-full p-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl outline-none focus:ring-2 focus:ring-amber-500 font-semibold"
+                          />
+                        </div>
+                        <div>
+                          <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Thời hạn (tháng):</label>
+                          <input
+                            type="number"
+                            min={1}
+                            max={120}
+                            value={editRadiationSurveyIntervalMonths}
+                            onChange={e => {
+                              const months = Math.max(1, parseInt(e.target.value, 10) || 1);
+                              setEditRadiationSurveyIntervalMonths(months);
+                              if (editRadiationSurveyDate) {
+                                const nextExpiry = addMonthsToISODate(editRadiationSurveyDate, months);
+                                setEditRadiationSurveyExpiry(nextExpiry);
+                                setEditRadiationLicenseExpiry(nextExpiry);
+                              }
+                            }}
+                            className="w-full p-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl outline-none focus:ring-2 focus:ring-amber-500 font-bold"
+                          />
+                        </div>
+                        <div>
+                          <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Ngày hết hạn:</label>
+                          <input
+                            type="date"
+                            value={editRadiationSurveyExpiry || editRadiationLicenseExpiry}
+                            onChange={e => {
+                              setEditRadiationSurveyExpiry(e.target.value);
+                              setEditRadiationLicenseExpiry(e.target.value);
+                            }}
+                            className="w-full p-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl outline-none focus:ring-2 focus:ring-amber-500 font-semibold text-amber-700 dark:text-amber-400"
+                          />
+                        </div>
                       </div>
-                      <div>
-                        <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Thời hạn (tháng):</label>
-                        <input
-                          type="number"
-                          min={1}
-                          max={120}
-                          value={editRadiationSurveyIntervalMonths}
-                          onChange={e => {
-                            const months = Math.max(1, parseInt(e.target.value, 10) || 1);
-                            setEditRadiationSurveyIntervalMonths(months);
-                            if (editRadiationSurveyDate) {
-                              const nextExpiry = addMonthsToISODate(editRadiationSurveyDate, months);
-                              setEditRadiationSurveyExpiry(nextExpiry);
-                              setEditRadiationLicenseExpiry(nextExpiry);
-                            }
-                          }}
-                          className="w-full p-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl outline-none focus:ring-2 focus:ring-amber-500 font-bold"
-                        />
-                      </div>
-                      <div>
-                        <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Ngày hết hạn:</label>
-                        <input
-                          type="date"
-                          value={editRadiationSurveyExpiry || editRadiationLicenseExpiry}
-                          onChange={e => {
-                            setEditRadiationSurveyExpiry(e.target.value);
-                            setEditRadiationLicenseExpiry(e.target.value);
-                          }}
-                          className="w-full p-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl outline-none focus:ring-2 focus:ring-amber-500 font-semibold text-amber-700 dark:text-amber-400"
-                        />
-                      </div>
-                    </div>
+                    ) : (
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Đã tắt mục Kiểm xạ — thiết bị này không sử dụng nguồn bức xạ / không phát cảnh báo ATBX.
+                      </p>
+                    )}
                   </div>
 
                   {/* 4. BẢO DƯỠNG */}
-                  <div className="bg-slate-50 dark:bg-slate-800/60 p-4 sm:p-5 rounded-2xl border border-slate-200 dark:border-slate-700/80 space-y-3">
+                  <div className={`p-4 sm:p-5 rounded-2xl border space-y-3 transition-colors ${
+                    editTrackMaintenance
+                      ? 'bg-slate-50 dark:bg-slate-800/60 border-slate-200 dark:border-slate-700/80'
+                      : 'bg-slate-50/50 dark:bg-slate-900/40 border-dashed border-slate-200 dark:border-slate-800'
+                  }`}>
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <h3 className="text-sm font-bold text-slate-900 dark:text-white uppercase tracking-wider flex items-center gap-2">
-                        <Wrench className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
-                        4. Bảo Dưỡng
-                      </h3>
-                      <span className="text-[11px] text-slate-500 dark:text-slate-400">Tự động tính hạn kế tiếp từ Ngày bảo dưỡng + Thời hạn</span>
+                      <div className="flex items-center gap-3">
+                        <h3 className={`text-sm font-bold uppercase tracking-wider flex items-center gap-2 ${editTrackMaintenance ? 'text-slate-900 dark:text-white' : 'text-slate-400 dark:text-slate-500'}`}>
+                          <Wrench className={`w-4 h-4 ${editTrackMaintenance ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-400'}`} />
+                          4. Bảo Dưỡng
+                        </h3>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={editTrackMaintenance}
+                          aria-label="Bật hoặc tắt mục 4. Bảo dưỡng"
+                          onClick={() => setEditTrackMaintenance(v => !v)}
+                          className={`inline-flex items-center gap-2 px-2.5 py-1 rounded-lg border text-[11px] font-semibold transition-colors cursor-pointer shrink-0 ${
+                            editTrackMaintenance
+                              ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
+                              : 'bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400'
+                          }`}
+                        >
+                          <span className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors ${editTrackMaintenance ? 'bg-emerald-600' : 'bg-slate-300 dark:bg-slate-600'}`}>
+                            <span className={`inline-block h-3 w-3 transform rounded-full bg-white shadow-xs transition-transform ${editTrackMaintenance ? 'translate-x-3.5' : 'translate-x-0.5'}`} />
+                          </span>
+                          <span className="whitespace-nowrap">{editTrackMaintenance ? 'Đang bật' : 'Đã tắt'}</span>
+                        </button>
+                      </div>
+                      {editTrackMaintenance && (
+                        <span className="text-[11px] text-slate-500 dark:text-slate-400">Tự động tính hạn kế tiếp từ Ngày bảo dưỡng + Thời hạn</span>
+                      )}
                     </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                      <div>
-                        <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Ngày bảo dưỡng:</label>
-                        <input
-                          type="date"
-                          value={editLastMaintenanceDate}
-                          onChange={e => {
-                            const val = e.target.value;
-                            setEditLastMaintenanceDate(val);
-                            if (val && editMaintenanceIntervalMonths > 0) {
-                              setEditNextMaintenanceDate(addMonthsToISODate(val, editMaintenanceIntervalMonths));
-                            }
-                          }}
-                          className="w-full p-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl outline-none focus:ring-2 focus:ring-emerald-500 font-semibold"
-                        />
+                    {editTrackMaintenance ? (
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                        <div>
+                          <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Ngày bảo dưỡng:</label>
+                          <input
+                            type="date"
+                            value={editLastMaintenanceDate}
+                            onChange={e => {
+                              const val = e.target.value;
+                              setEditLastMaintenanceDate(val);
+                              if (val && editMaintenanceIntervalMonths > 0) {
+                                setEditNextMaintenanceDate(addMonthsToISODate(val, editMaintenanceIntervalMonths));
+                              }
+                            }}
+                            className="w-full p-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl outline-none focus:ring-2 focus:ring-emerald-500 font-semibold"
+                          />
+                        </div>
+                        <div>
+                          <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Thời hạn (tháng):</label>
+                          <input
+                            type="number"
+                            min={1}
+                            max={60}
+                            value={editMaintenanceIntervalMonths}
+                            onChange={e => {
+                              const months = Math.max(1, parseInt(e.target.value, 10) || 1);
+                              setEditMaintenanceIntervalMonths(months);
+                              if (editLastMaintenanceDate) {
+                                setEditNextMaintenanceDate(addMonthsToISODate(editLastMaintenanceDate, months));
+                              }
+                            }}
+                            className="w-full p-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl outline-none focus:ring-2 focus:ring-emerald-500 font-bold"
+                          />
+                        </div>
+                        <div>
+                          <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Ngày hết hạn:</label>
+                          <input
+                            type="date"
+                            value={editNextMaintenanceDate}
+                            onChange={e => setEditNextMaintenanceDate(e.target.value)}
+                            className="w-full p-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl outline-none focus:ring-2 focus:ring-emerald-500 font-semibold"
+                          />
+                        </div>
                       </div>
-                      <div>
-                        <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Thời hạn (tháng):</label>
-                        <input
-                          type="number"
-                          min={1}
-                          max={60}
-                          value={editMaintenanceIntervalMonths}
-                          onChange={e => {
-                            const months = Math.max(1, parseInt(e.target.value, 10) || 1);
-                            setEditMaintenanceIntervalMonths(months);
-                            if (editLastMaintenanceDate) {
-                              setEditNextMaintenanceDate(addMonthsToISODate(editLastMaintenanceDate, months));
-                            }
-                          }}
-                          className="w-full p-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl outline-none focus:ring-2 focus:ring-emerald-500 font-bold"
-                        />
-                      </div>
-                      <div>
-                        <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Ngày hết hạn:</label>
-                        <input
-                          type="date"
-                          value={editNextMaintenanceDate}
-                          onChange={e => setEditNextMaintenanceDate(e.target.value)}
-                          className="w-full p-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl outline-none focus:ring-2 focus:ring-emerald-500 font-semibold"
-                        />
-                      </div>
-                    </div>
+                    ) : (
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Đã tắt mục Bảo dưỡng — thiết bị này không theo dõi chu kỳ bảo dưỡng định kỳ.
+                      </p>
+                    )}
                   </div>
 
                   {/* 5. GHI CHÚ */}
@@ -2057,99 +2260,147 @@ export const EquipmentDetailModal: React.FC<EquipmentDetailModalProps> = ({
                 <div className="space-y-4">
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                     {/* 1. Giấy phép */}
-                    <div className="p-4 bg-slate-50 dark:bg-slate-800/60 rounded-xl border border-slate-200 dark:border-slate-700 space-y-2 text-xs">
+                    <div className={`p-4 rounded-xl border space-y-2 text-xs ${tracking.permit ? 'bg-slate-50 dark:bg-slate-800/60 border-slate-200 dark:border-slate-700' : 'bg-slate-50/50 dark:bg-slate-900/40 border-dashed border-slate-200 dark:border-slate-800 opacity-80'}`}>
                       <div className="flex items-center justify-between">
                         <span className="font-bold text-slate-900 dark:text-white text-sm flex items-center gap-1.5">
                           🏛️ 1. Giấy Phép
                         </span>
-                        <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                          equipment.operatingPermitExpiry && isDatePastVN(equipment.operatingPermitExpiry)
-                            ? 'bg-rose-100 text-rose-700 dark:bg-rose-950 dark:text-rose-300'
-                            : 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300'
-                        }`}>
-                          {equipment.operatingPermitExpiry && isDatePastVN(equipment.operatingPermitExpiry) ? 'Hết hạn' : 'Hợp lệ'}
-                        </span>
+                        {tracking.permit ? (
+                          <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                            isPermitOverdue
+                              ? 'bg-rose-100 text-rose-700 dark:bg-rose-950 dark:text-rose-300'
+                              : 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300'
+                          }`}>
+                            {isPermitOverdue ? 'Hết hạn' : 'Hợp lệ'}
+                          </span>
+                        ) : (
+                          <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-slate-200/80 text-slate-600 dark:bg-slate-800 dark:text-slate-400">
+                            Đã tắt (Không áp dụng)
+                          </span>
+                        )}
                       </div>
-                      <div className="space-y-1 text-slate-600 dark:text-slate-300 pt-1">
-                        <p>Số giấy phép: <strong className="text-slate-800 dark:text-slate-100">{equipment.operatingPermitNumber || 'GPHĐ-BYT/2023-TTBYT'}</strong></p>
-                        <p>Ngày cấp: <strong className="text-slate-800 dark:text-slate-100">{formatDateVN(equipment.operatingPermitIssueDate, 'Chưa ghi nhận')}</strong></p>
-                        <p>Thời hạn: <strong className="text-indigo-700 dark:text-indigo-300">{equipment.operatingPermitDurationMonths ? `${equipment.operatingPermitDurationMonths} tháng` : 'Theo giấy phép'}</strong></p>
-                        <p>Ngày hết hạn: <strong className={`font-bold ${equipment.operatingPermitExpiry && isDatePastVN(equipment.operatingPermitExpiry) ? 'text-red-600 dark:text-red-400' : 'text-slate-800 dark:text-slate-100'}`}>{formatDateVN(equipment.operatingPermitExpiry, 'Chưa ấn định')}</strong></p>
-                      </div>
+                      {tracking.permit ? (
+                        <div className="space-y-1 text-slate-600 dark:text-slate-300 pt-1">
+                          <p>Số giấy phép: <strong className="text-slate-800 dark:text-slate-100">{equipment.operatingPermitNumber || 'GPHĐ-BYT/2023-TTBYT'}</strong></p>
+                          <p>Ngày cấp: <strong className="text-slate-800 dark:text-slate-100">{formatDateVN(equipment.operatingPermitIssueDate, 'Chưa ghi nhận')}</strong></p>
+                          <p>Thời hạn: <strong className="text-indigo-700 dark:text-indigo-300">{equipment.operatingPermitDurationMonths ? `${equipment.operatingPermitDurationMonths} tháng` : 'Theo giấy phép'}</strong></p>
+                          <p>Ngày hết hạn: <strong className={`font-bold ${isPermitOverdue ? 'text-red-600 dark:text-red-400' : 'text-slate-800 dark:text-slate-100'}`}>{formatDateVN(equipment.operatingPermitExpiry, 'Chưa ấn định')}</strong></p>
+                        </div>
+                      ) : (
+                        <p className="text-slate-500 dark:text-slate-400 pt-1">
+                          Thiết bị không yêu cầu theo dõi Giấy phép lưu hành.
+                        </p>
+                      )}
                     </div>
 
                     {/* 2. Kiểm định */}
-                    <div className="p-4 bg-slate-50 dark:bg-slate-800/60 rounded-xl border border-slate-200 dark:border-slate-700 space-y-2 text-xs">
+                    <div className={`p-4 rounded-xl border space-y-2 text-xs ${tracking.calibration ? 'bg-slate-50 dark:bg-slate-800/60 border-slate-200 dark:border-slate-700' : 'bg-slate-50/50 dark:bg-slate-900/40 border-dashed border-slate-200 dark:border-slate-800 opacity-80'}`}>
                       <div className="flex items-center justify-between">
                         <span className="font-bold text-slate-900 dark:text-white text-sm flex items-center gap-1.5">
                           🔬 2. Kiểm Định
                         </span>
-                        <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                          isCalibrationOverdue
-                            ? 'bg-rose-100 text-rose-700 dark:bg-rose-950 dark:text-rose-300'
-                            : 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300'
-                        }`}>
-                          {isCalibrationOverdue ? 'Quá hạn KĐ' : 'Còn hiệu lực'}
-                        </span>
+                        {tracking.calibration ? (
+                          <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                            isCalibrationOverdue
+                              ? 'bg-rose-100 text-rose-700 dark:bg-rose-950 dark:text-rose-300'
+                              : 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300'
+                          }`}>
+                            {isCalibrationOverdue ? 'Quá hạn KĐ' : 'Còn hiệu lực'}
+                          </span>
+                        ) : (
+                          <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-slate-200/80 text-slate-600 dark:bg-slate-800 dark:text-slate-400">
+                            Đã tắt (Không áp dụng)
+                          </span>
+                        )}
                       </div>
-                      <div className="space-y-1 text-slate-600 dark:text-slate-300 pt-1">
-                        <p>Số CC / Đơn vị KĐ: <strong className="text-slate-800 dark:text-slate-100">{equipment.calibrationNumber || 'KD-ISO'} ({equipment.calibrationIssuedBy || 'Quatest / VMI'})</strong></p>
-                        <p>Ngày kiểm định: <strong className="text-slate-800 dark:text-slate-100">{formatDateVN(equipment.calibrationDate, 'Chưa ghi nhận')}</strong></p>
-                        <p>Thời hạn: <strong className="text-sky-700 dark:text-sky-300">{equipment.calibrationIntervalMonths ? `${equipment.calibrationIntervalMonths} tháng` : '12 tháng'}</strong></p>
-                        <p>Ngày hết hạn: <strong className={`font-bold ${isCalibrationOverdue ? 'text-red-600 dark:text-red-400' : 'text-slate-800 dark:text-slate-100'}`}>{formatDateVN(equipment.calibrationExpiry, 'Định kỳ hàng năm')} {isCalibrationOverdue && '⚠️ Quá hạn'}</strong></p>
-                      </div>
+                      {tracking.calibration ? (
+                        <div className="space-y-1 text-slate-600 dark:text-slate-300 pt-1">
+                          <p>Số CC / Đơn vị KĐ: <strong className="text-slate-800 dark:text-slate-100">{equipment.calibrationNumber || 'KD-ISO'} ({equipment.calibrationIssuedBy || 'Quatest / VMI'})</strong></p>
+                          <p>Ngày kiểm định: <strong className="text-slate-800 dark:text-slate-100">{formatDateVN(equipment.calibrationDate, 'Chưa ghi nhận')}</strong></p>
+                          <p>Thời hạn: <strong className="text-sky-700 dark:text-sky-300">{equipment.calibrationIntervalMonths ? `${equipment.calibrationIntervalMonths} tháng` : '12 tháng'}</strong></p>
+                          <p>Ngày hết hạn: <strong className={`font-bold ${isCalibrationOverdue ? 'text-red-600 dark:text-red-400' : 'text-slate-800 dark:text-slate-100'}`}>{formatDateVN(equipment.calibrationExpiry, 'Định kỳ hàng năm')} {isCalibrationOverdue && '⚠️ Quá hạn'}</strong></p>
+                        </div>
+                      ) : (
+                        <p className="text-slate-500 dark:text-slate-400 pt-1">
+                          Thiết bị không yêu cầu theo dõi Kiểm định / Hiệu chuẩn.
+                        </p>
+                      )}
                     </div>
 
                     {/* 3. Kiểm xạ */}
-                    <div className="p-4 bg-slate-50 dark:bg-slate-800/60 rounded-xl border border-slate-200 dark:border-slate-700 space-y-2 text-xs">
+                    <div className={`p-4 rounded-xl border space-y-2 text-xs ${tracking.radiation ? 'bg-slate-50 dark:bg-slate-800/60 border-slate-200 dark:border-slate-700' : 'bg-slate-50/50 dark:bg-slate-900/40 border-dashed border-slate-200 dark:border-slate-800 opacity-80'}`}>
                       <div className="flex items-center justify-between">
                         <span className="font-bold text-slate-900 dark:text-white text-sm flex items-center gap-1.5">
                           ☢️ 3. Kiểm Xạ
                         </span>
-                        <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                          isRadiationOverdue
-                            ? 'bg-rose-100 text-rose-700 dark:bg-rose-950 dark:text-rose-300'
-                            : 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300'
-                        }`}>
-                          {radExpirySummary ? (isRadiationOverdue ? 'Hết hạn' : 'Đang hiệu lực') : 'Không áp dụng'}
-                        </span>
+                        {tracking.radiation ? (
+                          <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                            isRadiationOverdue
+                              ? 'bg-rose-100 text-rose-700 dark:bg-rose-950 dark:text-rose-300'
+                              : 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300'
+                          }`}>
+                            {radExpirySummary ? (isRadiationOverdue ? 'Hết hạn' : 'Đang hiệu lực') : 'Không áp dụng'}
+                          </span>
+                        ) : (
+                          <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-slate-200/80 text-slate-600 dark:bg-slate-800 dark:text-slate-400">
+                            Đã tắt (Không áp dụng)
+                          </span>
+                        )}
                       </div>
-                      <div className="space-y-1 text-slate-600 dark:text-slate-300 pt-1">
-                        <p>Số giấy phép ATBX: <strong className="text-slate-800 dark:text-slate-100">{equipment.radiationLicenseNumber || 'Chưa cấp / Không áp dụng'}</strong></p>
-                        <p>Ngày kiểm xạ: <strong className="text-slate-800 dark:text-slate-100">{formatDateVN(equipment.radiationSurveyDate, 'Chưa ghi nhận')}</strong></p>
-                        <p>Thời hạn: <strong className="text-amber-700 dark:text-amber-300">{equipment.radiationSurveyIntervalMonths ? `${equipment.radiationSurveyIntervalMonths} tháng` : '12 tháng'}</strong></p>
-                        <p>Ngày hết hạn: <strong className={`font-bold ${isRadiationOverdue ? 'text-red-600 dark:text-red-400' : 'text-slate-800 dark:text-slate-100'}`}>{formatDateVN(radExpirySummary, 'Không yêu cầu')} {isRadiationOverdue && '⚠️ Quá hạn'}</strong></p>
-                      </div>
+                      {tracking.radiation ? (
+                        <div className="space-y-1 text-slate-600 dark:text-slate-300 pt-1">
+                          <p>Số giấy phép ATBX: <strong className="text-slate-800 dark:text-slate-100">{equipment.radiationLicenseNumber || 'Chưa cấp / Không áp dụng'}</strong></p>
+                          <p>Ngày kiểm xạ: <strong className="text-slate-800 dark:text-slate-100">{formatDateVN(equipment.radiationSurveyDate, 'Chưa ghi nhận')}</strong></p>
+                          <p>Thời hạn: <strong className="text-amber-700 dark:text-amber-300">{equipment.radiationSurveyIntervalMonths ? `${equipment.radiationSurveyIntervalMonths} tháng` : '12 tháng'}</strong></p>
+                          <p>Ngày hết hạn: <strong className={`font-bold ${isRadiationOverdue ? 'text-red-600 dark:text-red-400' : 'text-slate-800 dark:text-slate-100'}`}>{formatDateVN(radExpirySummary, 'Không yêu cầu')} {isRadiationOverdue && '⚠️ Quá hạn'}</strong></p>
+                        </div>
+                      ) : (
+                        <p className="text-slate-500 dark:text-slate-400 pt-1">
+                          Thiết bị không sử dụng nguồn bức xạ / đã tắt theo dõi Kiểm xạ.
+                        </p>
+                      )}
                     </div>
 
                     {/* 4. Bảo dưỡng */}
-                    <div className="p-4 bg-slate-50 dark:bg-slate-800/60 rounded-xl border border-slate-200 dark:border-slate-700 space-y-2 text-xs">
+                    <div className={`p-4 rounded-xl border space-y-2 text-xs ${tracking.maintenance ? 'bg-slate-50 dark:bg-slate-800/60 border-slate-200 dark:border-slate-700' : 'bg-slate-50/50 dark:bg-slate-900/40 border-dashed border-slate-200 dark:border-slate-800 opacity-80'}`}>
                       <div className="flex items-center justify-between">
                         <span className="font-bold text-slate-900 dark:text-white text-sm flex items-center gap-1.5">
                           🛠️ 4. Bảo Dưỡng
                         </span>
-                        <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                          isNextMaintenanceOverdue
-                            ? 'bg-rose-100 text-rose-700 dark:bg-rose-950 dark:text-rose-300'
-                            : 'bg-indigo-100 text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300'
-                        }`}>
-                          {equipment.maintenanceIntervalMonths} tháng / lần
-                        </span>
+                        {tracking.maintenance ? (
+                          <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                            isNextMaintenanceOverdue
+                              ? 'bg-rose-100 text-rose-700 dark:bg-rose-950 dark:text-rose-300'
+                              : 'bg-indigo-100 text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300'
+                          }`}>
+                            {equipment.maintenanceIntervalMonths} tháng / lần
+                          </span>
+                        ) : (
+                          <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-slate-200/80 text-slate-600 dark:bg-slate-800 dark:text-slate-400">
+                            Đã tắt (Không áp dụng)
+                          </span>
+                        )}
                       </div>
-                      <div className="space-y-1 text-slate-600 dark:text-slate-300 pt-1">
-                        <p>Ngày bảo dưỡng: <strong className="text-slate-800 dark:text-slate-100">{formatDateVN(equipment.lastMaintenanceDate, 'Chưa ghi nhận')}</strong></p>
-                        <p>Thời hạn: <strong className="text-emerald-700 dark:text-emerald-300">{equipment.maintenanceIntervalMonths} tháng</strong></p>
-                        <p>Ngày hết hạn: <strong className={`font-bold ${isNextMaintenanceOverdue ? 'text-red-600 dark:text-red-400' : 'text-slate-800 dark:text-slate-100'}`}>{formatDateVN(equipment.nextMaintenanceDate)} {isNextMaintenanceOverdue && '⚠️ Quá hạn'}</strong></p>
-                        <div className="pt-1">
-                          <button
-                            type="button"
-                            onClick={() => setActiveTab('maintenance')}
-                            className="text-indigo-600 dark:text-indigo-400 font-bold hover:underline cursor-pointer"
-                          >
-                            Xem chi tiết nhật ký bảo trì ({equipment.maintenanceHistory?.length || 0} lần) →
-                          </button>
+                      {tracking.maintenance ? (
+                        <div className="space-y-1 text-slate-600 dark:text-slate-300 pt-1">
+                          <p>Ngày bảo dưỡng: <strong className="text-slate-800 dark:text-slate-100">{formatDateVN(equipment.lastMaintenanceDate, 'Chưa ghi nhận')}</strong></p>
+                          <p>Thời hạn: <strong className="text-emerald-700 dark:text-emerald-300">{equipment.maintenanceIntervalMonths} tháng</strong></p>
+                          <p>Ngày hết hạn: <strong className={`font-bold ${isNextMaintenanceOverdue ? 'text-red-600 dark:text-red-400' : 'text-slate-800 dark:text-slate-100'}`}>{formatDateVN(equipment.nextMaintenanceDate)} {isNextMaintenanceOverdue && '⚠️ Quá hạn'}</strong></p>
+                          <div className="pt-1">
+                            <button
+                              type="button"
+                              onClick={() => setActiveTab('maintenance')}
+                              className="text-indigo-600 dark:text-indigo-400 font-bold hover:underline cursor-pointer"
+                            >
+                              Xem chi tiết nhật ký bảo trì ({equipment.maintenanceHistory?.length || 0} lần) →
+                            </button>
+                          </div>
                         </div>
-                      </div>
+                      ) : (
+                        <p className="text-slate-500 dark:text-slate-400 pt-1">
+                          Thiết bị không yêu cầu theo dõi Bảo dưỡng định kỳ.
+                        </p>
+                      )}
                     </div>
                   </div>
 

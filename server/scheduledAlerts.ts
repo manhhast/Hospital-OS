@@ -648,18 +648,33 @@ function scanEquipmentAlertsForDate(
       }
     }
 
-    if (!eq.nextMaintenanceDate && !eq.calibrationExpiry && !eq.operatingPermitExpiry) {
+    const toggles = eq.trackingToggles;
+    const permitEnabled = toggles?.permit !== false;
+    const calibEnabled = toggles?.calibration !== false;
+    const radEnabled = toggles?.radiation !== false;
+    const maintEnabled = toggles?.maintenance !== false;
+
+    const hasAnyEnabledComplianceTrack = permitEnabled || calibEnabled || radEnabled || maintEnabled;
+    const hasAnyEnabledDate =
+      (maintEnabled && Boolean(eq.nextMaintenanceDate)) ||
+      (calibEnabled && Boolean(eq.calibrationExpiry)) ||
+      (permitEnabled && Boolean(eq.operatingPermitExpiry)) ||
+      (radEnabled && Boolean(eq.radiationSurveyExpiry || eq.radiationLicenseExpiry));
+
+    if (hasAnyEnabledComplianceTrack && !hasAnyEnabledDate) {
       missingComplianceCount += 1;
     }
 
     const tracks: Array<{ label: string; date?: string }> = [
-      { label: "Giấy phép hoạt động", date: eq.operatingPermitExpiry },
-      { label: "Kiểm chuẩn / Hiệu chuẩn ISO", date: eq.calibrationExpiry },
-      {
-        label: "An toàn bức xạ",
-        date: eq.radiationSurveyExpiry || eq.radiationLicenseExpiry,
-      },
-      { label: "Bảo trì định kỳ", date: eq.nextMaintenanceDate },
+      ...(permitEnabled ? [{ label: "Giấy phép hoạt động", date: eq.operatingPermitExpiry }] : []),
+      ...(calibEnabled ? [{ label: "Kiểm chuẩn / Hiệu chuẩn ISO", date: eq.calibrationExpiry }] : []),
+      ...(radEnabled
+        ? [{
+            label: "An toàn bức xạ",
+            date: eq.radiationSurveyExpiry || eq.radiationLicenseExpiry,
+          }]
+        : []),
+      ...(maintEnabled ? [{ label: "Bảo trì định kỳ", date: eq.nextMaintenanceDate }] : []),
       { label: "Bảo hành thiết bị", date: eq.warrantyExpiry },
     ];
 

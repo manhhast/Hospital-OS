@@ -162,6 +162,23 @@ export function formatDaysRemainingLabel(daysRemaining: number): string {
   return `Còn ${daysRemaining} ngày`;
 }
 
+export function resolveEquipmentTrackingToggles(
+  eq?: Pick<EquipmentItem, 'trackingToggles'> | null
+): {
+  permit: boolean;
+  calibration: boolean;
+  radiation: boolean;
+  maintenance: boolean;
+} {
+  const toggles = eq?.trackingToggles;
+  return {
+    permit: toggles?.permit !== false,
+    calibration: toggles?.calibration !== false,
+    radiation: toggles?.radiation !== false,
+    maintenance: toggles?.maintenance !== false
+  };
+}
+
 /**
  * Quét toàn bộ thiết bị qua 4 mốc thời hạn:
  * 1. Giấy phép hoạt động / lưu hành
@@ -177,35 +194,44 @@ export function scanEquipmentExpirations(
   const affectedEqIds = new Set<string>();
 
   equipmentList.forEach((eq) => {
+    const tracking = resolveEquipmentTrackingToggles(eq);
     const tracks: Array<{
       track: ExpirationTrack;
       trackLabel: string;
       rawDate?: string;
       ref?: string;
     }> = [
-      {
-        track: 'PERMIT',
-        trackLabel: 'Giấy phép hoạt động',
-        rawDate: eq.operatingPermitExpiry,
-        ref: eq.operatingPermitNumber
-      },
-      {
-        track: 'CALIBRATION',
-        trackLabel: 'Kiểm định / Hiệu chuẩn ISO',
-        rawDate: eq.calibrationExpiry,
-        ref: eq.calibrationNumber
-      },
-      {
-        track: 'RADIATION',
-        trackLabel: 'Kiểm xạ & An toàn Bức xạ',
-        rawDate: eq.radiationSurveyExpiry || eq.radiationLicenseExpiry,
-        ref: eq.radiationLicenseNumber
-      },
-      {
-        track: 'MAINTENANCE',
-        trackLabel: 'Bảo dưỡng định kỳ',
-        rawDate: eq.nextMaintenanceDate
-      }
+      ...(tracking.permit
+        ? [{
+            track: 'PERMIT' as ExpirationTrack,
+            trackLabel: 'Giấy phép hoạt động',
+            rawDate: eq.operatingPermitExpiry,
+            ref: eq.operatingPermitNumber
+          }]
+        : []),
+      ...(tracking.calibration
+        ? [{
+            track: 'CALIBRATION' as ExpirationTrack,
+            trackLabel: 'Kiểm định / Hiệu chuẩn ISO',
+            rawDate: eq.calibrationExpiry,
+            ref: eq.calibrationNumber
+          }]
+        : []),
+      ...(tracking.radiation
+        ? [{
+            track: 'RADIATION' as ExpirationTrack,
+            trackLabel: 'Kiểm xạ & An toàn Bức xạ',
+            rawDate: eq.radiationSurveyExpiry || eq.radiationLicenseExpiry,
+            ref: eq.radiationLicenseNumber
+          }]
+        : []),
+      ...(tracking.maintenance
+        ? [{
+            track: 'MAINTENANCE' as ExpirationTrack,
+            trackLabel: 'Bảo dưỡng định kỳ',
+            rawDate: eq.nextMaintenanceDate
+          }]
+        : [])
     ];
 
     tracks.forEach((t) => {
