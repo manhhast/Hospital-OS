@@ -206,10 +206,21 @@ export const StaffManagementView: React.FC = () => {
     setStatusChangeEndDate('');
     setStatusChangeNote('');
     setStatusChangeError(null);
+    setShowAddHistoryForm(false);
+    setEditingHistoryIndex(null);
+    setDeletingHistoryIndex(null);
+    setHistStartDate('');
+    setHistEndDate('Hiện tại');
+    setHistDept('');
+    setHistRoom('');
+    setHistTitle('');
+    setHistNote('');
   }, [editingStaff?.userId]);
   
-  // New History Item State inside Edit Modal
+  // New / Edit History Item State inside Edit Modal
   const [showAddHistoryForm, setShowAddHistoryForm] = useState(false);
+  const [editingHistoryIndex, setEditingHistoryIndex] = useState<number | null>(null);
+  const [deletingHistoryIndex, setDeletingHistoryIndex] = useState<number | null>(null);
   const [histStartDate, setHistStartDate] = useState('');
   const [histEndDate, setHistEndDate] = useState('Hiện tại');
   const [histStatus, setHistStatus] = useState<EmploymentStatus>('Đang làm việc');
@@ -1704,7 +1715,74 @@ export const StaffManagementView: React.FC = () => {
     );
   };
 
-  // Add history item to editingStaff
+  const handleToggleAddHistoryForm = () => {
+    if (!editingStaff) return;
+    if (showAddHistoryForm && editingHistoryIndex === null) {
+      setShowAddHistoryForm(false);
+      return;
+    }
+    setEditingHistoryIndex(null);
+    setDeletingHistoryIndex(null);
+    setHistStartDate(getTodayISODateVN());
+    setHistEndDate('Hiện tại');
+    setHistStatus((editingStaff.currentStatus || 'Đang làm việc') as EmploymentStatus);
+    setHistDept(editingStaff.departmentSection || '');
+    setHistRoom(editingStaff.room || '');
+    setHistTitle(editingStaff.title || '');
+    setHistNote('');
+    setShowAddHistoryForm(true);
+  };
+
+  const handleStartEditHistoryItem = (item: WorkStatusHistoryItem, idx: number) => {
+    if (!editingStaff) return;
+    const endRaw = (item.endDate || '').trim();
+    const formattedEnd =
+      !endRaw || endRaw === 'Hiện tại' || endRaw === 'Đã kết thúc'
+        ? (endRaw || 'Hiện tại')
+        : (normalizeFlexibleDateVN(endRaw) || endRaw);
+
+    setEditingHistoryIndex(idx);
+    setDeletingHistoryIndex(null);
+    setHistStartDate(toInputDateFormat(item.startDate) || item.startDate || '');
+    setHistEndDate(formattedEnd);
+    setHistStatus(item.status);
+    setHistDept(item.departmentSection || editingStaff.departmentSection || '');
+    setHistRoom(item.room || '');
+    setHistTitle(item.positionOrTitle || editingStaff.title || '');
+    setHistNote(item.note || '');
+    setShowAddHistoryForm(true);
+  };
+
+  const handleCancelHistoryForm = () => {
+    setShowAddHistoryForm(false);
+    setEditingHistoryIndex(null);
+    setHistStartDate('');
+    setHistEndDate('Hiện tại');
+    setHistDept('');
+    setHistRoom('');
+    setHistTitle('');
+    setHistNote('');
+  };
+
+  const handleConfirmDeleteHistoryItem = (idx: number) => {
+    if (!editingStaff) return;
+    const currentList = editingStaff.statusHistory || [];
+    if (idx < 0 || idx >= currentList.length) return;
+    const updatedHistory = currentList.filter((_, i) => i !== idx);
+    setEditingStaff({
+      ...editingStaff,
+      statusHistory: updatedHistory
+    });
+    setDeletingHistoryIndex(null);
+    if (editingHistoryIndex === idx) {
+      handleCancelHistoryForm();
+    } else if (editingHistoryIndex !== null && editingHistoryIndex > idx) {
+      setEditingHistoryIndex(editingHistoryIndex - 1);
+    }
+    notifyStaffBanner('Đã xóa mốc lịch sử công tác (nhấn "Lưu Thay Đổi" bên dưới để lưu hồ sơ).');
+  };
+
+  // Add or Update history item inside editingStaff
   const handleAddHistoryItem = () => {
     if (!editingStaff || !histStartDate) {
       notifyStaffBanner('Vui lòng nhập từ ngày bắt đầu!', 'error');
@@ -1712,25 +1790,77 @@ export const StaffManagementView: React.FC = () => {
     }
 
     const trimmedHistEnd = (histEndDate || '').trim();
-    const normalizedHistEnd =
-      !trimmedHistEnd || trimmedHistEnd === 'Hiện tại' || trimmedHistEnd === 'Đã kết thúc'
-        ? (trimmedHistEnd || (histStatus === 'Đã nghỉ việc' ? 'Đã kết thúc' : 'Hiện tại'))
-        : normalizeFlexibleDateVN(trimmedHistEnd);
+    const isSpecialEnd = !trimmedHistEnd || trimmedHistEnd === 'Hiện tại' || trimmedHistEnd === 'Đã kết thúc';
+    if (!isSpecialEnd) {
+      const dateErr = validateStatusTransitionDates(histStartDate, trimmedHistEnd);
+      if (dateErr) {
+        notifyStaffBanner(dateErr, 'error');
+        return;
+      }
+      if (!toInputDateFormat(trimmedHistEnd)) {
+        notifyStaffBanner('Ngày kết thúc chưa đúng định dạng (DD/MM/YYYY, YYYY-MM-DD hoặc "Hiện tại").', 'error');
+        return;
+      }
+    }
+
+    const normalizedHistEnd = isSpecialEnd
+      ? (trimmedHistEnd || (histStatus === 'Đã nghỉ việc' ? 'Đã kết thúc' : 'Hiện tại'))
+      : (normalizeFlexibleDateVN(trimmedHistEnd) || trimmedHistEnd);
+
+    const existingList = editingStaff.statusHistory || [];
+
+    if (editingHistoryIndex !== null && editingHistoryIndex >= 0 && editingHistoryIndex < existingList.length) {
+      const targetPrev = existingList[editingHistoryIndex];
+      const updatedItem: WorkStatusHistoryItem = {
+        ...targetPrev,
+        startDate: normalizeFlexibleDateVN(histStartDate) || histStartDate,
+        endDate: normalizedHistEnd,
+        status: histStatus,
+        departmentSection: histDept.trim() || editingStaff.departmentSection,
+        room: histRoom.trim() || undefined,
+        positionOrTitle: histTitle.trim() || editingStaff.title,
+        note: histNote.trim(),
+        updatedBy: currentUser.name
+      };
+      const updatedHistory = existingList.map((it, i) => (i === editingHistoryIndex ? updatedItem : it));
+      const shouldSyncCurrent =
+        editingHistoryIndex === 0 && (normalizedHistEnd === 'Hiện tại' || existingList.length === 1);
+
+      setEditingStaff({
+        ...editingStaff,
+        ...(shouldSyncCurrent
+          ? {
+              currentStatus: histStatus,
+              departmentSection: updatedItem.departmentSection,
+              room: updatedItem.room,
+              title: updatedItem.positionOrTitle || editingStaff.title
+            }
+          : {}),
+        statusHistory: updatedHistory
+      });
+      if (shouldSyncCurrent) {
+        setStatusEditBaselineStatus(histStatus);
+        setStatusChangeError(null);
+      }
+      handleCancelHistoryForm();
+      notifyStaffBanner('Đã cập nhật mốc lịch sử công tác (nhấn "Lưu Thay Đổi" bên dưới để lưu hồ sơ).');
+      return;
+    }
 
     const newItem: WorkStatusHistoryItem = {
       id: `SH-${Date.now()}`,
       startDate: normalizeFlexibleDateVN(histStartDate) || histStartDate,
       endDate: normalizedHistEnd,
       status: histStatus,
-      departmentSection: histDept || editingStaff.departmentSection,
-      room: histRoom || editingStaff.room,
-      positionOrTitle: histTitle || editingStaff.title,
-      note: histNote,
+      departmentSection: histDept.trim() || editingStaff.departmentSection,
+      room: histRoom.trim() || editingStaff.room,
+      positionOrTitle: histTitle.trim() || editingStaff.title,
+      note: histNote.trim(),
       updatedBy: currentUser.name,
       createdAt: new Date().toLocaleDateString('vi-VN')
     };
 
-    const updatedHistory = [newItem, ...(editingStaff.statusHistory || [])];
+    const updatedHistory = [newItem, ...existingList];
     setEditingStaff({
       ...editingStaff,
       currentStatus: histStatus, // Also update current status to latest status
@@ -1742,11 +1872,8 @@ export const StaffManagementView: React.FC = () => {
     setStatusEditBaselineStatus(histStatus);
     setStatusChangeError(null);
 
-    // Reset history subform
-    setShowAddHistoryForm(false);
-    setHistStartDate('');
-    setHistEndDate('Hiện tại');
-    setHistNote('');
+    handleCancelHistoryForm();
+    notifyStaffBanner('Đã thêm mốc lịch sử công tác (nhấn "Lưu Thay Đổi" bên dưới để lưu hồ sơ).');
   };
 
   // Open Staff Detail Modal
@@ -3825,29 +3952,44 @@ export const StaffManagementView: React.FC = () => {
 
               {/* SECTION 4: Diễn biến lịch sử công tác & Trạng thái */}
               <div className="p-3.5 bg-[#F4F7FB] dark:bg-slate-800/40 rounded-xl border border-[#DFE7F0] dark:border-slate-700/80 space-y-3">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <History className="w-4 h-4 text-[#1976D2] dark:text-blue-400" />
                     <h4 className="font-bold text-[#263445] dark:text-slate-200 text-[11px] uppercase tracking-wider">
-                      4. Diễn Biến Lịch Sử Công Tác & Thuyên Chuyển
+                      4. Diễn Biến Lịch Sử Công Tác &amp; Thuyên Chuyển
                     </h4>
-                    <span className="text-[10px] px-2 py-0.5 rounded bg-white dark:bg-slate-700 border border-[#DFE7F0] dark:border-slate-600 text-[#263445] dark:text-slate-300 font-semibold">
+                    <span className="text-[10px] px-2 py-0.5 rounded bg-white dark:bg-slate-700 border border-[#DFE7F0] dark:border-slate-600 text-[#263445] dark:text-slate-300 font-semibold tabular-nums">
                       {editingStaff.statusHistory?.length || 0} mốc
                     </span>
                   </div>
                   <button
                     type="button"
-                    onClick={() => setShowAddHistoryForm(!showAddHistoryForm)}
-                    className="px-3 py-1.5 bg-[#EAF4FF] hover:bg-[#1976D2]/15 dark:bg-blue-950/60 dark:hover:bg-blue-900/60 text-[#155A9C] dark:text-blue-300 border border-[#1976D2]/25 dark:border-blue-800 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors"
+                    onClick={handleToggleAddHistoryForm}
+                    className="px-3 py-1.5 bg-[#EAF4FF] hover:bg-[#1976D2]/15 dark:bg-blue-950/60 dark:hover:bg-blue-900/60 text-[#155A9C] dark:text-blue-300 border border-[#1976D2]/25 dark:border-blue-800 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer shrink-0"
                   >
                     <Plus className="w-3.5 h-3.5" /> Thêm Mốc Lịch Sử
                   </button>
                 </div>
 
-                {/* Khung thêm mốc lịch sử */}
+                {/* Khung thêm / chỉnh sửa mốc lịch sử */}
                 {showAddHistoryForm && (
                   <div className="p-3.5 bg-white dark:bg-slate-850 rounded-lg border border-[#1976D2]/30 dark:border-blue-900/60 space-y-3">
-                    <h5 className="font-bold text-[#155A9C] dark:text-blue-200 text-xs">Ghi nhận mốc lịch sử công tác mới</h5>
+                    <div className="flex items-center justify-between gap-2">
+                      <h5 className="font-bold text-[#155A9C] dark:text-blue-200 text-xs">
+                        {editingHistoryIndex !== null
+                          ? 'Chỉnh sửa mốc lịch sử công tác'
+                          : 'Ghi nhận mốc lịch sử công tác mới'}
+                      </h5>
+                      <button
+                        type="button"
+                        onClick={handleCancelHistoryForm}
+                        className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 p-1 rounded cursor-pointer"
+                        title="Đóng biểu mẫu"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                       <div>
                         <label className="block text-[11px] font-semibold text-[#718096] dark:text-slate-400 mb-1">Từ ngày:</label>
@@ -3855,17 +3997,26 @@ export const StaffManagementView: React.FC = () => {
                           type="date"
                           value={histStartDate}
                           onChange={e => setHistStartDate(e.target.value)}
-                          className="w-full px-2.5 py-1.5 bg-[#F4F7FB] dark:bg-slate-800 border border-[#DFE7F0] dark:border-slate-700 rounded-lg text-xs text-[#263445] dark:text-slate-100"
+                          className="w-full px-2.5 py-1.5 bg-[#F4F7FB] dark:bg-slate-800 border border-[#DFE7F0] dark:border-slate-700 rounded-lg text-xs text-[#263445] dark:text-slate-100 tabular-nums"
                         />
                       </div>
                       <div>
-                        <label className="block text-[11px] font-semibold text-[#718096] dark:text-slate-400 mb-1">Đến ngày:</label>
+                        <div className="flex items-center justify-between gap-1 mb-1">
+                          <label className="block text-[11px] font-semibold text-[#718096] dark:text-slate-400">Đến ngày:</label>
+                          <button
+                            type="button"
+                            onClick={() => setHistEndDate('Hiện tại')}
+                            className="text-[10px] font-semibold text-[#1976D2] dark:text-blue-400 hover:underline cursor-pointer"
+                          >
+                            Đặt &ldquo;Hiện tại&rdquo;
+                          </button>
+                        </div>
                         <input
                           type="text"
-                          placeholder="YYYY-MM-DD hoặc Hiện tại"
+                          placeholder="DD/MM/YYYY, YYYY-MM-DD hoặc Hiện tại"
                           value={histEndDate}
                           onChange={e => setHistEndDate(e.target.value)}
-                          className="w-full px-2.5 py-1.5 bg-[#F4F7FB] dark:bg-slate-800 border border-[#DFE7F0] dark:border-slate-700 rounded-lg text-xs text-[#263445] dark:text-slate-100"
+                          className="w-full px-2.5 py-1.5 bg-[#F4F7FB] dark:bg-slate-800 border border-[#DFE7F0] dark:border-slate-700 rounded-lg text-xs text-[#263445] dark:text-slate-100 tabular-nums"
                         />
                       </div>
                       <div>
@@ -3882,7 +4033,17 @@ export const StaffManagementView: React.FC = () => {
                       </div>
                     </div>
 
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                      <div>
+                        <label className="block text-[11px] font-semibold text-[#718096] dark:text-slate-400 mb-1">Chức danh / Vị trí:</label>
+                        <input
+                          type="text"
+                          placeholder={editingStaff.title}
+                          value={histTitle}
+                          onChange={e => setHistTitle(e.target.value)}
+                          className="w-full px-2.5 py-1.5 bg-[#F4F7FB] dark:bg-slate-800 border border-[#DFE7F0] dark:border-slate-700 rounded-lg text-xs text-[#263445] dark:text-slate-100"
+                        />
+                      </div>
                       <div>
                         <label className="block text-[11px] font-semibold text-[#718096] dark:text-slate-400 mb-1">Phòng / Bộ phận:</label>
                         <input
@@ -3895,55 +4056,123 @@ export const StaffManagementView: React.FC = () => {
                         />
                       </div>
                       <div>
-                        <label className="block text-[11px] font-semibold text-[#718096] dark:text-slate-400 mb-1">Ghi chú / Số quyết định:</label>
+                        <label className="block text-[11px] font-semibold text-[#718096] dark:text-slate-400 mb-1">Phòng làm việc cụ thể:</label>
                         <input
                           type="text"
-                          placeholder="VD: Quyết định điều chuyển số 12/QĐ-BV..."
-                          value={histNote}
-                          onChange={e => setHistNote(e.target.value)}
+                          placeholder={editingStaff.room || 'VD: Phòng Siêu Âm A2-4'}
+                          value={histRoom}
+                          onChange={e => setHistRoom(e.target.value)}
                           className="w-full px-2.5 py-1.5 bg-[#F4F7FB] dark:bg-slate-800 border border-[#DFE7F0] dark:border-slate-700 rounded-lg text-xs text-[#263445] dark:text-slate-100"
                         />
                       </div>
                     </div>
 
+                    <div>
+                      <label className="block text-[11px] font-semibold text-[#718096] dark:text-slate-400 mb-1">Ghi chú / Số quyết định:</label>
+                      <input
+                        type="text"
+                        placeholder="VD: Quyết định điều chuyển số 12/QĐ-BV..."
+                        value={histNote}
+                        onChange={e => setHistNote(e.target.value)}
+                        className="w-full px-2.5 py-1.5 bg-[#F4F7FB] dark:bg-slate-800 border border-[#DFE7F0] dark:border-slate-700 rounded-lg text-xs text-[#263445] dark:text-slate-100"
+                      />
+                    </div>
+
                     <div className="flex justify-end gap-2 pt-1.5 border-t border-[#DFE7F0] dark:border-slate-800">
                       <button
                         type="button"
-                        onClick={() => setShowAddHistoryForm(false)}
-                        className="px-3 py-1.5 bg-[#F4F7FB] dark:bg-slate-800 hover:bg-[#DFE7F0]/60 dark:hover:bg-slate-700 text-[#263445] dark:text-slate-300 rounded-lg text-xs font-semibold transition-colors"
+                        onClick={handleCancelHistoryForm}
+                        className="px-3 py-1.5 bg-[#F4F7FB] dark:bg-slate-800 hover:bg-[#DFE7F0]/60 dark:hover:bg-slate-700 text-[#263445] dark:text-slate-300 rounded-lg text-xs font-semibold transition-colors cursor-pointer"
                       >
                         Hủy
                       </button>
                       <button
                         type="button"
                         onClick={handleAddHistoryItem}
-                        className="px-3.5 py-1.5 bg-[#1976D2] hover:bg-[#155A9C] text-white rounded-lg text-xs font-semibold transition-colors"
+                        className="px-3.5 py-1.5 bg-[#1976D2] hover:bg-[#155A9C] text-white rounded-lg text-xs font-semibold transition-colors cursor-pointer"
                       >
-                        Lưu Mốc Lịch Sử
+                        {editingHistoryIndex !== null ? 'Cập nhật Mốc Lịch Sử' : 'Lưu Mốc Lịch Sử'}
                       </button>
                     </div>
                   </div>
                 )}
 
                 {/* Danh sách mốc lịch sử hiện có */}
-                <div className="space-y-2 max-h-44 overflow-y-auto pr-1">
+                <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
                   {editingStaff.statusHistory && editingStaff.statusHistory.length > 0 ? (
-                    editingStaff.statusHistory.map((item, idx) => (
-                      <div key={item.id ? `${item.id}-${idx}` : idx} className="p-3 bg-white dark:bg-slate-850 rounded-lg border border-[#DFE7F0] dark:border-slate-750 flex items-center justify-between text-xs hover:border-[#1976D2]/40 dark:hover:border-slate-600 transition-colors">
-                        <div className="space-y-1">
-                          <div className="flex items-center gap-2">
-                            <span className="font-bold text-[#263445] dark:text-white font-mono">
-                              {formatDateVN(item.startDate)} ➔ {item.endDate === 'Hiện tại' || item.endDate === 'Đã kết thúc' ? item.endDate : formatDateVN(item.endDate)}
-                            </span>
-                            {getEmploymentStatusBadge(item.status)}
+                    editingStaff.statusHistory.map((item, idx) => {
+                      const isBeingEdited = showAddHistoryForm && editingHistoryIndex === idx;
+                      const isConfirmingDelete = deletingHistoryIndex === idx;
+
+                      return (
+                        <div
+                          key={item.id ? `${item.id}-${idx}` : idx}
+                          className={`p-3 bg-white dark:bg-slate-850 rounded-lg border flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs transition-colors ${
+                            isBeingEdited
+                              ? 'border-[#1976D2] ring-1 ring-[#1976D2]/25 dark:border-blue-500'
+                              : isConfirmingDelete
+                              ? 'border-rose-300 bg-rose-50/40 dark:border-rose-800 dark:bg-rose-950/20'
+                              : 'border-[#DFE7F0] dark:border-slate-750 hover:border-[#1976D2]/40 dark:hover:border-slate-600'
+                          }`}
+                        >
+                          <div className="space-y-1 min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-bold text-[#263445] dark:text-white font-mono tabular-nums">
+                                {formatDateVN(item.startDate)} ➔ {item.endDate === 'Hiện tại' || item.endDate === 'Đã kết thúc' ? item.endDate : formatDateVN(item.endDate)}
+                              </span>
+                              {getEmploymentStatusBadge(item.status)}
+                            </div>
+                            <p className="text-[#718096] dark:text-slate-300">
+                              {item.positionOrTitle || editingStaff.title} • {item.departmentSection} {item.room ? `(${item.room})` : ''}
+                            </p>
+                            {item.note && <p className="text-[11px] text-[#718096] dark:text-slate-400 italic">📝 {item.note}</p>}
                           </div>
-                          <p className="text-[#718096] dark:text-slate-300">
-                            {item.positionOrTitle || editingStaff.title} • {item.departmentSection} {item.room ? `(${item.room})` : ''}
-                          </p>
-                          {item.note && <p className="text-[11px] text-[#718096] dark:text-slate-400 italic">📝 {item.note}</p>}
+
+                          <div className="flex items-center gap-1.5 shrink-0 self-end sm:self-center">
+                            {isConfirmingDelete ? (
+                              <div className="inline-flex items-center gap-1.5 bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-800 px-2 py-1 rounded-lg">
+                                <span className="text-[11px] font-semibold text-rose-700 dark:text-rose-300">Xóa mốc này?</span>
+                                <button
+                                  type="button"
+                                  onClick={() => handleConfirmDeleteHistoryItem(idx)}
+                                  className="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold cursor-pointer"
+                                >
+                                  Xóa
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setDeletingHistoryIndex(null)}
+                                  className="px-2 py-0.5 rounded bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 text-[11px] font-semibold cursor-pointer"
+                                >
+                                  Hủy
+                                </button>
+                              </div>
+                            ) : (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => handleStartEditHistoryItem(item, idx)}
+                                  title="Chỉnh sửa mốc lịch sử này"
+                                  className="px-2 py-1 rounded-lg bg-[#EAF4FF] hover:bg-blue-100 dark:bg-blue-950/60 dark:hover:bg-blue-900/60 text-[#155A9C] dark:text-blue-300 border border-[#1976D2]/20 dark:border-blue-800 text-[11px] font-semibold inline-flex items-center gap-1 transition-colors cursor-pointer"
+                                >
+                                  <Edit3 className="w-3 h-3" />
+                                  <span>Sửa</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setDeletingHistoryIndex(idx)}
+                                  title="Xóa mốc lịch sử này"
+                                  className="px-2 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/40 dark:hover:bg-rose-900/60 text-rose-600 dark:text-rose-400 border border-rose-200 dark:border-rose-800 text-[11px] font-semibold inline-flex items-center gap-1 transition-colors cursor-pointer"
+                                >
+                                  <Trash2 className="w-3 h-3" />
+                                  <span>Xóa</span>
+                                </button>
+                              </>
+                            )}
+                          </div>
                         </div>
-                      </div>
-                    ))
+                      );
+                    })
                   ) : (
                     <div className="p-3 bg-white dark:bg-slate-850 rounded-lg border border-dashed border-[#DFE7F0] dark:border-slate-750 text-center text-[#718096] dark:text-slate-500 text-xs">
                       Chưa ghi nhận diễn biến thay đổi phòng ban / trạng thái đặc biệt
@@ -4311,10 +4540,29 @@ export const StaffManagementView: React.FC = () => {
               )}
             </div>
 
-            <div className="flex justify-end pt-2 border-t border-slate-100 dark:border-slate-800">
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+              {canManageStaffTarget(actorAccess, 'edit', historyViewingStaff, rooms) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = historyViewingStaff;
+                    setHistoryViewingStaff(null);
+                    setEditingStaff({
+                      ...target,
+                      title: target.title?.trim() ? target.title : 'Nhân viên',
+                      joinDate: target.joinDate ? formatDateVN(target.joinDate, '') : '',
+                      experienceYears: target.joinDate ? calculateYearsOfService(target.joinDate, target.experienceYears) : target.experienceYears
+                    });
+                  }}
+                  className="px-4 py-2 bg-[#EAF4FF] hover:bg-blue-100 dark:bg-blue-950/60 dark:hover:bg-blue-900/60 text-[#155A9C] dark:text-blue-300 border border-[#1976D2]/25 dark:border-blue-800 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 transition-all cursor-pointer"
+                >
+                  <Edit3 className="w-3.5 h-3.5" />
+                  <span>Chỉnh sửa / Xóa mốc lịch sử</span>
+                </button>
+              )}
               <button
                 onClick={() => setHistoryViewingStaff(null)}
-                className="px-4 py-2 bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 rounded-xl text-xs font-semibold hover:bg-slate-200 dark:hover:bg-slate-700 transition-all"
+                className="px-4 py-2 bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 rounded-xl text-xs font-semibold hover:bg-slate-200 dark:hover:bg-slate-700 transition-all cursor-pointer"
               >
                 Đóng
               </button>
