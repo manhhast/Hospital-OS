@@ -127,8 +127,12 @@ export interface EquipmentHealthRiskItem {
   totalOperatingHours: number;
   cumulativeCases: number;
   daysSinceLastMaintenance: number;
-  sensorTempC: number;
-  sensorHumidityPct: number;
+  sensorTempC: number | null;
+  sensorHumidityPct: number | null;
+  iotSensorConnected?: boolean;
+  maintenanceCount?: number;
+  repairCount?: number;
+  unresolvedRepairCount?: number;
   failureProbabilityPct: number; // 0 - 100%
   healthScore: number; // 0 - 100
   riskLevel: 'CRITICAL_RISK' | 'HIGH_RISK' | 'MODERATE_RISK' | 'HEALTHY';
@@ -206,6 +210,7 @@ export interface TelegramBotStatus {
   botFirstName?: string;
   lastPollAt?: string;
   lastMessageAt?: string;
+  lastSuccessfulSentAt?: string;
   totalAnswered: number;
   hasLiveContext: boolean;
   contextUpdatedAt?: string;

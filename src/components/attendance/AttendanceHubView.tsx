@@ -297,12 +297,14 @@ export const AttendanceHubView: React.FC<AttendanceHubViewProps> = ({
   const handleTransitionLeaveStatus = async (
     requestId: string,
     status: 'Submitted' | 'Approved' | 'Rejected' | 'Cancelled',
-    reviewNote?: string
+    reviewNote?: string,
+    overwriteConflicts = false
   ) => {
     const res = await attendanceService.transitionLeaveRequestStatus(
       requestId,
       status,
-      reviewNote
+      reviewNote,
+      overwriteConflicts
     );
     setLeaveRequests((prev) =>
       prev.map((r) => (r.id === res.request.id ? res.request : r))
@@ -318,6 +320,7 @@ export const AttendanceHubView: React.FC<AttendanceHubViewProps> = ({
         ...res.syncedCells.filter((c) => c.year === year && c.month === month),
       ]);
     }
+    return res;
   };
 
   const handleUpdateSettings = async (patch: Partial<AttendanceSettingsConfig>) => {

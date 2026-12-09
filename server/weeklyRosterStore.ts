@@ -235,8 +235,11 @@ export function validateAppsScriptUrl(
   return { valid: true, normalizedUrl: parsed.toString() };
 }
 
-function makeOverrideKey(sheetName: string, employeeName: string): string {
-  return `${sheetName.trim()}::${normalizeRosterNameKey(employeeName)}`;
+function makeOverrideKey(sheetName: string, employeeName: string, department?: string): string {
+  const deptNorm = normalizeRosterNameKey(department);
+  return deptNorm
+    ? `${sheetName.trim()}::${deptNorm}::${normalizeRosterNameKey(employeeName)}`
+    : `${sheetName.trim()}::${normalizeRosterNameKey(employeeName)}`;
 }
 
 function parseYearMonthFromSheetName(sheetName: string): { year: number; month: number } {
@@ -263,6 +266,10 @@ function validateSubmitPayload(
   const employeeName = String(obj.employeeName || "")
     .replace(/[\u0000-\u001F\u007F]/g, "")
     .trim();
+  const department =
+    obj.department !== undefined && obj.department !== null
+      ? String(obj.department).replace(/[\u0000-\u001F\u007F]/g, "").trim().slice(0, 120)
+      : undefined;
   const note =
     obj.note !== undefined && obj.note !== null
       ? String(obj.note).replace(/[\u0000-\u001F\u007F]/g, "").trim()
@@ -305,6 +312,7 @@ function validateSubmitPayload(
     payload: {
       sheetName,
       employeeName,
+      ...(department ? { department } : {}),
       updates: normalizedUpdates,
       ...(note !== undefined ? { note } : {}),
     },
@@ -455,6 +463,16 @@ function sendError(res: Response, err: unknown, fallback: string) {
     success: false,
     error: sanitizePublicServerError(err, fallback),
   });
+}
+
+export async function listWeeklyRosterOverridesForServer(
+  sheetName?: string
+): Promise<WeeklyRosterOverrideEntry[]> {
+  const pool = getSharedPgPool();
+  const state = await loadStoreState(pool);
+  const values = Object.values(state.overrides || {});
+  const filtered = sheetName ? values.filter((ov) => ov.sheetName === sheetName) : values;
+  return filtered.sort((a, b) => (b.updatedAtMs || 0) - (a.updatedAtMs || 0));
 }
 
 export function registerWeeklyRosterRoutes(app: Express): void {
@@ -611,11 +629,12 @@ export function registerWeeklyRosterRoutes(app: Express): void {
       }
 
       const now = Date.now();
-      const key = makeOverrideKey(payload.sheetName, payload.employeeName);
+      const key = makeOverrideKey(payload.sheetName, payload.employeeName, payload.department);
+      const legacyKey = makeOverrideKey(payload.sheetName, payload.employeeName);
       let savedEntry: WeeklyRosterOverrideEntry | null = null;
 
       await saveStoreState(pool, (current) => {
-        const prev = current.overrides[key];
+        const prev = current.overrides[key] || (legacyKey !== key ? current.overrides[legacyKey] : undefined);
         const nextDays: Record<string, string> = { ...(prev?.days || {}) };
         for (const u of payload.updates) {
           const dayKey = String(Number.parseInt(u.day, 10)).padStart(2, "0");
@@ -628,6 +647,7 @@ export function registerWeeklyRosterRoutes(app: Express): void {
         savedEntry = {
           sheetName: payload.sheetName,
           employeeName: payload.employeeName,
+          ...(payload.department ? { department: payload.department } : prev?.department ? { department: prev.department } : {}),
           days: nextDays,
           note: payload.note !== undefined ? payload.note : prev?.note,
           updatedAtMs: now,
@@ -704,8 +724,9 @@ export function registerWeeklyRosterRoutes(app: Express): void {
       await saveStoreState(pool, (current) => {
         const nextOverrides = { ...current.overrides };
         for (const payload of validatedPayloads) {
-          const key = makeOverrideKey(payload.sheetName, payload.employeeName);
-          const prev = nextOverrides[key];
+          const key = makeOverrideKey(payload.sheetName, payload.employeeName, payload.department);
+          const legacyKey = makeOverrideKey(payload.sheetName, payload.employeeName);
+          const prev = nextOverrides[key] || (legacyKey !== key ? nextOverrides[legacyKey] : undefined);
           const nextDays: Record<string, string> = { ...(prev?.days || {}) };
           for (const u of payload.updates) {
             const dayKey = String(Number.parseInt(u.day, 10)).padStart(2, "0");
@@ -718,6 +739,7 @@ export function registerWeeklyRosterRoutes(app: Express): void {
           const entry: WeeklyRosterOverrideEntry = {
             sheetName: payload.sheetName,
             employeeName: payload.employeeName,
+            ...(payload.department ? { department: payload.department } : prev?.department ? { department: prev.department } : {}),
             days: nextDays,
             note: payload.note !== undefined ? payload.note : prev?.note,
             updatedAtMs: now,
@@ -890,8 +912,9 @@ export function registerWeeklyRosterRoutes(app: Express): void {
         await saveStoreState(pool, (current) => {
           const nextOverrides = { ...current.overrides };
           for (const payload of succeededPayloads) {
-            const key = makeOverrideKey(payload.sheetName, payload.employeeName);
-            const prev = nextOverrides[key];
+            const key = makeOverrideKey(payload.sheetName, payload.employeeName, payload.department);
+            const legacyKey = makeOverrideKey(payload.sheetName, payload.employeeName);
+            const prev = nextOverrides[key] || (legacyKey !== key ? nextOverrides[legacyKey] : undefined);
             const nextDays: Record<string, string> = { ...(prev?.days || {}) };
             for (const u of payload.updates) {
               const dayKey = String(Number.parseInt(u.day, 10)).padStart(2, "0");
@@ -904,6 +927,7 @@ export function registerWeeklyRosterRoutes(app: Express): void {
             const entry: WeeklyRosterOverrideEntry = {
               sheetName: payload.sheetName,
               employeeName: payload.employeeName,
+              ...(payload.department ? { department: payload.department } : prev?.department ? { department: prev.department } : {}),
               days: nextDays,
               note: payload.note !== undefined ? payload.note : prev?.note,
               updatedAtMs: now,

@@ -4,6 +4,7 @@ import {
   ArrowDown,
   ArrowUp,
   ArrowUpDown,
+  CalendarDays,
   Check,
   CheckCircle2,
   ChevronLeft,
@@ -29,6 +30,9 @@ import {
   X,
 } from 'lucide-react';
 import type { StaffProfile } from '../../types/hospital';
+import { storageService } from '../../services/storageService';
+import { weeklyRosterService } from '../../services/weeklyRosterService';
+import { normalizeLinkText } from '../../utils/entityLinking';
 import type {
   AttendanceEmployeeSummary,
   AttendancePeriodMeta,
@@ -190,11 +194,27 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
   } | null>(null);
   const [excelImportSummaryPreview, setExcelImportSummaryPreview] =
     useState<MonthlyAttendanceImportPreview | null>(null);
+  const [isLoadingShiftBridge, setIsLoadingShiftBridge] = useState(false);
+  const [isApplyingShiftBridge, setIsApplyingShiftBridge] = useState(false);
+  const [shiftBridgePreview, setShiftBridgePreview] = useState<{
+    fromShiftCount: number;
+    fromRosterCount: number;
+    matchedEmployeeCount: number;
+    items: Array<{
+      userId: string;
+      employeeName: string;
+      dayOfMonth: number;
+      symbolCode: string;
+      source: 'shift' | 'roster';
+      sourceDetail: string;
+    }>;
+  } | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const autoSaveTimerRef = useRef<number | null>(null);
   const gridContainerRef = useRef<HTMLDivElement | null>(null);
   const skipRankBlurRef = useRef<boolean>(false);
+  const dragStartPointRef = useRef<{ x: number; y: number } | null>(null);
 
   const daysInMonth = useMemo(() => getDaysInMonth(year, month), [year, month]);
 
@@ -218,9 +238,16 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
   }, [year, month, daysInMonth]);
 
   useEffect(() => {
-    const onMouseUp = () => setIsDraggingSelection(false);
-    window.addEventListener('mouseup', onMouseUp);
-    return () => window.removeEventListener('mouseup', onMouseUp);
+    const stopDrag = () => {
+      setIsDraggingSelection(false);
+      dragStartPointRef.current = null;
+    };
+    window.addEventListener('mouseup', stopDrag);
+    window.addEventListener('blur', stopDrag);
+    return () => {
+      window.removeEventListener('mouseup', stopDrag);
+      window.removeEventListener('blur', stopDrag);
+    };
   }, []);
 
   const activeRulesMap = useMemo(
@@ -1172,6 +1199,194 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
     }
   };
 
+  // Build diff preview for ShiftDuty + WeeklyRoster -> Attendance empty cells
+  const resolveRosterCodeToActiveAttendanceRule = useCallback(
+    (rawRosterCode: string): AttendanceSymbolRule | null => {
+      const code = rawRosterCode.trim().toUpperCase();
+      if (!code || code === '-') return null;
+
+      const direct = resolveAttendanceSymbol(code, activeRulesMap);
+      if (direct) return direct;
+
+      const fallbackCandidates: Record<string, string[]> = {
+        S: ['X/2', 'X'],
+        C: ['X/2', 'X'],
+        '0': ['0', 'O'],
+        KL: ['KL', '0', 'O'],
+        'S/P': ['X/2 + 1/2P', 'X/2 1/2P', 'P'],
+        'C/P': ['X/2 + 1/2P', 'X/2 1/2P', 'P'],
+        'S/NB': ['X/2 + 1/2NB', 'X/2 1/2NB', 'NB'],
+        'C/NB': ['X/2 + 1/2NB', 'X/2 1/2NB', 'NB'],
+      };
+      const candidates = fallbackCandidates[code] || [];
+      for (const cand of candidates) {
+        const matched = resolveAttendanceSymbol(cand, activeRulesMap);
+        if (matched) return matched;
+      }
+      return null;
+    },
+    [activeRulesMap]
+  );
+
+  const resolveShiftDutyToActiveAttendanceRule = useCallback(
+    (workType?: string): AttendanceSymbolRule | null => {
+      const candidates =
+        workType === 'Nghỉ'
+          ? ['P', 'O', '0']
+          : workType === 'Đào tạo'
+          ? ['H', 'X']
+          : workType === 'Ca trực' || workType === 'Trực thường trực'
+          ? ['Đ', 'TR', 'CT', 'X']
+          : ['X'];
+
+      for (const cand of candidates) {
+        const matched = resolveAttendanceSymbol(cand, activeRulesMap);
+        if (matched) return matched;
+      }
+      return activeSymbolsSorted.find((s) => s.workWeight > 0) || null;
+    },
+    [activeRulesMap, activeSymbolsSorted]
+  );
+
+  const handleOpenShiftRosterBridge = async () => {
+    if (!canEdit) return;
+    setIsLoadingShiftBridge(true);
+    try {
+      const monthPrefix = `${year}-${String(month).padStart(2, '0')}-`;
+      const allShifts = storageService
+        .getShifts()
+        .filter((s) => typeof s.date === 'string' && s.date.startsWith(monthPrefix));
+      const rosterRes = await weeklyRosterService.fetchSheet({ year, month }).catch(() => null);
+
+      const staffById = new Map<string, StaffProfile>(
+        staffList.map((s) => [s.userId, s] as [string, StaffProfile])
+      );
+      const staffByNormName = new Map<string, StaffProfile>();
+      staffList.forEach((s) => {
+        const norm = normalizeLinkText(s.fullName);
+        if (norm && !staffByNormName.has(norm)) {
+          staffByNormName.set(norm, s);
+        }
+      });
+
+      const candidateMap = new Map<
+        string,
+        {
+          userId: string;
+          employeeName: string;
+          dayOfMonth: number;
+          symbolCode: string;
+          source: 'shift' | 'roster';
+          sourceDetail: string;
+        }
+      >();
+
+      // 1. WeeklyRoster CLS cells (only empty monthly attendance cells)
+      if (rosterRes?.sheet?.employees) {
+        for (const row of rosterRes.sheet.employees) {
+          const emp = staffByNormName.get(normalizeLinkText(row.fullName));
+          if (!emp) continue;
+          for (const [dayKey, rawCode] of Object.entries(row.days || {})) {
+            const dayNum = Number.parseInt(dayKey, 10);
+            if (!Number.isFinite(dayNum) || dayNum < 1 || dayNum > daysInMonth) continue;
+            const cellKey = `${emp.userId}:${dayNum}`;
+            if (mergedCellMap.get(cellKey)?.symbolCode) continue; // never overwrite populated cells
+            const rule = resolveRosterCodeToActiveAttendanceRule(rawCode);
+            if (!rule) continue;
+            candidateMap.set(cellKey, {
+              userId: emp.userId,
+              employeeName: emp.fullName,
+              dayOfMonth: dayNum,
+              symbolCode: rule.code,
+              source: 'roster',
+              sourceDetail: `Lịch tuần (${rawCode} → ${rule.code})`,
+            });
+          }
+        }
+      }
+
+      // 2. ShiftDuty assignments (takes priority over generic roster if same empty cell)
+      for (const sh of allShifts) {
+        const emp =
+          (sh.assignedUserId && staffById.get(sh.assignedUserId)) ||
+          (sh.userId && staffById.get(sh.userId)) ||
+          staffByNormName.get(normalizeLinkText(sh.assignedUserName || sh.userName));
+        if (!emp) continue;
+        const dayNum = Number.parseInt(sh.date.slice(8, 10), 10);
+        if (!Number.isFinite(dayNum) || dayNum < 1 || dayNum > daysInMonth) continue;
+        const cellKey = `${emp.userId}:${dayNum}`;
+        if (mergedCellMap.get(cellKey)?.symbolCode) continue;
+        const rule = resolveShiftDutyToActiveAttendanceRule(sh.workType);
+        if (!rule) continue;
+        candidateMap.set(cellKey, {
+          userId: emp.userId,
+          employeeName: emp.fullName,
+          dayOfMonth: dayNum,
+          symbolCode: rule.code,
+          source: 'shift',
+          sourceDetail: `Lịch trực (${sh.workType || 'Ca trực'} → ${rule.code})`,
+        });
+      }
+
+      const items = Array.from(candidateMap.values()).sort(
+        (a, b) => a.employeeName.localeCompare(b.employeeName, 'vi') || a.dayOfMonth - b.dayOfMonth
+      );
+      if (items.length === 0) {
+        onShowToast(
+          'Không có ô trống cần đồng bộ',
+          `Các ô đã có dữ liệu hoặc chưa có phân ca / lịch tuần mới khớp nhân sự tháng ${month}/${year}.`,
+          'info'
+        );
+        return;
+      }
+
+      const matchedEmpSet = new Set(items.map((i) => i.userId));
+      setShiftBridgePreview({
+        fromShiftCount: items.filter((i) => i.source === 'shift').length,
+        fromRosterCount: items.filter((i) => i.source === 'roster').length,
+        matchedEmployeeCount: matchedEmpSet.size,
+        items,
+      });
+    } catch (err: any) {
+      onShowToast(
+        'Lỗi đọc Lịch trực & Lịch tuần',
+        err?.message || 'Không thể tải dữ liệu đối chiếu.',
+        'error'
+      );
+    } finally {
+      setIsLoadingShiftBridge(false);
+    }
+  };
+
+  const handleConfirmShiftBridgeSync = async () => {
+    if (!shiftBridgePreview || shiftBridgePreview.items.length === 0) return;
+    setIsApplyingShiftBridge(true);
+    try {
+      await onSaveBatch({
+        mode: 'manual',
+        forceOverwrite: false,
+        importSource: 'shift_roster_sync',
+        changes: shiftBridgePreview.items.map((it) => ({
+          userId: it.userId,
+          employeeName: it.employeeName,
+          dayOfMonth: it.dayOfMonth,
+          symbolCode: it.symbolCode,
+        })),
+      });
+      onShowToast(
+        'Đã đồng bộ Lịch trực & Tuần CLS',
+        `Đã điền ${shiftBridgePreview.items.length} ô trống cho ${shiftBridgePreview.matchedEmployeeCount} nhân sự tháng ${month}/${year}.`,
+        'success'
+      );
+      setShiftBridgePreview(null);
+      await onReloadMonth();
+    } catch (err: any) {
+      onShowToast('Lỗi lưu đồng bộ', err?.message || 'Không thể ghi dữ liệu chấm công.', 'error');
+    } finally {
+      setIsApplyingShiftBridge(false);
+    }
+  };
+
   const handleConfirmUnknownResolution = async (resolvedChanges: ClipboardPasteCellChange[]) => {
     if (!unknownModalData) return;
     const actionable = resolvedChanges.filter((c) => c.action !== 'skip');
@@ -1547,6 +1762,20 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
                 </button>
                 <button
                   type="button"
+                  disabled={isLoadingShiftBridge}
+                  onClick={() => void handleOpenShiftRosterBridge()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 text-xs font-semibold hover:bg-indigo-100 cursor-pointer disabled:opacity-50"
+                  title="Lấy dữ liệu từ Lịch trực & Lịch tuần CLS điền vào các ô chấm công còn trống"
+                >
+                  {isLoadingShiftBridge ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <CalendarDays className="w-3.5 h-3.5" />
+                  )}
+                  <span>Đồng bộ Lịch trực &amp; Tuần CLS</span>
+                </button>
+                <button
+                  type="button"
                   disabled={!selectedBounds}
                   onClick={handleClearSelectedCells}
                   className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-medium text-rose-700 dark:text-rose-300 disabled:opacity-35 hover:bg-rose-50 dark:hover:bg-rose-950/30 cursor-pointer"
@@ -1728,24 +1957,32 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
           </div>
         )}
 
-        {/* Formula Bar / Active Cell Helper */}
-        {anchorCell && !isReorderingStaff && (
+        {/* Formula Bar / Active Cell Helper (always rendered when not reordering to prevent layout shift on click) */}
+        {!isReorderingStaff && (
           <div className="hidden md:flex items-center justify-between gap-3 pt-2 border-t border-[#DFE7F0] dark:border-slate-700/60 text-[11px]">
             <div className="flex items-center gap-2 min-w-0">
               <span className="font-semibold text-[#155A9C] dark:text-sky-300 shrink-0">
                 Ô đang chọn:
               </span>
-              <span className="font-medium text-slate-800 dark:text-slate-200 truncate">
-                {selectedCoordLabel}
-              </span>
-              {selectedBounds &&
-                (selectedBounds.maxRow > selectedBounds.minRow ||
-                  selectedBounds.maxDay > selectedBounds.minDay) && (
-                  <span className="font-mono text-slate-500 tabular-nums">
-                    ({selectedBounds.maxRow - selectedBounds.minRow + 1} hàng ×{' '}
-                    {selectedBounds.maxDay - selectedBounds.minDay + 1} cột)
+              {anchorCell ? (
+                <>
+                  <span className="font-medium text-slate-800 dark:text-slate-200 truncate">
+                    {selectedCoordLabel}
                   </span>
-                )}
+                  {selectedBounds &&
+                    (selectedBounds.maxRow > selectedBounds.minRow ||
+                      selectedBounds.maxDay > selectedBounds.minDay) && (
+                      <span className="font-mono text-slate-500 tabular-nums">
+                        ({selectedBounds.maxRow - selectedBounds.minRow + 1} hàng ×{' '}
+                        {selectedBounds.maxDay - selectedBounds.minDay + 1} cột)
+                      </span>
+                    )}
+                </>
+              ) : (
+                <span className="text-[#718096] dark:text-slate-400 truncate">
+                  Nhấp chọn một ô ngày trên bảng để xem chi tiết hoặc ghi nhanh ký hiệu...
+                </span>
+              )}
             </div>
             <div className="flex items-center gap-1 flex-wrap">
               <span className="text-[#718096] dark:text-slate-400 mr-1">Ghi nhanh:</span>
@@ -1753,7 +1990,7 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
                 <button
                   key={code}
                   type="button"
-                  disabled={!canEdit}
+                  disabled={!canEdit || !anchorCell}
                   onClick={() => {
                     if (!selectedBounds) return;
                     const batch: Array<{
@@ -1776,7 +2013,7 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
                     }
                     stageCellChanges(batch);
                   }}
-                  className="px-1.5 py-0.5 rounded border border-[#DFE7F0] dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-[#1976D2] hover:text-white hover:border-[#1976D2] font-mono font-semibold text-[11px] disabled:opacity-40 cursor-pointer transition-colors"
+                  className="px-1.5 py-0.5 rounded border border-[#DFE7F0] dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-[#1976D2] hover:text-white hover:border-[#1976D2] font-mono font-semibold text-[11px] disabled:opacity-40 disabled:pointer-events-none cursor-pointer transition-colors"
                 >
                   {code}
                 </button>
@@ -2116,20 +2353,34 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
                         <td
                           key={coordKey}
                           onMouseDown={(e) => {
-                            if (isReorderingStaff || isEditing) return;
+                            if (e.button !== 0 || isReorderingStaff || isEditing) return;
                             if (e.shiftKey && anchorCell) {
                               setFocusCell({ rowIdx, day });
+                              dragStartPointRef.current = null;
+                              setIsDraggingSelection(false);
                             } else {
+                              dragStartPointRef.current = { x: e.clientX, y: e.clientY };
                               setAnchorCell({ rowIdx, day });
                               setFocusCell({ rowIdx, day });
                               setIsDraggingSelection(true);
                             }
-                            gridContainerRef.current?.focus();
+                            gridContainerRef.current?.focus({ preventScroll: true });
                           }}
-                          onMouseEnter={() => {
-                            if (!isReorderingStaff && isDraggingSelection) {
-                              setFocusCell({ rowIdx, day });
+                          onMouseEnter={(e) => {
+                            if (isReorderingStaff || !isDraggingSelection) return;
+                            if ((e.buttons & 1) !== 1) {
+                              setIsDraggingSelection(false);
+                              dragStartPointRef.current = null;
+                              return;
                             }
+                            const startPt = dragStartPointRef.current;
+                            if (
+                              startPt &&
+                              Math.hypot(e.clientX - startPt.x, e.clientY - startPt.y) < 4
+                            ) {
+                              return;
+                            }
+                            setFocusCell({ rowIdx, day });
                           }}
                           onDoubleClick={() => {
                             if (isReorderingStaff || !canEdit) return;
@@ -2171,7 +2422,7 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
                                     const nextR = Math.min(filteredStaff.length - 1, rowIdx + 1);
                                     setAnchorCell({ rowIdx: nextR, day });
                                     setFocusCell({ rowIdx: nextR, day });
-                                    gridContainerRef.current?.focus();
+                                    gridContainerRef.current?.focus({ preventScroll: true });
                                   } else if (e.key === 'Tab') {
                                     e.preventDefault();
                                     e.stopPropagation();
@@ -2179,12 +2430,12 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
                                     const nextD = Math.min(daysInMonth, day + 1);
                                     setAnchorCell({ rowIdx, day: nextD });
                                     setFocusCell({ rowIdx, day: nextD });
-                                    gridContainerRef.current?.focus();
+                                    gridContainerRef.current?.focus({ preventScroll: true });
                                   } else if (e.key === 'Escape') {
                                     e.preventDefault();
                                     e.stopPropagation();
                                     setEditingCell(null);
-                                    gridContainerRef.current?.focus();
+                                    gridContainerRef.current?.focus({ preventScroll: true });
                                   }
                                 }}
                                 className="w-full h-full px-0.5 text-center font-mono text-[11px] font-bold bg-white dark:bg-slate-900 text-[#0F355B] dark:text-white focus:outline-none"
@@ -2701,6 +2952,117 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
         }}
         onConfirmApply={(resolved) => void handleConfirmUnknownResolution(resolved)}
       />
+
+      {/* ShiftDuty & WeeklyRoster Bridge Diff Preview Modal */}
+      {shiftBridgePreview && (
+        <div className="fixed inset-0 z-[95] flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs">
+          <div className="bg-white dark:bg-[#162033] border border-[#DFE7F0] dark:border-slate-700 rounded-xl shadow-2xl max-w-2xl w-full overflow-hidden flex flex-col max-h-[88vh]">
+            <div className="px-5 py-3.5 border-b border-[#DFE7F0] dark:border-slate-700 flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-bold text-[#0F355B] dark:text-white flex items-center gap-1.5">
+                  <CalendarDays className="w-4 h-4 text-indigo-600" />
+                  Xem trước đồng bộ Lịch trực &amp; Tuần CLS — Tháng {month}/{year}
+                </h3>
+                <p className="text-xs text-[#718096] dark:text-slate-400 mt-0.5">
+                  Chỉ điền vào các ô chấm công đang còn trống; toàn bộ ô đã chấm trước đó được giữ nguyên.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShiftBridgePreview(null)}
+                className="p-1.5 rounded-lg text-[#718096] hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-3 overflow-y-auto text-xs">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                <div className="p-3 rounded-lg border border-[#DFE7F0] dark:border-slate-700 bg-slate-50 dark:bg-slate-800/50">
+                  <div className="text-[#718096]">Nhân sự khớp</div>
+                  <div className="text-base font-bold tabular-nums mt-0.5 text-[#0F355B] dark:text-white">
+                    {shiftBridgePreview.matchedEmployeeCount}
+                  </div>
+                </div>
+                <div className="p-3 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50 dark:bg-indigo-950/30">
+                  <div className="text-indigo-700 dark:text-indigo-300">Từ Lịch trực</div>
+                  <div className="text-base font-bold tabular-nums mt-0.5 text-indigo-800 dark:text-indigo-200">
+                    {shiftBridgePreview.fromShiftCount} ô
+                  </div>
+                </div>
+                <div className="p-3 rounded-lg border border-sky-200 dark:border-sky-800 bg-sky-50 dark:bg-sky-950/30">
+                  <div className="text-sky-700 dark:text-sky-300">Từ Lịch tuần CLS</div>
+                  <div className="text-base font-bold tabular-nums mt-0.5 text-sky-800 dark:text-sky-200">
+                    {shiftBridgePreview.fromRosterCount} ô
+                  </div>
+                </div>
+                <div className="p-3 rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/30">
+                  <div className="text-emerald-700 dark:text-emerald-300">Tổng ô điền mới</div>
+                  <div className="text-base font-bold tabular-nums mt-0.5 text-emerald-800 dark:text-emerald-200">
+                    {shiftBridgePreview.items.length} ô
+                  </div>
+                </div>
+              </div>
+
+              <div className="border border-[#DFE7F0] dark:border-slate-700 rounded-lg overflow-hidden max-h-64 overflow-y-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-50 dark:bg-slate-800 text-[11px] font-bold text-[#718096] uppercase sticky top-0 border-b border-[#DFE7F0] dark:border-slate-700">
+                    <tr>
+                      <th className="px-3 py-2">Nhân viên</th>
+                      <th className="px-3 py-2">Ngày</th>
+                      <th className="px-3 py-2">Mã điền</th>
+                      <th className="px-3 py-2">Nguồn đối chiếu</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#DFE7F0] dark:divide-slate-800">
+                    {shiftBridgePreview.items.slice(0, 80).map((it) => (
+                      <tr key={`${it.userId}-${it.dayOfMonth}`}>
+                        <td className="px-3 py-1.5 font-semibold text-[#0F355B] dark:text-white">{it.employeeName}</td>
+                        <td className="px-3 py-1.5 font-mono">{String(it.dayOfMonth).padStart(2, '0')}/{String(month).padStart(2, '0')}</td>
+                        <td className="px-3 py-1.5">
+                          <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 font-mono font-bold">
+                            {it.symbolCode}
+                          </span>
+                        </td>
+                        <td className="px-3 py-1.5 text-[#718096] dark:text-slate-300">{it.sourceDetail}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+                {shiftBridgePreview.items.length > 80 && (
+                  <div className="px-3 py-2 bg-slate-50 dark:bg-slate-800 text-[11px] text-[#718096] text-center">
+                    Và {shiftBridgePreview.items.length - 80} ô khác...
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="px-5 py-3 bg-slate-50 dark:bg-slate-900/60 border-t border-[#DFE7F0] dark:border-slate-700 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={isApplyingShiftBridge}
+                onClick={() => setShiftBridgePreview(null)}
+                className="px-4 py-2 rounded-lg border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-semibold cursor-pointer"
+              >
+                Hủy
+              </button>
+              <button
+                type="button"
+                disabled={isApplyingShiftBridge}
+                onClick={() => void handleConfirmShiftBridgeSync()}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#1976D2] hover:bg-[#155A9C] text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
+              >
+                {isApplyingShiftBridge ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Check className="w-3.5 h-3.5" />
+                )}
+                <span>Xác nhận điền vào ô trống ({shiftBridgePreview.items.length})</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

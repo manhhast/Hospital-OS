@@ -205,6 +205,7 @@ export const SystemConfigHubView: React.FC<SystemConfigHubViewProps> = ({
             notifications={notifications}
             onNotificationsUpdated={onNotificationsUpdated}
             onShowToast={onShowToast}
+            onNavigateConfigTab={onSelectTab}
           />
         )}
 

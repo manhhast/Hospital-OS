@@ -924,8 +924,8 @@ export const initialAuditLogs: AuditLogItem[] = [
 ];
 
 export const initialSettings: AppSettings = {
-  telegramBotToken: '7123456789:AAFxxx_MockTelegramTokenCLSWorkHub',
-  defaultTelegramChatId: '987654321',
+  telegramBotToken: '',
+  defaultTelegramChatId: '',
   googleDriveFolderId: '1CLSWorkHub_MainFolder_GoogleDrive_ID',
   // 1. Google Sheet Báo cáo số ca (Báo cáo & Thống kê)
   googleSheetUrl: 'https://docs.google.com/spreadsheets/d/1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms/edit',

@@ -10,7 +10,7 @@ import {
   FileArchive, MessageCircle, Info, Lock, ArrowLeft
 } from 'lucide-react';
 import { 
-  ChatChannelMessage, ChatGroupChannel, DepartmentAnnouncement, User, 
+  ChatChannelMessage, ChatGroupChannel, DepartmentAnnouncement, User, StaffProfile,
   TaskItem, DocumentItem, ShiftDuty, MessageType, ShareCardData, AnnouncementCategory 
 } from '../../types/hospital';
 import { storageService } from '../../services/storageService';
@@ -79,6 +79,7 @@ export const DiscussionView: React.FC = () => {
   const [channels, setChannels] = useState<ChatGroupChannel[]>([]);
   const [announcements, setAnnouncements] = useState<DepartmentAnnouncement[]>([]);
   const [users, setUsers] = useState<User[]>([]);
+  const [staffProfiles, setStaffProfiles] = useState<StaffProfile[]>([]);
   const [currentUser, setCurrentUser] = useState<User>(storageService.getCurrentUser());
   const [tasks, setTasks] = useState<TaskItem[]>(storageService.getTasks());
   const [documents, setDocuments] = useState<DocumentItem[]>(storageService.getDocuments());
@@ -100,7 +101,7 @@ export const DiscussionView: React.FC = () => {
   const [mentionQuery, setMentionQuery] = useState<string>('');
   
   // File Upload State (backed by PostgreSQL /api/files/upload when active)
-  const [attachedFile, setAttachedFile] = useState<{ url: string; name: string; size: string; type: MessageType } | null>(null);
+  const [attachedFile, setAttachedFile] = useState<{ url: string; name: string; size: string; type: MessageType; isLocalBlob?: boolean } | null>(null);
   const [isUploadingFile, setIsUploadingFile] = useState<boolean>(false);
   const [fileUploadError, setFileUploadError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -142,6 +143,7 @@ export const DiscussionView: React.FC = () => {
     setChannels(storageService.getChannels());
     setAnnouncements(storageService.getAnnouncements());
     setUsers(storageService.getUsers());
+    setStaffProfiles(storageService.getStaffProfiles());
     setCurrentUser(storageService.getCurrentUser());
     setTasks(storageService.getTasks());
     setDocuments(storageService.getDocuments());
@@ -171,13 +173,24 @@ export const DiscussionView: React.FC = () => {
     { label: 'Hoàn Thành', symbol: '✅', color: 'bg-green-100 dark:bg-green-950 text-green-600' }
   ];
 
-  // User presence dictionary
+  // Derived User Presence (from active session, staff directory status, and recent chat activity)
   const getUserPresence = (userId: string) => {
-    if (userId === 'USR-001' || userId === 'USR-004') return { status: 'Online', color: 'bg-emerald-500', label: 'Trực tuyến' };
-    if (userId === 'USR-002') return { status: 'Busy', color: 'bg-rose-500', label: 'Đang đọc phim CT' };
-    if (userId === 'USR-003') return { status: 'Away', color: 'bg-amber-500', label: 'Vắng mặt' };
-    if (userId === 'USR-005') return { status: 'In Meeting', color: 'bg-purple-500', label: 'Đang họp khoa' };
-    return { status: 'Offline', color: 'bg-slate-400', label: 'Ngoại tuyến' };
+    if (userId === currentUser.id) {
+      return { status: 'Online', color: 'bg-emerald-500', label: 'Đang trực tuyến' };
+    }
+    const profile = staffProfiles.find((s) => s.userId === userId);
+    const statusText = profile?.currentStatus || '';
+    if (statusText === 'Nghỉ phép' || statusText === 'Đang nghỉ phép') {
+      return { status: 'Leave', color: 'bg-amber-500', label: 'Đang nghỉ phép' };
+    }
+    if (statusText === 'Nghỉ việc' || statusText === 'Nghỉ hưu' || statusText === 'Chuyển công tác') {
+      return { status: 'Inactive', color: 'bg-slate-400', label: statusText };
+    }
+    const hasRecentMsg = messages.slice(-20).some((m) => m.senderId === userId);
+    if (hasRecentMsg) {
+      return { status: 'Active', color: 'bg-sky-500', label: 'Hoạt động gần đây' };
+    }
+    return { status: 'StandingBy', color: 'bg-slate-400', label: statusText || 'Chưa online trực tiếp' };
   };
 
   // Get Active Conversation Title and Meta
@@ -286,7 +299,8 @@ export const DiscussionView: React.FC = () => {
       url: URL.createObjectURL(file),
       name: file.name,
       size: sizeLabel,
-      type
+      type,
+      isLocalBlob: true
     });
   };
 
@@ -1023,6 +1037,11 @@ export const DiscussionView: React.FC = () => {
                   <Paperclip className="w-4 h-4 shrink-0" />
                   <span className="font-bold truncate">{attachedFile.name}</span>
                   <span className="text-[10px] opacity-75">({attachedFile.size})</span>
+                  {attachedFile.isLocalBlob && (
+                    <span className="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-900/50 text-amber-800 dark:text-amber-300 text-[10px] font-semibold">
+                      Xem trước cục bộ (chỉ lưu trong phiên trình duyệt)
+                    </span>
+                  )}
                 </div>
                 <button type="button" onClick={() => setAttachedFile(null)} className="p-1 hover:bg-indigo-100 rounded">
                   <X className="w-3.5 h-3.5" />
@@ -1355,8 +1374,8 @@ export const DiscussionView: React.FC = () => {
             </h2>
 
             <div className="p-5 rounded-2xl bg-emerald-50 dark:bg-emerald-950/20 border border-emerald-200 dark:border-emerald-900 text-xs text-emerald-900 dark:text-emerald-200 space-y-3">
-              <h3 className="font-extrabold text-sm">Tình Trạng Lưu Trữ & Security Audit Log</h3>
-              <p>Mọi dữ liệu tin nhắn, tệp đính kèm SOP và thẻ công việc đều được lưu trữ an toàn và đồng bộ chuẩn PostgreSQL, Google Sheet &amp; Google Drive API.</p>
+              <h3 className="font-extrabold text-sm">Tình Trạng Lưu Trữ &amp; Sao Lưu Hội Thoại</h3>
+              <p>Dữ liệu tin nhắn và tệp tải lên máy chủ được đồng bộ an toàn trên PostgreSQL (hoặc bộ nhớ cục bộ của trình duyệt khi chạy ngoại tuyến) và có thể xuất tệp JSON dự phòng bất kỳ lúc nào.</p>
               
               <div className="pt-2 flex items-center space-x-3">
                 <button 

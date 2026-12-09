@@ -158,6 +158,16 @@ export const attendanceService = {
     return parseJsonOrThrow<AnnualLeaveBalanceRecord[]>(res);
   },
 
+  async fetchLeaveRequests(year?: number): Promise<AttendanceLeaveRequest[]> {
+    const url = year ? `/api/attendance/leave-requests?year=${year}` : '/api/attendance/leave-requests';
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: buildAttendanceHeaders(),
+      credentials: 'include',
+    });
+    return parseJsonOrThrow<AttendanceLeaveRequest[]>(res);
+  },
+
   async saveLeaveRequest(
     payload: Partial<AttendanceLeaveRequest>
   ): Promise<AttendanceLeaveRequest> {
@@ -173,15 +183,51 @@ export const attendanceService = {
   async transitionLeaveRequestStatus(
     requestId: string,
     status: 'Submitted' | 'Approved' | 'Rejected' | 'Cancelled',
-    reviewNote?: string
-  ): Promise<{ request: AttendanceLeaveRequest; syncedCells: AttendanceRecordCell[] }> {
+    reviewNote?: string,
+    overwriteConflicts = false
+  ): Promise<{
+    request: AttendanceLeaveRequest;
+    syncedCells: AttendanceRecordCell[];
+    skippedConflicts: Array<{ date: string; existingSymbol: string }>;
+  }> {
     const res = await fetch(`/api/attendance/leave-requests/${encodeURIComponent(requestId)}/status`, {
       method: 'POST',
       headers: buildAttendanceHeaders(),
       credentials: 'include',
-      body: JSON.stringify({ status, reviewNote }),
+      body: JSON.stringify({ status, reviewNote, overwriteConflicts }),
     });
-    return parseJsonOrThrow<{ request: AttendanceLeaveRequest; syncedCells: AttendanceRecordCell[] }>(res);
+    return parseJsonOrThrow<{
+      request: AttendanceLeaveRequest;
+      syncedCells: AttendanceRecordCell[];
+      skippedConflicts: Array<{ date: string; existingSymbol: string }>;
+    }>(res);
+  },
+
+  async deleteLeaveRequest(requestId: string): Promise<{ deletedId: string }> {
+    const res = await fetch(`/api/attendance/leave-requests/${encodeURIComponent(requestId)}`, {
+      method: 'DELETE',
+      headers: buildAttendanceHeaders(),
+      credentials: 'include',
+    });
+    return parseJsonOrThrow<{ deletedId: string }>(res);
+  },
+
+  async cascadeOrgNames(payload: {
+    oldDepartment?: string;
+    newDepartment?: string;
+    oldRoom?: string;
+    newRoom?: string;
+    userId?: string;
+    oldName?: string;
+    newName?: string;
+  }): Promise<{ updatedCount: number }> {
+    const res = await fetch('/api/attendance/cascade-org-names', {
+      method: 'POST',
+      headers: buildAttendanceHeaders(),
+      credentials: 'include',
+      body: JSON.stringify(payload),
+    });
+    return parseJsonOrThrow<{ updatedCount: number }>(res);
   },
 
   async updateSettings(

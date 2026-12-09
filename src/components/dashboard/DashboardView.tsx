@@ -18,6 +18,9 @@ import {
   EquipmentItem
 } from '../../types/hospital';
 import { storageService } from '../../services/storageService';
+import { attendanceService } from '../../services/attendanceService';
+import type { AttendanceLeaveRequest } from '../../types/attendance';
+import { normalizeLinkText } from '../../utils/entityLinking';
 import {
   getKnownReportYears,
   REPORT_ARCHIVE_UPDATED_EVENT,
@@ -67,10 +70,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const [notifications, setNotifications] = useState<NotificationLog[]>([]);
   const [users, setUsers] = useState<User[]>([]);
   const [leaveRequests, setLeaveRequests] = useState<LeaveRequest[]>([]);
+  const [attendanceLeaves, setAttendanceLeaves] = useState<AttendanceLeaveRequest[]>([]);
   const [equipmentList, setEquipmentList] = useState<EquipmentItem[]>([]);
   const currentUser = storageService.getCurrentUser();
 
   const [archiveTick, setArchiveTick] = useState(0);
+  const todayStr = getTodayISODateVN();
 
   const loadAllData = () => {
     setShifts(storageService.getShifts());
@@ -84,6 +89,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
   useEffect(() => {
     loadAllData();
+    const todayYear = Number(todayStr.slice(0, 4)) || new Date().getFullYear();
+    attendanceService
+      .fetchLeaveRequests(todayYear)
+      .then((list) => setAttendanceLeaves(Array.isArray(list) ? list : []))
+      .catch(() => {});
     const unsubscribe = storageService.subscribe(loadAllData);
     const onArchiveUpdated = () => setArchiveTick((n) => n + 1);
     window.addEventListener(REPORT_ARCHIVE_UPDATED_EVENT, onArchiveUpdated);
@@ -91,9 +101,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       unsubscribe();
       window.removeEventListener(REPORT_ARCHIVE_UPDATED_EVENT, onArchiveUpdated);
     };
-  }, []);
-
-  const todayStr = getTodayISODateVN();
+  }, [todayStr]);
 
   // Read latest daily statistical snapshot from reportArchiveService (PostgreSQL-backed in server mode)
   const dailySnapshot = useMemo<DailySnapshotSummary | null>(() => {
@@ -179,10 +187,34 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const todayShifts = shifts.filter((s) => s.date === todayStr);
   const displayShifts = todayShifts.length > 0 ? todayShifts : shifts.filter((s) => s.workType === 'Ca trực').slice(0, 4);
 
-  // People on leave today
-  const activeLeaves = leaveRequests.filter((l) => l.status === 'Đã phê duyệt' || l.status === 'Chờ duyệt');
-  const shiftsOff = shifts.filter((s) => s.date === todayStr && (s.workType === 'Nghỉ' || s.title?.includes('Nghỉ')));
-  const todayOffCount = activeLeaves.length + shiftsOff.length;
+  // People on leave today (strictly filtered by todayStr & deduplicated across unified Attendance + HR + Shifts)
+  const todayOffPeopleKeys = useMemo(() => {
+    const keys = new Set<string>();
+    const addPerson = (uid?: string, uname?: string) => {
+      const k = normalizeLinkText(uname) || uid || '';
+      if (k) keys.add(k);
+    };
+    for (const req of attendanceLeaves) {
+      if (req.status !== 'Approved' && req.status !== 'Submitted') continue;
+      if ((req.dates || []).some((d) => d.date === todayStr)) {
+        addPerson(req.userId, req.userName);
+      }
+    }
+    for (const l of leaveRequests) {
+      if (l.status !== 'Đã phê duyệt' && l.status !== 'Chờ duyệt') continue;
+      if (todayStr >= l.startDate && todayStr <= (l.endDate || l.startDate)) {
+        addPerson(l.userId, l.userName);
+      }
+    }
+    for (const s of shifts) {
+      if (s.date === todayStr && (s.workType === 'Nghỉ' || s.title?.includes('Nghỉ'))) {
+        addPerson(s.assignedUserId || s.userId, s.assignedUserName || s.userName);
+      }
+    }
+    return keys;
+  }, [attendanceLeaves, leaveRequests, shifts, todayStr]);
+
+  const todayOffCount = todayOffPeopleKeys.size;
 
   // 3. Weekly Schedule
   const upcomingMeetings = meetings.slice(0, 4);
@@ -382,8 +414,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         </div>
 
         <div
-          onClick={() => onNavigateModule('schedule')}
+          onClick={() => onNavigateModule('meetings')}
           className="bg-white dark:bg-slate-900 border border-[#DFE7F0] dark:border-slate-800 rounded-xl p-3 hover:border-[#1976D2] dark:hover:border-sky-500 transition-colors cursor-pointer shadow-2xs"
+          title="Mở quản lý cuộc họp & giao ban khoa"
         >
           <div className="flex items-center justify-between text-[#718096] dark:text-slate-400 text-[11px] font-semibold">
             <span>Lịch họp tuần</span>

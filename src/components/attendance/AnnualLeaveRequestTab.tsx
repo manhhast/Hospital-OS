@@ -26,6 +26,8 @@ import type {
   AttendanceSymbolRule,
 } from '../../types/attendance';
 import type { ResolvedPermissions } from '../../utils/rbac';
+import { storageService } from '../../services/storageService';
+import { normalizeLinkText } from '../../utils/entityLinking';
 import {
   buildSymbolLookupMap,
   calculateEmployeeAnnualLeaveSummary,
@@ -51,8 +53,13 @@ interface AnnualLeaveRequestTabProps {
   onTransitionStatus: (
     requestId: string,
     status: 'Submitted' | 'Approved' | 'Rejected' | 'Cancelled',
-    reviewNote?: string
-  ) => Promise<void>;
+    reviewNote?: string,
+    overwriteConflicts?: boolean
+  ) => Promise<{
+    request: AttendanceLeaveRequest;
+    syncedCells: AttendanceRecordCell[];
+    skippedConflicts: Array<{ date: string; existingSymbol: string }>;
+  }>;
   onShowToast: (title: string, message: string, type?: 'success' | 'error' | 'warning' | 'info') => void;
 }
 
@@ -138,6 +145,12 @@ export const AnnualLeaveRequestTab: React.FC<AnnualLeaveRequestTabProps> = ({
     nextStatus: 'Approved' | 'Rejected';
   } | null>(null);
   const [reviewNote, setReviewNote] = useState('');
+  const [overwriteConflictsOpt, setOverwriteConflictsOpt] = useState(false);
+  const [pendingConflictPrompt, setPendingConflictPrompt] = useState<{
+    requestId: string;
+    userName: string;
+    conflicts: Array<{ date: string; existingSymbol: string }>;
+  } | null>(null);
 
   const allRulesMap = useMemo(
     () => buildSymbolLookupMap(symbols, { includeInactive: true }),
@@ -183,6 +196,22 @@ export const AnnualLeaveRequestTab: React.FC<AnnualLeaveRequestTabProps> = ({
       existingRequests: leaveRequests,
     });
   }, [effectiveEmployee, dates, leaveRequests]);
+
+  const shiftConflicts = useMemo(() => {
+    if (!effectiveEmployee || dates.length === 0) return [];
+    const shifts = storageService.getShifts();
+    const empNorm = normalizeLinkText(effectiveEmployee.fullName);
+    const selectedDateSet = new Set(dates.map((d) => d.date));
+    return shifts.filter((sh) => {
+      if (!selectedDateSet.has(sh.date)) return false;
+      const shName = normalizeLinkText(sh.assignedUserName || sh.userName);
+      const matchesUser =
+        (sh.assignedUserId && sh.assignedUserId === effectiveEmployee.userId) ||
+        (sh.userId && sh.userId === effectiveEmployee.userId) ||
+        (empNorm && shName === empNorm);
+      return matchesUser && sh.shiftType !== 'Nghỉ' && sh.shiftType !== 'Nghỉ bù';
+    });
+  }, [effectiveEmployee, dates]);
 
   const handleAddDate = () => {
     if (!dateInput) return;
@@ -480,6 +509,19 @@ export const AnnualLeaveRequestTab: React.FC<AnnualLeaveRequestTabProps> = ({
               </span>
             </div>
           )}
+
+          {shiftConflicts.length > 0 && (
+            <div className="rounded-lg border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 p-2.5 text-[11px] text-amber-800 dark:text-amber-300 flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600" />
+              <span>
+                Nhân sự đang có lịch phân ca/trực vào ngày đã chọn:{' '}
+                <strong>
+                  {shiftConflicts.map((s) => `${s.date} (${s.shiftType} · ${s.room || s.roomLocation})`).join(', ')}
+                </strong>
+                . Vui lòng chọn <strong>Người làm thay</strong> bên dưới để bàn giao ca.
+              </span>
+            </div>
+          )}
         </div>
 
         <div>
@@ -575,6 +617,57 @@ export const AnnualLeaveRequestTab: React.FC<AnnualLeaveRequestTabProps> = ({
           </div>
         </div>
 
+        {pendingConflictPrompt && (
+          <div className="rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+            <div className="flex items-start gap-2 text-amber-900 dark:text-amber-200">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600" />
+              <div>
+                <div className="font-bold">
+                  Đơn của {pendingConflictPrompt.userName} đã duyệt nhưng {pendingConflictPrompt.conflicts.length} ô chấm công đang có ký hiệu khác:
+                </div>
+                <div className="text-[11px] mt-0.5">
+                  {pendingConflictPrompt.conflicts
+                    .map((c) => `${c.date} (đang ghi: ${c.existingSymbol})`)
+                    .join(', ')}
+                </div>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    const res = await onTransitionStatus(
+                      pendingConflictPrompt.requestId,
+                      'Approved',
+                      undefined,
+                      true
+                    );
+                    onShowToast(
+                      'Đã ghi đè lên bảng chấm công',
+                      `Đã cập nhật ${res.syncedCells.length} ô công theo đơn nghỉ phép.`,
+                      'success'
+                    );
+                    setPendingConflictPrompt(null);
+                  } catch (err: any) {
+                    onShowToast('Không thể ghi đè', err?.message || 'Lỗi máy chủ', 'error');
+                  }
+                }}
+                className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-semibold text-[11px] cursor-pointer"
+              >
+                Ghi đè sang ký hiệu nghỉ
+              </button>
+              <button
+                type="button"
+                onClick={() => setPendingConflictPrompt(null)}
+                className="px-2 py-1.5 rounded-lg border border-amber-300 text-amber-800 dark:text-amber-200 text-[11px] font-semibold cursor-pointer"
+              >
+                Bỏ qua
+              </button>
+            </div>
+          </div>
+        )}
+
         <div className="space-y-2.5 max-h-[620px] overflow-y-auto pr-0.5 custom-scrollbar">
           {filteredRequests.length === 0 && (
             <div className="py-12 text-center text-xs text-[#718096] dark:text-slate-400">
@@ -628,6 +721,7 @@ export const AnnualLeaveRequestTab: React.FC<AnnualLeaveRequestTabProps> = ({
                           type="button"
                           onClick={() => {
                             setReviewNote('');
+                            setOverwriteConflictsOpt(false);
                             setReviewModal({ request: req, nextStatus: 'Approved' });
                           }}
                           className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold cursor-pointer"
@@ -751,6 +845,19 @@ export const AnnualLeaveRequestTab: React.FC<AnnualLeaveRequestTabProps> = ({
               }
               className="w-full px-3 py-2 rounded-lg border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
             />
+            {reviewModal.nextStatus === 'Approved' && settings.leavePolicy.syncApprovedLeaveToAttendance && (
+              <label className="flex items-start gap-2 text-[11px] text-[#263445] dark:text-slate-300 cursor-pointer select-none bg-[#F4F7FB] dark:bg-slate-800/60 p-2.5 rounded-lg border border-[#DFE7F0] dark:border-slate-700">
+                <input
+                  type="checkbox"
+                  checked={overwriteConflictsOpt}
+                  onChange={(e) => setOverwriteConflictsOpt(e.target.checked)}
+                  className="mt-0.5 rounded border-slate-300 text-[#1976D2]"
+                />
+                <span>
+                  Tự động <strong>ghi đè</strong> nếu ô chấm công ngày đó đã có ký hiệu khác (chỉ áp dụng với tháng chưa khóa sổ).
+                </span>
+              </label>
+            )}
             <div className="flex justify-end gap-2">
               <button
                 type="button"
@@ -763,12 +870,34 @@ export const AnnualLeaveRequestTab: React.FC<AnnualLeaveRequestTabProps> = ({
                 type="button"
                 onClick={async () => {
                   try {
-                    await onTransitionStatus(reviewModal.request.id, reviewModal.nextStatus, reviewNote);
-                    onShowToast(
-                      reviewModal.nextStatus === 'Approved' ? 'Đã phê duyệt đơn' : 'Đã từ chối đơn',
-                      `${reviewModal.request.userName} · ${reviewModal.request.totalDays} ngày`,
-                      reviewModal.nextStatus === 'Approved' ? 'success' : 'info'
+                    const res = await onTransitionStatus(
+                      reviewModal.request.id,
+                      reviewModal.nextStatus,
+                      reviewNote,
+                      reviewModal.nextStatus === 'Approved' ? overwriteConflictsOpt : false
                     );
+                    if (
+                      reviewModal.nextStatus === 'Approved' &&
+                      res?.skippedConflicts &&
+                      res.skippedConflicts.length > 0
+                    ) {
+                      setPendingConflictPrompt({
+                        requestId: reviewModal.request.id,
+                        userName: reviewModal.request.userName,
+                        conflicts: res.skippedConflicts,
+                      });
+                      onShowToast(
+                        'Đã duyệt đơn · Có ô công xung đột',
+                        `Đã đồng bộ ${res.syncedCells.length} ô; ${res.skippedConflicts.length} ngày đã có dữ liệu trên bảng chấm công.`,
+                        'warning'
+                      );
+                    } else {
+                      onShowToast(
+                        reviewModal.nextStatus === 'Approved' ? 'Đã phê duyệt đơn' : 'Đã từ chối đơn',
+                        `${reviewModal.request.userName} · ${reviewModal.request.totalDays} ngày`,
+                        reviewModal.nextStatus === 'Approved' ? 'success' : 'info'
+                      );
+                    }
                     setReviewModal(null);
                   } catch (err: any) {
                     onShowToast('Không thể cập nhật trạng thái', err?.message || 'Lỗi máy chủ', 'error');

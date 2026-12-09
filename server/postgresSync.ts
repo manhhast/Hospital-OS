@@ -343,6 +343,47 @@ async function ensureSchema(pool: Pool): Promise<void> {
           updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         );
       `);
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS his_telegram_notification_logs (
+          id TEXT PRIMARY KEY,
+          execution_key TEXT,
+          rule_id TEXT NOT NULL,
+          rule_name TEXT NOT NULL,
+          target_date_vn TEXT NOT NULL,
+          scheduled_at_vn TEXT,
+          triggered_at_vn TEXT NOT NULL,
+          triggered_at_ms BIGINT NOT NULL,
+          trigger_mode TEXT NOT NULL,
+          recipient TEXT,
+          status TEXT NOT NULL,
+          telegram_sent BOOLEAN NOT NULL DEFAULT FALSE,
+          in_app_saved BOOLEAN NOT NULL DEFAULT FALSE,
+          message_count INTEGER NOT NULL DEFAULT 0,
+          retry_count INTEGER NOT NULL DEFAULT 0,
+          retry_of_id TEXT,
+          summary TEXT NOT NULL,
+          error_message TEXT,
+          host_label TEXT,
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+      `);
+      await pool.query(`
+        CREATE INDEX IF NOT EXISTS idx_tg_notif_logs_exec_key
+        ON his_telegram_notification_logs (execution_key);
+      `);
+      await pool.query(`
+        CREATE INDEX IF NOT EXISTS idx_tg_notif_logs_time_ms
+        ON his_telegram_notification_logs (triggered_at_ms DESC);
+      `);
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS his_telegram_service_snapshots (
+          snapshot_key TEXT PRIMARY KEY,
+          date_iso TEXT NOT NULL,
+          captured_at_vn TEXT NOT NULL,
+          payload_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+      `);
       await ensureNormalizedTablesAndMigrate(pool);
     })().catch((err) => {
       schemaReadyPromise = null;
@@ -5844,49 +5885,250 @@ export async function clearTodayAlertLocksForRule(ruleId: string, dateVN: string
 
 const SCHEDULED_ALERT_HISTORY_META_KEY = "scheduled_alert_history_v1";
 let inMemoryAlertHistory: ScheduledAlertHistoryItem[] = [];
+const inMemoryServiceSnapshots = new Map<string, { dateISO: string; capturedAtVN: string; payload: any }>();
 
-export async function loadScheduledAlertHistoryFromDb(): Promise<ScheduledAlertHistoryItem[]> {
+function mapPgNotificationLogRow(row: any): ScheduledAlertHistoryItem {
+  return {
+    id: String(row.id),
+    executionKey: row.execution_key ? String(row.execution_key) : undefined,
+    ruleId: row.rule_id,
+    ruleName: String(row.rule_name || ""),
+    targetDateVN: String(row.target_date_vn || ""),
+    scheduledAtVN: row.scheduled_at_vn ? String(row.scheduled_at_vn) : undefined,
+    triggeredAt: String(row.triggered_at_vn || ""),
+    triggerMode: row.trigger_mode || "auto_schedule",
+    status: row.status || "error",
+    telegramSent: Boolean(row.telegram_sent),
+    inAppSaved: Boolean(row.in_app_saved),
+    recipient: row.recipient ? String(row.recipient) : undefined,
+    messageCount: typeof row.message_count === "number" ? row.message_count : Number(row.message_count || 0),
+    retryCount: typeof row.retry_count === "number" ? row.retry_count : Number(row.retry_count || 0),
+    retryOfId: row.retry_of_id ? String(row.retry_of_id) : undefined,
+    summary: String(row.summary || ""),
+    errorMessage: row.error_message ? String(row.error_message) : undefined,
+    hostLabel: row.host_label ? String(row.host_label) : undefined,
+  };
+}
+
+export async function loadScheduledAlertHistoryFromDb(limit = 120): Promise<ScheduledAlertHistoryItem[]> {
   const pool = getPool();
-  if (!pool) return inMemoryAlertHistory;
+  if (!pool) return inMemoryAlertHistory.slice(0, limit);
 
   try {
     await ensureSchema(pool);
+    const tableRes = await pool.query(
+      `SELECT * FROM his_telegram_notification_logs ORDER BY triggered_at_ms DESC LIMIT $1`,
+      [Math.min(500, Math.max(10, limit))]
+    );
+    if (tableRes.rows.length > 0) {
+      return tableRes.rows.map(mapPgNotificationLogRow);
+    }
+
     const res = await pool.query<{ meta_value: string }>(
       `SELECT meta_value FROM app_meta WHERE meta_key = $1`,
       [SCHEDULED_ALERT_HISTORY_META_KEY]
     );
     const raw = res.rows[0]?.meta_value;
-    if (!raw) return inMemoryAlertHistory;
+    if (!raw) return inMemoryAlertHistory.slice(0, limit);
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as ScheduledAlertHistoryItem[]) : [];
+    return Array.isArray(parsed) ? (parsed as ScheduledAlertHistoryItem[]).slice(0, limit) : [];
   } catch {
-    return inMemoryAlertHistory;
+    return inMemoryAlertHistory.slice(0, limit);
+  }
+}
+
+export async function getScheduledAlertHistoryByIdFromDb(
+  id: string
+): Promise<ScheduledAlertHistoryItem | null> {
+  const cleanId = String(id || "").trim();
+  if (!cleanId) return null;
+  const pool = getPool();
+  if (!pool) {
+    return inMemoryAlertHistory.find((h) => h.id === cleanId) || null;
+  }
+
+  try {
+    await ensureSchema(pool);
+    const res = await pool.query(
+      `SELECT * FROM his_telegram_notification_logs WHERE id = $1 LIMIT 1`,
+      [cleanId]
+    );
+    if (res.rows[0]) {
+      return mapPgNotificationLogRow(res.rows[0]);
+    }
+    const all = await loadScheduledAlertHistoryFromDb(200);
+    return all.find((h) => h.id === cleanId) || null;
+  } catch {
+    return inMemoryAlertHistory.find((h) => h.id === cleanId) || null;
+  }
+}
+
+export async function hasSuccessfulExecutionInDb(executionKey: string): Promise<boolean> {
+  const cleanKey = String(executionKey || "").trim();
+  if (!cleanKey) return false;
+  const pool = getPool();
+  if (!pool) {
+    return inMemoryAlertHistory.some(
+      (h) =>
+        h.executionKey === cleanKey &&
+        (h.status === "success" || h.status === "processing" || (h.status === "partial" && h.telegramSent))
+    );
+  }
+
+  try {
+    await ensureSchema(pool);
+    const res = await pool.query(
+      `SELECT id FROM his_telegram_notification_logs
+       WHERE execution_key = $1
+         AND (status IN ('success', 'processing') OR (status = 'partial' AND telegram_sent = TRUE))
+       LIMIT 1`,
+      [cleanKey]
+    );
+    return res.rows.length > 0;
+  } catch {
+    return false;
   }
 }
 
 export async function appendScheduledAlertHistoryToDb(
   entry: ScheduledAlertHistoryItem
 ): Promise<ScheduledAlertHistoryItem[]> {
-  const current = await loadScheduledAlertHistoryFromDb();
-  const next = [entry, ...current.filter((h) => h.id !== entry.id)].slice(0, 60);
-  inMemoryAlertHistory = next;
+  const currentMem = inMemoryAlertHistory.filter((h) => h.id !== entry.id);
+  inMemoryAlertHistory = [entry, ...currentMem].slice(0, 150);
 
   const pool = getPool();
-  if (!pool) return next;
+  if (!pool) return inMemoryAlertHistory.slice(0, 120);
 
   try {
     await ensureSchema(pool);
+    await pool.query(
+      `INSERT INTO his_telegram_notification_logs (
+         id, execution_key, rule_id, rule_name, target_date_vn, scheduled_at_vn,
+         triggered_at_vn, triggered_at_ms, trigger_mode, recipient, status,
+         telegram_sent, in_app_saved, message_count, retry_count, retry_of_id,
+         summary, error_message, host_label, updated_at
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,NOW())
+       ON CONFLICT (id)
+       DO UPDATE SET
+         execution_key = EXCLUDED.execution_key,
+         status = EXCLUDED.status,
+         telegram_sent = EXCLUDED.telegram_sent,
+         in_app_saved = EXCLUDED.in_app_saved,
+         message_count = EXCLUDED.message_count,
+         retry_count = EXCLUDED.retry_count,
+         summary = EXCLUDED.summary,
+         error_message = EXCLUDED.error_message,
+         host_label = EXCLUDED.host_label,
+         triggered_at_vn = EXCLUDED.triggered_at_vn,
+         triggered_at_ms = EXCLUDED.triggered_at_ms,
+         updated_at = NOW()`,
+      [
+        entry.id,
+        entry.executionKey || null,
+        entry.ruleId,
+        entry.ruleName,
+        entry.targetDateVN,
+        entry.scheduledAtVN || null,
+        entry.triggeredAt,
+        Date.now(),
+        entry.triggerMode,
+        entry.recipient || null,
+        entry.status,
+        Boolean(entry.telegramSent),
+        Boolean(entry.inAppSaved),
+        entry.messageCount ?? 0,
+        entry.retryCount ?? 0,
+        entry.retryOfId || null,
+        entry.summary,
+        entry.errorMessage || null,
+        entry.hostLabel || null,
+      ]
+    );
+
+    const latest = await loadScheduledAlertHistoryFromDb(120);
     await pool.query(
       `INSERT INTO app_meta (meta_key, meta_value, updated_at)
        VALUES ($1, $2, NOW())
        ON CONFLICT (meta_key)
        DO UPDATE SET meta_value = EXCLUDED.meta_value, updated_at = NOW()`,
-      [SCHEDULED_ALERT_HISTORY_META_KEY, JSON.stringify(next)]
+      [SCHEDULED_ALERT_HISTORY_META_KEY, JSON.stringify(latest.slice(0, 60))]
     );
+    return latest;
   } catch (err: any) {
     console.error("[PostgresSync] appendScheduledAlertHistoryToDb error:", err?.message);
+    return inMemoryAlertHistory.slice(0, 120);
   }
-  return next;
+}
+
+export async function saveServiceSnapshotToDb(params: {
+  snapshotKey: string;
+  dateISO: string;
+  capturedAtVN: string;
+  payload: any;
+}): Promise<void> {
+  inMemoryServiceSnapshots.set(params.snapshotKey, {
+    dateISO: params.dateISO,
+    capturedAtVN: params.capturedAtVN,
+    payload: params.payload,
+  });
+  while (inMemoryServiceSnapshots.size > 30) {
+    const oldest = inMemoryServiceSnapshots.keys().next().value;
+    if (oldest === undefined) break;
+    inMemoryServiceSnapshots.delete(oldest);
+  }
+
+  const pool = getPool();
+  if (!pool) return;
+
+  try {
+    await ensureSchema(pool);
+    await pool.query(
+      `INSERT INTO his_telegram_service_snapshots (snapshot_key, date_iso, captured_at_vn, payload_json, updated_at)
+       VALUES ($1, $2, $3, $4::jsonb, NOW())
+       ON CONFLICT (snapshot_key)
+       DO UPDATE SET
+         date_iso = EXCLUDED.date_iso,
+         captured_at_vn = EXCLUDED.captured_at_vn,
+         payload_json = EXCLUDED.payload_json,
+         updated_at = NOW()`,
+      [params.snapshotKey, params.dateISO, params.capturedAtVN, JSON.stringify(params.payload || {})]
+    );
+  } catch (err: any) {
+    console.error("[PostgresSync] saveServiceSnapshotToDb error:", err?.message);
+  }
+}
+
+export async function loadServiceSnapshotFromDb(snapshotKey: string): Promise<{
+  dateISO: string;
+  capturedAtVN: string;
+  payload: any;
+} | null> {
+  const pool = getPool();
+  if (!pool) {
+    return inMemoryServiceSnapshots.get(snapshotKey) || null;
+  }
+
+  try {
+    await ensureSchema(pool);
+    const res = await pool.query<{
+      date_iso: string;
+      captured_at_vn: string;
+      payload_json: any;
+    }>(
+      `SELECT date_iso, captured_at_vn, payload_json FROM his_telegram_service_snapshots WHERE snapshot_key = $1 LIMIT 1`,
+      [snapshotKey]
+    );
+    if (!res.rows[0]) {
+      return inMemoryServiceSnapshots.get(snapshotKey) || null;
+    }
+    return {
+      dateISO: res.rows[0].date_iso,
+      capturedAtVN: res.rows[0].captured_at_vn,
+      payload: res.rows[0].payload_json,
+    };
+  } catch {
+    return inMemoryServiceSnapshots.get(snapshotKey) || null;
+  }
 }
 
 export function getSharedPgPool(): Pool | null {

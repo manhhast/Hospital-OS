@@ -98,6 +98,10 @@ export interface TaskItem {
   tags?: string[];
   reporter?: string;
   createdAt?: string;
+  creatorId?: string;
+  assigneeId?: string;
+  roomId?: string;
+  departmentId?: string;
 }
 
 export type DocType = 'Phiếu kiểm chuẩn' | 'Quy trình SOP' | 'Giấy chứng nhận' | 'Báo cáo ISO' | 'Hợp đồng bảo trì' | 'Hồ sơ bệnh án' | 'Khác';
@@ -188,6 +192,8 @@ export interface ShiftDuty {
   recurrence?: TaskRecurrence; // 'Không' | 'Hàng ngày' | 'Hàng tuần' | 'Hàng tháng'
   taskRowId?: string; // Links shift to a custom work task row
   swapRequest?: ShiftSwapRequest;
+  roomId?: string;
+  departmentId?: string;
 }
 
 export interface WorkTaskRow {
@@ -371,6 +377,9 @@ export interface EquipmentItem {
   lockoutReason?: string;
   lockoutDate?: string;
   depreciationYears?: number;
+  roomId?: string;
+  assignedTechnicianId?: string;
+  managerInChargeId?: string;
 }
 
 // --- Room Management ---
@@ -384,9 +393,14 @@ export interface RoomReservation {
   purpose: string;
   doctorInCharge: string;
   technicianInCharge: string;
+  doctorInChargeId?: string;
+  technicianInChargeId?: string;
+  requesterId?: string;
+  requesterName?: string;
   status: 'Đã xác nhận' | 'Đang sử dụng' | 'Hoàn thành' | 'Hủy';
   equipmentUsed?: string;
   patientInfo?: string;
+  notes?: string;
 }
 
 export interface DepartmentUnit {
@@ -395,6 +409,7 @@ export interface DepartmentUnit {
   name: string;
   description?: string;
   managerName?: string;
+  managerUserId?: string;
   createdAt?: string;
 }
 
@@ -403,6 +418,7 @@ export interface ParaclinicalRoom {
   code: string;
   name: string;
   departmentSection: 'Chẩn đoán hình ảnh' | 'Xét nghiệm' | 'Thăm dò chức năng' | 'Hành chính Khoa' | 'Khác' | string;
+  departmentId?: string;
   floor: string;
   maxCapacityCasesPerDay: number;
   currentDayCases: number;
@@ -410,11 +426,15 @@ export interface ParaclinicalRoom {
   status: 'Đang hoạt động' | 'Bảo trì' | 'Quá tải' | 'Tạm nghỉ' | 'Tạm ngưng';
   primaryEquipment: string;
   managerInCharge: string;
+  managerUserId?: string;
   deputyManager?: string;
+  deputyUserId?: string;
   phoneExtension?: string;
   description?: string;
   establishedDate?: string;
   reservations?: RoomReservation[];
+  mappedReportCategories?: string[];
+  mappedServiceIds?: string[];
 }
 
 // --- HR / Staff / Certificates & Training ---
@@ -457,6 +477,8 @@ export interface TrainingCourse {
   creditsOrHours: string;
   targetAudience: string;
   enrolledUsers: string[];
+  enrolledUserIds?: string[];
+  completedUserIds?: string[];
   status: 'Sắp diễn ra' | 'Đang diễn ra' | 'Đã hoàn thành';
 }
 
@@ -691,30 +713,67 @@ export interface AssistantMemoryItem {
   updatedAt?: string;
 }
 
-export type ScheduledAlertRuleId = 'morning_0700' | 'noon_services_1245' | 'evening_1700';
+export type ScheduledAlertRuleId =
+  | 'morning_0700'
+  | 'noon_services_1245'
+  | 'noon_services_1302'
+  | 'evening_1700';
 export type ScheduledAlertChannel = 'telegram_and_inapp' | 'telegram' | 'inapp';
+export type ScheduledAlertFrequency = 'daily' | 'weekdays_only' | 'custom_weekdays';
+
+export interface ScheduledAlertContentFilters {
+  includeTasks?: boolean;
+  includeLeaves?: boolean;
+  includeLeaveForecast?: boolean;
+  includeDocuments?: boolean;
+  includeEquipment?: boolean;
+  includeServices?: boolean;
+  includeOperationalAlerts?: boolean;
+  warningThresholdsDays?: number[]; // e.g. [7, 15, 30, 60]
+  forecastDays?: number[]; // e.g. [7, 30]
+}
 
 export interface ScheduledAlertRuleConfig {
   id: ScheduledAlertRuleId;
   name: string;
   description: string;
   enabled: boolean;
-  timeHHmm: string; // HH:mm in Asia/Ho_Chi_Minh (e.g. "07:00", "12:45", "17:00")
+  timeHHmm: string; // HH:mm in Asia/Ho_Chi_Minh (e.g. "06:00", "11:30", "13:02", "17:00")
   channel: ScheduledAlertChannel;
+  frequency?: ScheduledAlertFrequency;
+  weekdays?: number[]; // 0=CN, 1=T2 ... 6=T7
+  timezone?: string; // Default Asia/Ho_Chi_Minh
   equipmentWarningDays?: number;
   customChatId?: string;
+  recipientLabel?: string;
+  contentFilters?: ScheduledAlertContentFilters;
 }
+
+export type ScheduledAlertDeliveryStatus =
+  | 'pending'
+  | 'processing'
+  | 'success'
+  | 'partial'
+  | 'error'
+  | 'retrying'
+  | 'skipped';
 
 export interface ScheduledAlertHistoryItem {
   id: string;
+  executionKey?: string; // `${ruleId}:${targetDateVN}:${timeHHmm}` for idempotency
   ruleId: ScheduledAlertRuleId;
   ruleName: string;
   targetDateVN: string;
+  scheduledAtVN?: string;
   triggeredAt: string;
-  triggerMode: 'auto_schedule' | 'manual_test';
-  status: 'success' | 'partial' | 'error' | 'skipped';
+  triggerMode: 'auto_schedule' | 'manual_test' | 'manual_retry';
+  status: ScheduledAlertDeliveryStatus;
   telegramSent: boolean;
   inAppSaved: boolean;
+  recipient?: string;
+  messageCount?: number;
+  retryCount?: number;
+  retryOfId?: string;
   summary: string;
   errorMessage?: string;
   hostLabel?: string;

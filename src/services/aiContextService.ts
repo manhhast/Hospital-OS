@@ -10,6 +10,13 @@ import {
 } from './reportArchiveService';
 import { isValidServiceName } from '../utils/caseReportParser';
 import { filterActiveStaffProfiles, getInactiveStaffMatchers } from '../utils/staffStatus';
+import { computeRoomLiveMetricsMap, mapAttendanceLeaveToCalendarItem } from '../utils/entityLinking';
+import { attendanceService } from './attendanceService';
+import { weeklyRosterService } from './weeklyRosterService';
+import { formatWeeklyRosterSheetName, normalizeRosterNameKey } from '../utils/weeklyRosterEngine';
+import type { AttendanceLeaveRequest } from '../types/attendance';
+
+let cachedUnifiedAttendanceLeaves: AttendanceLeaveRequest[] = [];
 
 export interface LiveCaseDaySummary {
   year: number;
@@ -143,6 +150,9 @@ export interface LiveHospitalContextSnapshot {
       currentDayCases: number;
       maxCapacityCasesPerDay: number;
       utilizationRate: number;
+      monthTotalCases?: number;
+      metricsSourceLabel?: string;
+      isSyncedFromReport?: boolean;
     }>;
   };
   staff: {
@@ -287,6 +297,17 @@ export interface LiveHospitalContextSnapshot {
       systemNd: number | string;
       sheetBh: number | string;
       sheetNd: number | string;
+    }>;
+  };
+  weeklyRoster?: {
+    sheetName: string;
+    totalOverridesCount: number;
+    clsOverridesCount: number;
+    entries: Array<{
+      employeeName: string;
+      department?: string;
+      note?: string;
+      days: Record<string, string>;
     }>;
   };
   assistantMemory?: {
@@ -596,11 +617,12 @@ export function buildLiveHospitalContext(): LiveHospitalContextSnapshot {
     };
   });
 
-  // 3. Departments & Rooms
+  // 3. Departments & Rooms (live capacity synced from Reports)
   const departments = storageService.getDepartments();
   const rooms = storageService.getRooms();
+  const roomLiveMetrics = computeRoomLiveMetricsMap(rooms, knownYears);
 
-  // 4. Staff & Leave & Certificates
+  // 4. Staff & Leave (Unified AttendanceLeaveRequest + legacy LeaveRequest) & Certificates
   const staffProfiles = storageService.getStaffProfiles();
   const inactiveStaff = getInactiveStaffMatchers(staffProfiles);
   const activeStaffProfiles = filterActiveStaffProfiles(staffProfiles);
@@ -609,7 +631,16 @@ export function buildLiveHospitalContext(): LiveHospitalContextSnapshot {
     staffProfiles.map(s => [(s.fullName || '').trim().toLowerCase(), s])
   );
 
-  const rawLeaveRequests = storageService.getLeaveRequests();
+  const legacyLeaveRequests = storageService.getLeaveRequests();
+  const unifiedLeaveMap = new Map<string, ReturnType<typeof mapAttendanceLeaveToCalendarItem>>();
+  for (const leg of legacyLeaveRequests) {
+    unifiedLeaveMap.set(leg.id, leg);
+  }
+  for (const attReq of cachedUnifiedAttendanceLeaves) {
+    unifiedLeaveMap.set(attReq.id, mapAttendanceLeaveToCalendarItem(attReq, staffProfiles));
+  }
+  const rawLeaveRequests = Array.from(unifiedLeaveMap.values());
+
   const leaveRequests = rawLeaveRequests
     .filter(
       l =>
@@ -617,6 +648,19 @@ export function buildLiveHospitalContext(): LiveHospitalContextSnapshot {
         !inactiveStaff.names.has((l.userName || '').trim().toLowerCase())
     )
     .sort((a, b) => (b.startDate || '').localeCompare(a.startDate || ''));
+
+  // 4b. Weekly Roster Overrides (CLS & current month)
+  const [nowYrStr, nowMoStr] = todayIso.split('-');
+  const currentRosterSheet = formatWeeklyRosterSheetName(
+    Number(nowYrStr) || activeYear,
+    Number(nowMoStr) || 1
+  );
+  const localRosterOverrides = weeklyRosterService
+    .getLocalOverrides()
+    .filter(ov => ov.sheetName === currentRosterSheet || !ov.sheetName);
+  const clsRosterOverrides = localRosterOverrides.filter(ov =>
+    normalizeRosterNameKey(ov.department || '').includes('cls')
+  );
 
   const expiringCertificates: LiveHospitalContextSnapshot['staff']['expiringCertificates'] = [];
 
@@ -739,19 +783,25 @@ export function buildLiveHospitalContext(): LiveHospitalContextSnapshot {
         managerName: d.managerName
       })),
       roomsCount: rooms.length,
-      items: rooms.slice(0, 60).map(r => ({
-        code: r.code,
-        name: r.name,
-        departmentSection: r.departmentSection,
-        floor: r.floor,
-        status: r.status,
-        managerInCharge: r.managerInCharge || '',
-        deputyManager: r.deputyManager || '',
-        primaryEquipment: r.primaryEquipment || '',
-        currentDayCases: r.currentDayCases,
-        maxCapacityCasesPerDay: r.maxCapacityCasesPerDay,
-        utilizationRate: r.utilizationRate
-      }))
+      items: rooms.slice(0, 60).map(r => {
+        const liveM = roomLiveMetrics.get(r.id);
+        return {
+          code: r.code,
+          name: r.name,
+          departmentSection: r.departmentSection,
+          floor: r.floor,
+          status: r.status,
+          managerInCharge: r.managerInCharge || '',
+          deputyManager: r.deputyManager || '',
+          primaryEquipment: r.primaryEquipment || '',
+          currentDayCases: liveM ? liveM.liveDayCases : r.currentDayCases,
+          maxCapacityCasesPerDay: r.maxCapacityCasesPerDay,
+          utilizationRate: liveM ? liveM.liveUtilizationRate : r.utilizationRate,
+          monthTotalCases: liveM?.monthTotalCases,
+          metricsSourceLabel: liveM?.sourceLabel,
+          isSyncedFromReport: liveM?.isSyncedFromReport
+        };
+      })
     },
     staff: {
       totalCount: staffProfiles.length,
@@ -882,6 +932,19 @@ export function buildLiveHospitalContext(): LiveHospitalContextSnapshot {
       })),
       pendingDiscrepancies: pendingDiscrepancies.slice(0, 20)
     },
+    weeklyRoster: {
+      sheetName: currentRosterSheet,
+      totalOverridesCount: localRosterOverrides.length,
+      clsOverridesCount: clsRosterOverrides.length,
+      entries: (clsRosterOverrides.length > 0 ? clsRosterOverrides : localRosterOverrides)
+        .slice(0, 40)
+        .map(ov => ({
+          employeeName: ov.employeeName,
+          department: ov.department,
+          note: ov.note,
+          days: ov.days || {}
+        }))
+    },
     assistantMemory: {
       webSearchEnabled: storageService.getSettings().aiWebSearchEnabled !== false,
       memories: storageService.getAssistantMemories().slice(0, 60)
@@ -912,17 +975,26 @@ export async function syncLiveContextToServer(force = false): Promise<boolean> {
     return false;
   }
   try {
+    try {
+      const settingsPre = storageService.getSettings();
+      const activeYr = settingsPre.reportSheetYear || new Date().getFullYear();
+      const unified = await attendanceService.fetchLeaveRequests(activeYr);
+      if (Array.isArray(unified)) {
+        cachedUnifiedAttendanceLeaves = unified;
+      }
+    } catch {
+      // keep previously cached unified attendance leaves if offline/unavailable
+    }
+
     const liveContext = buildLiveHospitalContext();
     const settings = storageService.getSettings();
-    const botToken = (settings.telegramBotToken || '').trim();
     const defaultChatId = (settings.defaultTelegramChatId || '').trim();
-    const hasConfiguredToken = botToken.length > 10 || Boolean(settings.hasTelegramBotToken);
+    const hasConfiguredToken = Boolean(settings.hasTelegramBotToken);
     const enabled = settings.telegramQaEnabled !== false && hasConfiguredToken;
 
     const payload = {
       liveContext,
       telegramConfig: {
-        botToken,
         defaultChatId,
         enabled
       }
@@ -934,8 +1006,10 @@ export async function syncLiveContextToServer(force = false): Promise<boolean> {
       m: liveContext.caseReports.monthlyTotals.length,
       eq: liveContext.equipment.totalCount,
       rm: liveContext.rooms.roomsCount,
+      rmCases: liveContext.rooms.items.slice(0, 10).map(r => `${r.code}:${r.currentDayCases}`).join(','),
       st: liveContext.staff.totalCount,
       lr: (liveContext.staff.leaveRequests || []).map(l => `${l.id}:${l.status}:${l.startDate}`).slice(0, 30).join(','),
+      wr: `${liveContext.weeklyRoster?.sheetName || ''}:${liveContext.weeklyRoster?.totalOverridesCount || 0}`,
       tk: liveContext.tasks.totalCount,
       sh: liveContext.shifts.todayAndUpcoming.length,
       doc: liveContext.documents.totalCount,
@@ -943,9 +1017,7 @@ export async function syncLiveContextToServer(force = false): Promise<boolean> {
       mem: (liveContext.assistantMemory?.memories || []).map(m => m.id).join(','),
       web: liveContext.assistantMemory?.webSearchEnabled !== false,
       gs: `${settings.reportSheetYear || ''}:${settings.googleSheetUrl || ''}:${settings.reportGoogleSheetId || ''}:${Object.entries(settings.reportGoogleSheetsByYear || {}).map(([y, c]) => `${y}=${c?.sheetId || c?.url || ''}`).join(',')}`,
-      tg: botToken
-        ? `${botToken.slice(-6)}_${enabled}_${defaultChatId}`
-        : settings.hasTelegramBotToken
+      tg: settings.hasTelegramBotToken
         ? `server_${enabled}_${defaultChatId}`
         : 'none'
     });

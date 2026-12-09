@@ -2,7 +2,8 @@ import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { 
   Search, X, FileText, CheckSquare, Wrench, Building2, User, Clock, 
   Users, Sparkles, ArrowRight, ExternalLink, Copy, Check, CornerDownLeft,
-  ChevronRight, Command, SlidersHorizontal, Trash2, History, Layers, ShieldCheck
+  ChevronRight, Command, SlidersHorizontal, Trash2, History, Layers, ShieldCheck,
+  Award, Calendar
 } from 'lucide-react';
 import { medicalSearchEngine, SearchResultItem, SearchCategory, removeVietnameseTones } from '../../services/searchService';
 
@@ -201,8 +202,11 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
       case 'documents': return <FileText className="w-4 h-4 text-emerald-500" />;
       case 'tasks': return <CheckSquare className="w-4 h-4 text-blue-500" />;
       case 'equipment': return <Wrench className="w-4 h-4 text-indigo-500" />;
+      case 'departments': return <Building2 className="w-4 h-4 text-cyan-500" />;
       case 'rooms': return <Building2 className="w-4 h-4 text-teal-500" />;
       case 'staff': return <User className="w-4 h-4 text-purple-500" />;
+      case 'training': return <Award className="w-4 h-4 text-violet-500" />;
+      case 'leaves': return <Calendar className="w-4 h-4 text-sky-500" />;
       case 'shifts': return <Clock className="w-4 h-4 text-rose-500" />;
       case 'meetings': return <Users className="w-4 h-4 text-amber-500" />;
       case 'navigation': return <Layers className="w-4 h-4 text-slate-500" />;
@@ -215,8 +219,11 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
     { id: 'documents', label: '📄 SOP & Hồ sơ' },
     { id: 'tasks', label: '📋 Công việc' },
     { id: 'equipment', label: '🔬 Máy móc' },
-    { id: 'rooms', label: '🏥 Phòng ban' },
+    { id: 'departments', label: '🏛️ Khoa / Bộ phận' },
+    { id: 'rooms', label: '🏥 Phòng máy' },
     { id: 'staff', label: '👨‍⚕️ Nhân sự' },
+    { id: 'training', label: '🎓 Đào tạo CME' },
+    { id: 'leaves', label: '🗓️ Nghỉ phép' },
     { id: 'shifts', label: '⏱️ Lịch trực' },
     { id: 'meetings', label: '👥 Hội chẩn' },
     { id: 'navigation', label: '⚡ Phân hệ' }

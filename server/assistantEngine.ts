@@ -6,6 +6,9 @@ import {
   loadCloudBucketsForServer,
   loadReportArchiveMonthForServer,
 } from "./postgresSync";
+import { listAttendanceLeaveRequestsForServer } from "./attendanceStore";
+import { listWeeklyRosterOverridesForServer } from "./weeklyRosterStore";
+import { formatWeeklyRosterSheetName, normalizeRosterNameKey } from "../src/utils/weeklyRosterEngine";
 
 export const VALID_PRIMARY_MODEL = "gemini-4-hydrogen";
 export const VALID_FALLBACK_MODEL = "gemini-3.1-flash-lite";
@@ -723,6 +726,103 @@ async function enrichLiveContextWithPostgres(
           };
         }
       }
+    }
+
+    // Merge unified AttendanceLeaveRequest records from attendanceStore (PostgreSQL / file store)
+    try {
+      const unifiedAttendanceLeaves = await listAttendanceLeaveRequestsForServer(activeYear);
+      if (Array.isArray(unifiedAttendanceLeaves) && unifiedAttendanceLeaves.length > 0) {
+        const staffListForMap: any[] = Array.isArray(baseCtx?.staff?.items) ? baseCtx.staff.items : [];
+        const staffById = new Map(staffListForMap.map((s: any) => [String(s?.userId || ""), s]));
+        const categoryToLabel: Record<string, string> = {
+          annual_leave: "Phép năm",
+          sick_leave: "Nghỉ ốm",
+          maternity: "Nghỉ thai sản",
+          unpaid_leave: "Nghỉ không lương",
+          compensatory_leave: "Nghỉ bù",
+          other: "Học tập",
+        };
+        const statusToVi = (st: string) =>
+          st === "Approved"
+            ? "Đã phê duyệt"
+            : st === "Rejected" || st === "Cancelled"
+            ? "Từ chối"
+            : "Chờ duyệt";
+
+        const mappedUnified = unifiedAttendanceLeaves.map((req) => {
+          const sortedDates = [...(req.dates || [])]
+            .map((d) => d.date)
+            .filter(Boolean)
+            .sort();
+          const prof = staffById.get(String(req.userId || ""));
+          return {
+            id: req.id,
+            userId: req.userId,
+            userName: req.userName,
+            userRole: prof?.title || req.department || "",
+            departmentSection: prof?.departmentSection || req.department || "",
+            room: prof?.room || req.room || "",
+            leaveType: categoryToLabel[req.leaveCategory] || "Phép năm",
+            startDate: sortedDates[0] || req.createdAt?.slice(0, 10) || "",
+            endDate: sortedDates[sortedDates.length - 1] || sortedDates[0] || "",
+            totalDays: Number(req.totalDays) || sortedDates.length || 1,
+            reason: req.reason || "",
+            substituteUserName: req.substituteUserName || "",
+            status: statusToVi(req.status),
+            approvedBy: req.reviewedByName || "",
+            createdAt: req.createdAt,
+          };
+        });
+
+        const existingLeaves: any[] = Array.isArray(baseCtx?.staff?.leaveRequests)
+          ? baseCtx.staff.leaveRequests
+          : [];
+        const byId = new Map<string, any>();
+        for (const el of existingLeaves) {
+          if (el?.id) byId.set(String(el.id), el);
+        }
+        for (const ul of mappedUnified) {
+          if (ul?.id) byId.set(String(ul.id), ul);
+        }
+        const mergedLeaves = Array.from(byId.values()).sort((a, b) =>
+          String(b.startDate || "").localeCompare(String(a.startDate || ""))
+        );
+        baseCtx.staff = {
+          ...(baseCtx.staff || {}),
+          leaveRequests: mergedLeaves.slice(0, 150),
+          pendingLeaveRequests: mergedLeaves
+            .filter((l: any) => l.status === "Chờ duyệt")
+            .slice(0, 30),
+        };
+      }
+    } catch {
+      // ignore optional attendance store error
+    }
+
+    // Hydrate Weekly Roster Overrides for current month when absent
+    try {
+      const targetRosterSheet = formatWeeklyRosterSheetName(activeYear, currentMonth);
+      const serverOverrides = await listWeeklyRosterOverridesForServer(targetRosterSheet);
+      if (serverOverrides.length > 0) {
+        const clsOverrides = serverOverrides.filter((ov) =>
+          normalizeRosterNameKey(ov.department || "").includes("cls")
+        );
+        baseCtx.weeklyRoster = {
+          sheetName: targetRosterSheet,
+          totalOverridesCount: serverOverrides.length,
+          clsOverridesCount: clsOverrides.length,
+          entries: (clsOverrides.length > 0 ? clsOverrides : serverOverrides)
+            .slice(0, 40)
+            .map((ov) => ({
+              employeeName: ov.employeeName,
+              department: ov.department,
+              note: ov.note,
+              days: ov.days || {},
+            })),
+        };
+      }
+    } catch {
+      // ignore optional weekly roster hydration error
     }
   } catch (err: any) {
     console.error("[AssistantEngine] enrichLiveContextWithPostgres error:", err?.message);
@@ -1808,6 +1908,7 @@ function formatLiveContextDigest(
         expiredCount: doc.expiredCount,
         items: (doc.items || []).slice(0, 35),
       },
+      weeklyRoster: liveContext.weeklyRoster || undefined,
       syncHistory: sy,
     },
     null,

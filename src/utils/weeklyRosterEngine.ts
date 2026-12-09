@@ -691,16 +691,28 @@ export function applyOverridesToParsedSheet(
   overrides: WeeklyRosterOverrideEntry[]
 ): WeeklyRosterParsedSheet {
   if (!overrides || overrides.length === 0) return parsed;
-  const overrideMap = new Map<string, WeeklyRosterOverrideEntry>();
+  const overrideByDeptAndName = new Map<string, WeeklyRosterOverrideEntry>();
+  const overrideByNameOnly = new Map<string, WeeklyRosterOverrideEntry>();
   for (const ov of overrides) {
     if (ov.sheetName === parsed.sheetName) {
-      overrideMap.set(normalizeRosterNameKey(ov.employeeName), ov);
+      const nameKey = normalizeRosterNameKey(ov.employeeName);
+      if (ov.department) {
+        overrideByDeptAndName.set(
+          `${normalizeRosterNameKey(ov.department)}::${nameKey}`,
+          ov
+        );
+      } else {
+        overrideByNameOnly.set(nameKey, ov);
+      }
     }
   }
-  if (overrideMap.size === 0) return parsed;
+  if (overrideByDeptAndName.size === 0 && overrideByNameOnly.size === 0) return parsed;
 
   const nextEmployees = parsed.employees.map((emp) => {
-    const ov = overrideMap.get(normalizeRosterNameKey(emp.fullName));
+    const nameKey = normalizeRosterNameKey(emp.fullName);
+    const deptKey = `${normalizeRosterNameKey(emp.department)}::${nameKey}`;
+    const ov =
+      overrideByDeptAndName.get(deptKey) || overrideByNameOnly.get(nameKey);
     if (!ov) return emp;
 
     const baseDays = emp.originalDays ?? { ...emp.days };
@@ -892,6 +904,7 @@ export function buildFillRemainingWeekXPayloads(params: {
       payloads.push({
         sheetName: params.sheetName,
         employeeName: emp.fullName,
+        department: emp.department,
         updates,
       });
     }
@@ -954,6 +967,7 @@ export function buildGoogleSyncPayloads(params: {
     payloads.push({
       sheetName: params.sheetName,
       employeeName: emp.fullName,
+      department: emp.department,
       updates,
     });
   }

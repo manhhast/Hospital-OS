@@ -1,7 +1,8 @@
 import { storageService } from './storageService';
 import { 
   TaskItem, DocumentItem, EquipmentItem, ParaclinicalRoom, 
-  StaffProfile, ShiftDuty, MeetingItem, User 
+  StaffProfile, ShiftDuty, MeetingItem, User,
+  DepartmentUnit, TrainingCourse, LeaveRequest
 } from '../types/hospital';
 
 export type SearchCategory = 
@@ -9,8 +10,11 @@ export type SearchCategory =
   | 'documents'
   | 'tasks'
   | 'equipment'
+  | 'departments'
   | 'rooms'
   | 'staff'
+  | 'training'
+  | 'leaves'
   | 'shifts'
   | 'meetings'
   | 'navigation';
@@ -467,6 +471,93 @@ export class MedicalSearchEngine {
       });
     }
 
+    // 7b. SEARCH IN DEPARTMENTS
+    if (categoryFilter === 'all' || categoryFilter === 'departments') {
+      const departments = storageService.getDepartments();
+      departments.forEach(dept => {
+        const score = this.calculateDepartmentScore(dept, rawQuery, normQuery, expandedTokens);
+        if (score > 0) {
+          results.push({
+            id: `dept-${dept.id}`,
+            category: 'departments',
+            categoryLabel: 'Khoa / Bộ phận',
+            categoryColor: 'bg-cyan-100 text-cyan-800 dark:bg-cyan-950/60 dark:text-cyan-300 border-cyan-200 dark:border-cyan-800',
+            title: dept.name,
+            subtitle: `Mã: ${dept.code} • Phụ trách: ${dept.managerName || 'Chưa phân công'}${dept.createdAt ? ` • Tạo ngày ${dept.createdAt}` : ''}`,
+            description: dept.description || 'Đơn vị chuyên môn trực thuộc hệ thống Quản lý Phòng & Bộ phận.',
+            code: dept.code,
+            badge: {
+              text: 'Khoa / Bộ phận',
+              variant: 'blue'
+            },
+            tags: [dept.code, dept.managerName || ''].filter(Boolean),
+            moduleTarget: 'rooms',
+            targetId: dept.id,
+            metadata: dept,
+            score
+          });
+        }
+      });
+    }
+
+    // 7c. SEARCH IN TRAINING COURSES & CME
+    if (categoryFilter === 'all' || categoryFilter === 'training') {
+      const courses = storageService.getTrainingCourses();
+      courses.forEach(course => {
+        const score = this.calculateTrainingScore(course, rawQuery, normQuery, expandedTokens);
+        if (score > 0) {
+          results.push({
+            id: `train-${course.id}`,
+            category: 'training',
+            categoryLabel: 'Đào tạo & CME',
+            categoryColor: 'bg-violet-100 text-violet-800 dark:bg-violet-950/60 dark:text-violet-300 border-violet-200 dark:border-violet-800',
+            title: course.title,
+            subtitle: `Giảng viên: ${course.trainer} • Thời gian: ${course.startDate} → ${course.endDate} • ${course.creditsOrHours}`,
+            description: `Loại: ${course.category} • Học viên: ${course.enrolledUsers?.length || 0} người • Trạng thái: ${course.status}`,
+            code: course.id,
+            badge: {
+              text: `${course.creditsOrHours} • ${course.status}`,
+              variant: course.status === 'Đã hoàn thành' ? 'emerald' : 'purple'
+            },
+            tags: [course.category, course.trainer, ...(course.enrolledUsers || []).slice(0, 5)],
+            moduleTarget: 'hr',
+            targetId: course.id,
+            metadata: course,
+            score
+          });
+        }
+      });
+    }
+
+    // 7d. SEARCH IN LEAVE REQUESTS
+    if (categoryFilter === 'all' || categoryFilter === 'leaves') {
+      const leaves = storageService.getLeaveRequests();
+      leaves.forEach(lr => {
+        const score = this.calculateLeaveScore(lr, rawQuery, normQuery, expandedTokens);
+        if (score > 0) {
+          results.push({
+            id: `leave-${lr.id}`,
+            category: 'leaves',
+            categoryLabel: 'Đơn nghỉ phép',
+            categoryColor: 'bg-sky-100 text-sky-800 dark:bg-sky-950/60 dark:text-sky-300 border-sky-200 dark:border-sky-800',
+            title: `${lr.userName} · ${lr.leaveType}`,
+            subtitle: `Từ ${lr.startDate} đến ${lr.endDate} (${lr.totalDays} ngày) • Thay thế: ${lr.substituteUserName || 'Không'}`,
+            description: lr.reason || 'Đơn đăng ký nghỉ phép nhân sự.',
+            code: lr.id,
+            badge: {
+              text: lr.status,
+              variant: lr.status === 'Đã phê duyệt' ? 'emerald' : lr.status === 'Chờ duyệt' ? 'amber' : 'rose'
+            },
+            tags: [lr.leaveType, lr.status, lr.userName],
+            moduleTarget: 'attendance-leave-requests',
+            targetId: lr.id,
+            metadata: lr,
+            score
+          });
+        }
+      });
+    }
+
     // 8. SEARCH IN SYSTEM NAVIGATION SHORTCUTS
     if (categoryFilter === 'all' || categoryFilter === 'navigation') {
       this.navigationModules.forEach(nav => {
@@ -694,6 +785,67 @@ export class MedicalSearchEngine {
       if (titleNorm.includes(t)) score += 15;
     });
 
+    return score;
+  }
+
+  private calculateDepartmentScore(dept: DepartmentUnit, rawQ: string, normQ: string, tokens: Set<string>): number {
+    let score = 0;
+    const nameNorm = removeVietnameseTones(dept.name);
+    const codeNorm = removeVietnameseTones(dept.code);
+    const mgrNorm = removeVietnameseTones(dept.managerName || '');
+    const descNorm = removeVietnameseTones(dept.description || '');
+
+    if (codeNorm.includes(normQ) || dept.code.toLowerCase().includes(rawQ.toLowerCase())) score += 110;
+    if (nameNorm.includes(normQ)) score += 85;
+    if (mgrNorm.includes(normQ)) score += 45;
+    if (descNorm.includes(normQ)) score += 25;
+
+    tokens.forEach(t => {
+      if (t.length < 2) return;
+      if (nameNorm.includes(t)) score += 18;
+      if (codeNorm.includes(t)) score += 15;
+    });
+    return score;
+  }
+
+  private calculateTrainingScore(course: TrainingCourse, _rawQ: string, normQ: string, tokens: Set<string>): number {
+    let score = 0;
+    const titleNorm = removeVietnameseTones(course.title);
+    const instNorm = removeVietnameseTones(course.trainer || '');
+    const typeNorm = removeVietnameseTones(course.category || '');
+    const usersNorm = (course.enrolledUsers || []).map(u => removeVietnameseTones(u)).join(' ');
+
+    if (titleNorm.includes(normQ)) score += 85;
+    if (instNorm.includes(normQ)) score += 45;
+    if (typeNorm.includes(normQ)) score += 35;
+    if (usersNorm.includes(normQ)) score += 40;
+
+    tokens.forEach(t => {
+      if (t.length < 2) return;
+      if (titleNorm.includes(t)) score += 18;
+      if (typeNorm.includes(t)) score += 10;
+    });
+    return score;
+  }
+
+  private calculateLeaveScore(lr: LeaveRequest, rawQ: string, normQ: string, tokens: Set<string>): number {
+    let score = 0;
+    const nameNorm = removeVietnameseTones(lr.userName || '');
+    const typeNorm = removeVietnameseTones(lr.leaveType || '');
+    const reasonNorm = removeVietnameseTones(lr.reason || '');
+    const subNorm = removeVietnameseTones(lr.substituteUserName || '');
+
+    if (nameNorm.includes(normQ)) score += 80;
+    if (typeNorm.includes(normQ)) score += 45;
+    if (reasonNorm.includes(normQ)) score += 30;
+    if (subNorm.includes(normQ)) score += 30;
+    if (lr.startDate && lr.startDate.includes(rawQ)) score += 50;
+
+    tokens.forEach(t => {
+      if (t.length < 2) return;
+      if (nameNorm.includes(t)) score += 15;
+      if (typeNorm.includes(t)) score += 12;
+    });
     return score;
   }
 

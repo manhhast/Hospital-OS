@@ -1,5 +1,5 @@
 import React, { useMemo, useState, useEffect } from 'react';
-import { Bell, Send, BellRing, Clock, Wrench, CheckCircle2, Trash2 } from 'lucide-react';
+import { Bell, Send, BellRing, Clock, Wrench, CheckCircle2, Trash2, Bot, ArrowRight } from 'lucide-react';
 import { ConfirmModal } from '../common/ConfirmModal';
 import { ScheduledAlertsPanel } from './ScheduledAlertsPanel';
 import { NotificationLog, NotificationChannel, EquipmentItem, TaskItem } from '../../types/hospital';
@@ -19,12 +19,14 @@ interface NotificationCenterViewProps {
   notifications: NotificationLog[];
   onNotificationsUpdated: () => void;
   onShowToast: (title: string, message: string, type: 'success' | 'error' | 'warning' | 'info') => void;
+  onNavigateConfigTab?: (tab: 'settings' | 'telegram' | 'users' | 'notifications' | 'integration' | 'audit' | 'gas-architecture') => void;
 }
 
 export const NotificationCenterView: React.FC<NotificationCenterViewProps> = ({
   notifications,
   onNotificationsUpdated,
-  onShowToast
+  onShowToast,
+  onNavigateConfigTab
 }) => {
   const users = storageService.getUsers();
   const defaultUser = users[0];
@@ -151,7 +153,34 @@ export const NotificationCenterView: React.FC<NotificationCenterViewProps> = ({
 
   return (
     <div className="space-y-4 pb-8 animate-in fade-in duration-200 w-full">
-      {/* Fixed-Time Scheduled Alerts & Daily Telegram Briefings (07:00 · 12:45 · 17:00 VN) */}
+      {/* Settings -> System Notifications -> Telegram Notifications Navigation Strip */}
+      <div className="bg-white dark:bg-slate-900 rounded-xl border border-[#DFE7F0] dark:border-slate-800 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="w-8 h-8 rounded-lg bg-[#EAF4FF] dark:bg-blue-950/60 border border-[#1976D2]/20 dark:border-blue-800 flex items-center justify-center shrink-0">
+            <Bot className="w-4 h-4 text-[#1976D2] dark:text-blue-400" />
+          </div>
+          <div className="min-w-0">
+            <div className="text-[11px] font-semibold text-[#718096] dark:text-slate-400 truncate">
+              Cài đặt Hệ thống &rarr; Thông báo Hệ thống &rarr; Thông báo Telegram
+            </div>
+            <div className="text-xs font-bold text-[#263445] dark:text-slate-100 truncate">
+              Quản lý lịch báo cáo tự động Telegram (06:00 · 11:30 · 13:02 · 17:00) &amp; cảnh báo nội bộ
+            </div>
+          </div>
+        </div>
+        {onNavigateConfigTab && (
+          <button
+            type="button"
+            onClick={() => onNavigateConfigTab('telegram')}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#EAF4FF] hover:bg-blue-100 dark:bg-blue-950/60 dark:hover:bg-blue-900/60 text-[#155A9C] dark:text-blue-300 border border-[#1976D2]/25 dark:border-blue-800 text-xs font-bold shrink-0 transition-colors cursor-pointer"
+          >
+            <span>Cài đặt Bot &amp; Kết nối Telegram</span>
+            <ArrowRight className="w-3.5 h-3.5" />
+          </button>
+        )}
+      </div>
+
+      {/* Fixed-Time Scheduled Alerts & Daily Telegram Briefings (06:00 · 11:30 · 13:02 · 17:00 VN) */}
       <ScheduledAlertsPanel
         onShowToast={onShowToast}
         onNotificationsUpdated={onNotificationsUpdated}

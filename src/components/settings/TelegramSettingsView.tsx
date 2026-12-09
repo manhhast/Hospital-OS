@@ -45,14 +45,36 @@ tomtat - Tóm tắt số liệu & lịch nghỉ
 nho - Dạy Trợ lý ghi nhớ quy ước
 help - Xem hướng dẫn sử dụng`;
 
+function formatTelegramTimestampVN(iso?: string): string {
+  if (!iso) return 'Chưa phát';
+  const parsed = new Date(iso);
+  if (Number.isNaN(parsed.getTime())) return iso;
+  try {
+    const dtf = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Ho_Chi_Minh',
+      day: '2-digit',
+      month: '2-digit',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false
+    });
+    const parts = dtf.formatToParts(parsed);
+    const get = (t: string) => parts.find(p => p.type === t)?.value || '';
+    return `${get('day')}/${get('month')}/${get('year')} ${get('hour')}:${get('minute')}:${get('second')}`;
+  } catch {
+    return iso;
+  }
+}
+
 export const TelegramSettingsView: React.FC<TelegramSettingsViewProps> = ({ onShowToast }) => {
   const [settings, setSettings] = useState<AppSettings>(() => storageService.getSettings());
-  const [tokenInput, setTokenInput] = useState<string>(() =>
-    postgresSyncService.isActiveBackend() ? '' : (storageService.getSettings().telegramBotToken || '')
-  );
+  const [tokenInput, setTokenInput] = useState<string>('');
   const [telegramStatus, setTelegramStatus] = useState<TelegramBotStatus | null>(null);
   const [showToken, setShowToken] = useState(false);
   const [isTesting, setIsTesting] = useState(false);
+  const [isSendingTest, setIsSendingTest] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [isDetectingChats, setIsDetectingChats] = useState(false);
   const [isSyncingContext, setIsSyncingContext] = useState(false);
@@ -65,7 +87,6 @@ export const TelegramSettingsView: React.FC<TelegramSettingsViewProps> = ({ onSh
 
   const hasServerOrSavedToken = Boolean(
     tokenInput.trim().length > 10 ||
-      (settings.telegramBotToken || '').trim().length > 10 ||
       settings.hasTelegramBotToken ||
       telegramStatus?.configured
   );
@@ -82,11 +103,7 @@ export const TelegramSettingsView: React.FC<TelegramSettingsViewProps> = ({ onSh
       void refreshStatus(false);
     }, 15000);
     const unsub = storageService.subscribe(() => {
-      const next = storageService.getSettings();
-      setSettings(next);
-      if (!postgresSyncService.isActiveBackend() && next.telegramBotToken) {
-        setTokenInput(next.telegramBotToken);
-      }
+      setSettings(storageService.getSettings());
     });
     return () => {
       window.clearInterval(pollInterval);
@@ -181,9 +198,7 @@ export const TelegramSettingsView: React.FC<TelegramSettingsViewProps> = ({ onSh
         defaultChatId: (settings.defaultTelegramChatId || '').trim(),
         enabled: settings.telegramQaEnabled !== false
       });
-      if (postgresSyncService.isActiveBackend()) {
-        setTokenInput('');
-      }
+      setTokenInput('');
 
       const res = await aiService.testTelegramBot({
         botToken: typedToken || undefined,
@@ -207,6 +222,42 @@ export const TelegramSettingsView: React.FC<TelegramSettingsViewProps> = ({ onSh
       onShowToast('Không thể kết nối Telegram Bot', err instanceof Error ? err.message : String(err), 'error');
     } finally {
       setIsTesting(false);
+    }
+  };
+
+  const handleSendTestMessage = async () => {
+    const typedToken = tokenInput.trim();
+    const targetChat = (settings.defaultTelegramChatId || telegramStatus?.defaultChatId || '').trim();
+    if (!typedToken && !hasServerOrSavedToken) {
+      onShowToast('Thiếu Bot Token', 'Vui lòng cấu hình Bot Token trên máy chủ trước khi gửi tin nhắn thử.', 'warning');
+      return;
+    }
+    if (!targetChat) {
+      onShowToast('Thiếu Chat ID', 'Vui lòng nhập hoặc dò Default Telegram Chat ID trước khi gửi tin nhắn thử.', 'warning');
+      return;
+    }
+
+    setIsSendingTest(true);
+    try {
+      const res = await aiService.sendTelegramTestMessage({
+        botToken: typedToken || undefined,
+        defaultChatId: targetChat
+      });
+      if (res.status) {
+        setTelegramStatus(res.status);
+      } else {
+        await refreshStatus(true);
+      }
+      onShowToast(
+        'Đã gửi tin nhắn thử Telegram',
+        `Đã phát ${res.messageCount} tin nhắn kiểm tra tới Chat ID ${res.targetChatId || targetChat}.`,
+        'success'
+      );
+    } catch (err) {
+      await refreshStatus(true);
+      onShowToast('Gửi tin nhắn thử thất bại', err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setIsSendingTest(false);
     }
   };
 
@@ -362,9 +413,12 @@ export const TelegramSettingsView: React.FC<TelegramSettingsViewProps> = ({ onSh
               <Bot className="w-5 h-5 text-[#1976D2] dark:text-blue-400" />
             </div>
             <div>
+              <div className="text-[11px] font-semibold text-[#718096] dark:text-slate-400 mb-0.5">
+                Cài đặt Hệ thống &rarr; Thông báo Hệ thống &rarr; Thông báo Telegram
+              </div>
               <div className="flex flex-wrap items-center gap-2">
                 <h2 className="text-sm font-bold text-[#263445] dark:text-white">
-                  Cấu Hình Bot Telegram Riêng Cho Khoa CLS
+                  Cấu Hình Bot Telegram &amp; Báo Cáo Tự Động Khoa CLS
                 </h2>
                 <span
                   className={`px-2.5 py-0.5 rounded text-[11px] font-bold border ${
@@ -397,7 +451,7 @@ export const TelegramSettingsView: React.FC<TelegramSettingsViewProps> = ({ onSh
                 </span>
               </div>
               <p className="text-xs text-[#718096] dark:text-slate-400 mt-1">
-                Kết nối Bot Telegram riêng của khoa để trả lời hỏi đáp AI từ dữ liệu thật và nhận cảnh báo thiết bị / giao ban tức thời.
+                Kết nối Bot Telegram bảo mật trên máy chủ để tự động phát 4 báo cáo vận hành hằng ngày (06:00 · 11:30 · 13:02 · 17:00) và trả lời hỏi đáp AI từ dữ liệu thật.
               </p>
             </div>
           </div>
@@ -434,18 +488,27 @@ export const TelegramSettingsView: React.FC<TelegramSettingsViewProps> = ({ onSh
             )}
             <button
               type="button"
+              onClick={() => void handleSendTestMessage()}
+              disabled={isSendingTest || isTesting}
+              className="px-3 py-1.5 rounded-lg bg-white hover:bg-[#EAF4FF] dark:bg-slate-800 dark:hover:bg-slate-700 text-[#155A9C] dark:text-blue-300 border border-[#1976D2]/30 dark:border-blue-800 text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+            >
+              {isSendingTest ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <MessageCircle className="w-3.5 h-3.5" />}
+              <span>{isSendingTest ? 'Đang gửi thử...' : 'Gửi tin nhắn thử'}</span>
+            </button>
+            <button
+              type="button"
               onClick={() => void handleTestAndActivateBot()}
-              disabled={isTesting}
+              disabled={isTesting || isSendingTest}
               className="px-3.5 py-1.5 rounded-lg bg-[#1976D2] hover:bg-[#155A9C] text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer disabled:opacity-50"
             >
               {isTesting ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
-              <span>{isTesting ? 'Đang kiểm tra...' : 'Kiểm tra & Kích hoạt Bot'}</span>
+              <span>{isTesting ? 'Đang kiểm tra...' : 'Kiểm tra kết nối & Kích hoạt'}</span>
             </button>
           </div>
         </div>
 
         {/* Metrics Strip */}
-        <div className="grid grid-cols-2 lg:grid-cols-4 bg-[#F4F7FB] dark:bg-slate-800/40 divide-y sm:divide-y-0 sm:divide-x divide-[#DFE7F0] dark:divide-slate-800">
+        <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 bg-[#F4F7FB] dark:bg-slate-800/40 divide-y sm:divide-y-0 sm:divide-x divide-[#DFE7F0] dark:divide-slate-800">
           <div className="px-4 py-3">
             <div className="text-[11px] font-medium text-[#718096] dark:text-slate-400">Bot đang liên kết</div>
             <div className="text-sm font-bold text-[#263445] dark:text-white mt-0.5 truncate">
@@ -479,15 +542,28 @@ export const TelegramSettingsView: React.FC<TelegramSettingsViewProps> = ({ onSh
             </div>
           </div>
           <div className="px-4 py-3">
-            <div className="text-[11px] font-medium text-[#718096] dark:text-slate-400">Câu hỏi đã trả lời</div>
-            <div className="text-sm font-bold text-[#155A9C] dark:text-blue-400 mt-0.5 tabular-nums">
-              {telegramStatus?.totalAnswered ?? 0} câu
+            <div className="text-[11px] font-medium text-[#718096] dark:text-slate-400">Gửi thành công gần nhất</div>
+            <div className="text-sm font-bold text-emerald-700 dark:text-emerald-400 mt-0.5 tabular-nums truncate">
+              {formatTelegramTimestampVN(telegramStatus?.lastSuccessfulSentAt)}
             </div>
           </div>
           <div className="px-4 py-3">
-            <div className="text-[11px] font-medium text-[#718096] dark:text-slate-400">Dữ liệu ứng dụng</div>
-            <div className="text-sm font-bold text-[#263445] dark:text-slate-200 mt-0.5">
-              {telegramStatus?.hasLiveContext ? 'Đã đồng bộ dữ liệu thật' : 'Chờ đồng bộ'}
+            <div className="text-[11px] font-medium text-[#718096] dark:text-slate-400">Trạng thái lỗi gần nhất</div>
+            <div
+              className={`text-sm font-bold mt-0.5 truncate ${
+                telegramStatus?.lastError
+                  ? 'text-rose-600 dark:text-rose-400'
+                  : 'text-[#263445] dark:text-slate-200'
+              }`}
+              title={telegramStatus?.lastError || 'Kết nối ổn định'}
+            >
+              {telegramStatus?.lastError ? telegramStatus.lastError : 'Không có lỗi'}
+            </div>
+          </div>
+          <div className="px-4 py-3">
+            <div className="text-[11px] font-medium text-[#718096] dark:text-slate-400">Hỏi đáp &amp; Dữ liệu</div>
+            <div className="text-sm font-bold text-[#155A9C] dark:text-blue-400 mt-0.5 tabular-nums truncate">
+              {telegramStatus?.totalAnswered ?? 0} câu · {telegramStatus?.hasLiveContext ? 'Đã đồng bộ' : 'Chờ đồng bộ'}
             </div>
           </div>
         </div>
@@ -697,16 +773,6 @@ export const TelegramSettingsView: React.FC<TelegramSettingsViewProps> = ({ onSh
                 >
                   {showToken ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
                 </button>
-                {tokenInput && (
-                  <button
-                    type="button"
-                    onClick={() => void handleCopyText(tokenInput, 'token', 'Bot Token')}
-                    title="Sao chép Token"
-                    className="p-1.5 rounded-lg text-slate-400 hover:text-sky-600 dark:hover:text-sky-400 hover:bg-slate-200/60 dark:hover:bg-slate-700 transition-colors cursor-pointer"
-                  >
-                    {copiedKey === 'token' ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-                  </button>
-                )}
               </div>
             </div>
             <p className="text-[11px] text-slate-500 dark:text-slate-400">

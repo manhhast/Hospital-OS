@@ -69,7 +69,7 @@ export const PredictiveMaintenanceTab: React.FC<PredictiveMaintenanceTabProps> =
               </span>
             </div>
             <p className="text-xs text-[#718096] dark:text-slate-400">
-              Phân tích số ca chạy máy, cảm biến nhiệt độ & dự báo tuổi thọ còn lại (Remaining Useful Life - RUL)
+              Phân tích chu kỳ bảo trì, hiệu chuẩn, ATBX, giấy phép vận hành và lịch sử sửa chữa thực tế
             </p>
           </div>
         </div>
@@ -80,7 +80,7 @@ export const PredictiveMaintenanceTab: React.FC<PredictiveMaintenanceTabProps> =
           className="flex items-center gap-1.5 px-3.5 py-1.5 bg-[#1976D2] hover:bg-[#155A9C] disabled:opacity-50 text-white text-xs font-bold rounded-lg transition shadow-xs self-end sm:self-auto cursor-pointer"
         >
           <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
-          <span>{isLoading ? 'Đang phân tích...' : 'Quét lại cảm biến'}</span>
+          <span>{isLoading ? 'Đang phân tích...' : 'Phân tích lại hồ sơ'}</span>
         </button>
       </div>
 
@@ -88,7 +88,7 @@ export const PredictiveMaintenanceTab: React.FC<PredictiveMaintenanceTabProps> =
         <div className="p-12 text-center bg-white dark:bg-slate-900 rounded-xl border border-[#DFE7F0] dark:border-slate-800">
           <RefreshCw className="w-8 h-8 text-[#1976D2] animate-spin mx-auto mb-3" />
           <p className="text-sm font-semibold text-[#263445] dark:text-slate-300">
-            Đang phân tích dữ liệu rung chấn, xung phát tia và nhật ký vận hành thiết bị...
+            Đang tổng hợp nhật ký bảo trì, sửa chữa & chu kỳ kiểm định 4 mốc...
           </p>
         </div>
       ) : summary ? (
@@ -102,7 +102,7 @@ export const PredictiveMaintenanceTab: React.FC<PredictiveMaintenanceTabProps> =
                 <span className="text-xs font-medium text-[#718096]">hệ thống</span>
               </div>
               <div className="text-[11px] text-[#1976D2] dark:text-blue-400 font-semibold mt-1">
-                100% Cận Lâm Sàng
+                Danh mục Thiết bị CLS
               </div>
             </div>
 
@@ -111,11 +111,11 @@ export const PredictiveMaintenanceTab: React.FC<PredictiveMaintenanceTabProps> =
               <div className="text-2xl font-black text-rose-600 dark:text-rose-400 mt-1 flex items-center gap-2">
                 {summary.criticalRiskCount}{' '}
                 <span className="text-xs font-bold px-2 py-0.5 bg-rose-100 dark:bg-rose-950 text-rose-700 dark:text-rose-300 rounded-md">
-                  Cần xử lý ngay
+                  {summary.criticalRiskCount > 0 ? 'Cần xử lý ngay' : 'Ổn định'}
                 </span>
               </div>
-              <div className="text-[11px] text-rose-600 font-semibold mt-1">
-                Bóng CT-Scanner 128 lát
+              <div className="text-[11px] text-rose-600 font-semibold mt-1 truncate">
+                {summary.equipmentList.find((e) => e.riskLevel === 'CRITICAL_RISK')?.name || 'Không có thiết bị khẩn cấp'}
               </div>
             </div>
 
@@ -125,8 +125,8 @@ export const PredictiveMaintenanceTab: React.FC<PredictiveMaintenanceTabProps> =
                 {summary.highRiskCount}{' '}
                 <span className="text-xs font-medium text-[#718096]">hệ thống</span>
               </div>
-              <div className="text-[11px] text-amber-600 font-semibold mt-1">
-                MRI 3.0T & Cobas 6000
+              <div className="text-[11px] text-amber-600 font-semibold mt-1 truncate">
+                {summary.equipmentList.find((e) => e.riskLevel === 'HIGH_RISK')?.name || 'Chưa có thiết bị nguy cơ cao'}
               </div>
             </div>
 
@@ -137,7 +137,7 @@ export const PredictiveMaintenanceTab: React.FC<PredictiveMaintenanceTabProps> =
               </div>
               <div className="text-[11px] text-emerald-600 font-semibold mt-1 flex items-center gap-1">
                 <ShieldCheck className="w-3.5 h-3.5" />
-                Vận hành tin cậy 82%
+                {summary.healthyCount}/{summary.totalMonitoredEquipment} máy hoạt động tốt
               </div>
             </div>
           </div>
@@ -267,26 +267,36 @@ export const PredictiveMaintenanceTab: React.FC<PredictiveMaintenanceTabProps> =
                     </div>
                   </div>
 
-                  {/* Sensor & Operation Metrics */}
+                  {/* Maintenance & Sensor Metrics */}
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 bg-slate-50 dark:bg-slate-800/50 p-3 rounded-xl text-xs">
                     <div>
-                      <span className="text-slate-400 text-[10px] font-semibold block">Tổng số ca đã chạy</span>
-                      <strong className="text-slate-800 dark:text-slate-200">{eq.cumulativeCases.toLocaleString()} ca</strong>
-                    </div>
-                    <div>
-                      <span className="text-slate-400 text-[10px] font-semibold block">Giờ chạy tích lũy</span>
-                      <strong className="text-slate-800 dark:text-slate-200">{eq.totalOperatingHours.toLocaleString()} giờ</strong>
-                    </div>
-                    <div>
-                      <span className="text-slate-400 text-[10px] font-semibold block">Cảm biến nhiệt / ẩm</span>
-                      <strong className="text-slate-800 dark:text-slate-200 flex items-center gap-1">
-                        <Thermometer className="w-3 h-3 text-rose-500" />
-                        {eq.sensorTempC}°C · {eq.sensorHumidityPct}%
+                      <span className="text-slate-400 text-[10px] font-semibold block">Lần bảo trì / sửa chữa</span>
+                      <strong className="text-slate-800 dark:text-slate-200">
+                        {eq.maintenanceCount ?? 0} bảo trì · {eq.repairCount ?? 0} sửa chữa
                       </strong>
                     </div>
                     <div>
-                      <span className="text-slate-400 text-[10px] font-semibold block">Thời gian hỏng nếu sự cố</span>
-                      <strong className="text-rose-600 font-bold">{eq.estimatedDowntimeHoursIfFailed} giờ dừng máy</strong>
+                      <span className="text-slate-400 text-[10px] font-semibold block">Từ kỳ bảo trì gần nhất</span>
+                      <strong className="text-slate-800 dark:text-slate-200">
+                        {eq.daysSinceLastMaintenance > 0 ? `${eq.daysSinceLastMaintenance} ngày` : 'Chưa có mốc'}
+                      </strong>
+                    </div>
+                    <div>
+                      <span className="text-slate-400 text-[10px] font-semibold block">Cảm biến nhiệt / ẩm</span>
+                      {eq.sensorTempC !== null && eq.sensorHumidityPct !== null ? (
+                        <strong className="text-slate-800 dark:text-slate-200 flex items-center gap-1">
+                          <Thermometer className="w-3 h-3 text-rose-500" />
+                          {eq.sensorTempC}°C · {eq.sensorHumidityPct}%
+                        </strong>
+                      ) : (
+                        <strong className="text-slate-500 dark:text-slate-400 font-medium">
+                          Chưa gắn cảm biến IoT
+                        </strong>
+                      )}
+                    </div>
+                    <div>
+                      <span className="text-slate-400 text-[10px] font-semibold block">Thời gian dừng dự kiến</span>
+                      <strong className="text-rose-600 font-bold">{eq.estimatedDowntimeHoursIfFailed} giờ nếu sự cố</strong>
                     </div>
                   </div>
 

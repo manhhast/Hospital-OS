@@ -978,7 +978,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     )}
                   </div>
                   <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                    Cấu hình Bot Token, dò Chat ID tự động và chỉnh sửa giờ báo tự động cố định (07:00 · 12:45 · 17:00) tại tab chuyên biệt.
+                    Cấu hình Bot Token, dò Chat ID tự động và chỉnh sửa 4 lịch báo cáo tự động hằng ngày (06:00 · 11:30 · 13:02 · 17:00) tại tab chuyên biệt.
                   </p>
                 </div>
               </div>

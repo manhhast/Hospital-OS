@@ -7,9 +7,20 @@ import {
   Trash2, Edit3, Tag, Sparkles, Layers, ListPlus, SlidersHorizontal,
   Forward, RotateCcw, Info, GripVertical, Briefcase, ShieldAlert
 } from 'lucide-react';
-import { ShiftDuty, WeeklyMeeting, User, WorkType, ScheduleColor, ShiftSwapRequest, WorkTaskRow } from '../../types/hospital';
+import { ShiftDuty, WeeklyMeeting, User, WorkType, ScheduleColor, ShiftSwapRequest, WorkTaskRow, LeaveRequest } from '../../types/hospital';
+import type { AttendanceLeaveRequest } from '../../types/attendance';
 import { storageService } from '../../services/storageService';
+import { attendanceService } from '../../services/attendanceService';
+import { getTodayISODateVN } from '../../utils/dateUtils';
+import { checkEmployeeLeaveConflictOnDate } from '../../utils/entityLinking';
 import { SearchableCombobox, ComboboxOption } from '../common/SearchableCombobox';
+
+const addDaysIso = (iso: string, days: number): string => {
+  const m = iso.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!m) return iso;
+  const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + days);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+};
 
 interface ScheduleViewProps {
   onShowToast?: (title: string, message: string, type: 'success' | 'error' | 'warning' | 'info') => void;
@@ -21,19 +32,16 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
   const [meetings, setMeetings] = useState<WeeklyMeeting[]>([]);
   const [users, setUsers] = useState<User[]>([]);
   const [workTaskRows, setWorkTaskRows] = useState<WorkTaskRow[]>([]);
+  const [attendanceLeaves, setAttendanceLeaves] = useState<AttendanceLeaveRequest[]>([]);
+  const [legacyLeaves, setLegacyLeaves] = useState<LeaveRequest[]>([]);
   const currentUser = storageService.getCurrentUser();
+  const todayVnIso = getTodayISODateVN();
+  const tomorrowVnIso = addDaysIso(todayVnIso, 1);
 
   // View state: Day | Week | Month | Timeline
   const [viewMode, setViewMode] = useState<'day' | 'week' | 'month' | 'timeline'>('week');
   const [weekSubView, setWeekSubView] = useState<'table' | 'cards'>('table');
-  const [selectedDate, setSelectedDate] = useState<string>(() => {
-    const allShifts = storageService.getShifts();
-    if (allShifts && allShifts.length > 0) {
-      const dates = allShifts.map(s => s.date).filter(Boolean).sort();
-      if (dates.length > 0) return dates[dates.length - 1];
-    }
-    return new Date().toISOString().split('T')[0];
-  });
+  const [selectedDate, setSelectedDate] = useState<string>(() => getTodayISODateVN());
 
   // Filters
   const [searchTerm, setSearchTerm] = useState<string>('');
@@ -203,10 +211,15 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
     setMeetings(storageService.getMeetings());
     setUsers(storageService.getUsers().filter(u => u.status !== 'Inactive'));
     setWorkTaskRows(storageService.getWorkTaskRows());
+    setLegacyLeaves(storageService.getLeaveRequests());
   };
 
   useEffect(() => {
     loadData();
+    attendanceService
+      .fetchLeaveRequests()
+      .then((list) => setAttendanceLeaves(Array.isArray(list) ? list : []))
+      .catch(() => {});
     const unsubscribe = storageService.subscribe(loadData);
     return () => unsubscribe();
   }, []);
@@ -249,7 +262,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
   };
 
   const handleToday = () => {
-    setSelectedDate('2026-07-26');
+    setSelectedDate(todayVnIso);
   };
 
   // Color mapper according to rules:
@@ -316,8 +329,8 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
   });
 
   // Calculate top statistics
-  const todayShifts = shifts.filter(s => s.date === '2026-07-26');
-  const tomorrowShifts = shifts.filter(s => s.date === '2026-07-27');
+  const todayShifts = shifts.filter(s => s.date === todayVnIso);
+  const tomorrowShifts = shifts.filter(s => s.date === tomorrowVnIso);
   const pendingSwapRequests = shifts.filter(s => s.swapRequest && s.swapRequest.status === 'Chờ duyệt');
 
   // Handle Shift Creation/Edit
@@ -383,6 +396,20 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
     setShowShiftModal(true);
   };
 
+  const formLeaveConflict = React.useMemo(() => {
+    if (!showShiftModal || !formData.assignedUserId || !formData.date || formData.workType === 'Nghỉ') {
+      return { hasConflict: false, reason: '', source: null as 'attendance' | 'hr' | null };
+    }
+    const assignedUser = users.find((u) => u.id === formData.assignedUserId);
+    return checkEmployeeLeaveConflictOnDate(
+      formData.assignedUserId,
+      assignedUser?.name || '',
+      formData.date,
+      attendanceLeaves,
+      legacyLeaves
+    );
+  }, [showShiftModal, formData.assignedUserId, formData.date, formData.workType, users, attendanceLeaves, legacyLeaves]);
+
   const handleSaveShiftSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!formData.assignedUserId) {
@@ -422,6 +449,9 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
     };
 
     storageService.saveShift(savedShift);
+    if (formLeaveConflict.hasConflict) {
+      showToast(`Đã lưu ca, lưu ý: ${formLeaveConflict.reason}`, 'warning');
+    }
     setShowShiftModal(false);
   };
 
@@ -605,8 +635,19 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
         notes: 'Trưởng khoa kéo thả phân công trực tiếp'
       };
 
+      const conflict = checkEmployeeLeaveConflictOnDate(
+        assignedUser.id,
+        assignedUser.name,
+        targetDate,
+        attendanceLeaves,
+        legacyLeaves
+      );
       storageService.saveShift(quickShift);
-      showToast(`Đã phân công ${assignedUser.name} vào ngày ${targetDate}`, 'success');
+      if (conflict.hasConflict) {
+        showToast(`Đã phân công, lưu ý trùng nghỉ: ${conflict.reason}`, 'warning');
+      } else {
+        showToast(`Đã phân công ${assignedUser.name} vào ngày ${targetDate}`, 'success');
+      }
     }
 
     setDraggedUser(null);
@@ -699,8 +740,19 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
         taskRowId: taskRow.id
       };
 
+      const conflict = checkEmployeeLeaveConflictOnDate(
+        assignedUser.id,
+        assignedUser.name,
+        targetDate,
+        attendanceLeaves,
+        legacyLeaves
+      );
       storageService.saveShift(quickShift);
-      showToast(`Đã phân công ${assignedUser.name} vào "${taskRow.name}" ngày ${targetDate}`, 'success');
+      if (conflict.hasConflict && taskRow.workType !== 'Nghỉ') {
+        showToast(`Đã phân công, lưu ý trùng nghỉ: ${conflict.reason}`, 'warning');
+      } else {
+        showToast(`Đã phân công ${assignedUser.name} vào "${taskRow.name}" ngày ${targetDate}`, 'success');
+      }
     }
 
     setDraggedUser(null);
@@ -1287,7 +1339,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
                           {currentWeekDays.map((dateStr) => {
                             const d = new Date(dateStr);
                             const dayNames = ['Chủ Nhật', 'Thứ 2', 'Thứ 3', 'Thứ 4', 'Thứ 5', 'Thứ 6', 'Thứ 7'];
-                            const isToday = dateStr === '2026-07-26';
+                            const isToday = dateStr === todayVnIso;
                             return (
                               <th
                                 key={dateStr}
@@ -1487,7 +1539,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
                 {currentWeekDays.map((dateStr) => {
                   const d = new Date(dateStr);
                   const dayNames = ['Chủ Nhật', 'Thứ 2', 'Thứ 3', 'Thứ 4', 'Thứ 5', 'Thứ 6', 'Thứ 7'];
-                  const isToday = dateStr === '2026-07-26';
+                  const isToday = dateStr === todayVnIso;
 
                   return (
                     <div
@@ -1510,7 +1562,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
               <div className="grid grid-cols-7 min-w-[800px] min-h-[450px] divide-x divide-slate-200 dark:divide-slate-800">
                 {currentWeekDays.map((dateStr) => {
                   const dayShifts = filteredShifts.filter(s => s.date === dateStr);
-                  const isToday = dateStr === '2026-07-26';
+                  const isToday = dateStr === todayVnIso;
                   const cellKey = dateStr;
                   const isTargetOver = activeDropCellKey === cellKey;
 
@@ -1710,21 +1762,30 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
               <div key={d} className="p-2 text-center text-xs font-bold text-slate-400">{d}</div>
             ))}
 
-            {Array.from({ length: 31 }, (_, i) => {
-              const dayNum = i + 1;
-              const dateStr = `2026-07-${dayNum < 10 ? '0' + dayNum : dayNum}`;
-              const dayShifts = filteredShifts.filter(s => s.date === dateStr);
-              const isToday = dateStr === '2026-07-26';
+            {(() => {
+              const [yStr, mStr] = selectedDate.split('-');
+              const mYear = Number(yStr) || new Date().getFullYear();
+              const mMonth = Number(mStr) || new Date().getMonth() + 1;
+              const daysInSelMonth = new Date(mYear, mMonth, 0).getDate();
+              const firstWeekday = new Date(mYear, mMonth - 1, 1).getDay();
+              const leadingBlanks = Array.from({ length: firstWeekday }, (_, b) => (
+                <div key={`blank-${b}`} className="min-h-[85px] rounded-xl bg-slate-50/20 dark:bg-slate-900/20" />
+              ));
+              const dayCells = Array.from({ length: daysInSelMonth }, (_, i) => {
+                const dayNum = i + 1;
+                const dateStr = `${mYear}-${String(mMonth).padStart(2, '0')}-${String(dayNum).padStart(2, '0')}`;
+                const dayShifts = filteredShifts.filter(s => s.date === dateStr);
+                const isToday = dateStr === todayVnIso;
 
-              return (
-                <div
-                  key={dateStr}
-                  onClick={() => { setSelectedDate(dateStr); setViewMode('day'); }}
-                  className={`min-h-[85px] p-1.5 border rounded-xl hover:border-indigo-400 transition-all cursor-pointer ${
-                    isToday ? 'bg-indigo-50/80 dark:bg-indigo-950/60 border-indigo-300' : 'bg-slate-50/50 dark:bg-slate-800/40 border-slate-200 dark:border-slate-800'
-                  }`}
-                >
-                  <p className={`text-xs font-bold text-right ${isToday ? 'text-indigo-600 font-extrabold' : 'text-slate-600'}`}>{dayNum}</p>
+                return (
+                  <div
+                    key={dateStr}
+                    onClick={() => { setSelectedDate(dateStr); setViewMode('day'); }}
+                    className={`min-h-[85px] p-1.5 border rounded-xl hover:border-indigo-400 transition-all cursor-pointer ${
+                      isToday ? 'bg-indigo-50/80 dark:bg-indigo-950/60 border-indigo-300' : 'bg-slate-50/50 dark:bg-slate-800/40 border-slate-200 dark:border-slate-800'
+                    }`}
+                  >
+                    <p className={`text-xs font-bold text-right ${isToday ? 'text-indigo-600 font-extrabold' : 'text-slate-600'}`}>{dayNum}</p>
                   <div className="space-y-1 mt-1">
                     {dayShifts.slice(0, 2).map(s => (
                       <div key={s.id} className={`text-[10px] p-1 rounded font-semibold truncate ${getColorClasses(s.color, s.workType)}`}>
@@ -1736,8 +1797,10 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
                     )}
                   </div>
                 </div>
-              );
-            })}
+                );
+              });
+              return [...leadingBlanks, ...dayCells];
+            })()}
           </div>
         </div>
       )}
@@ -2082,6 +2145,15 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
                   />
                 </div>
               </div>
+
+              {formLeaveConflict.hasConflict && (
+                <div className="p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 text-[11px] text-amber-800 dark:text-amber-300 flex items-start gap-2">
+                  <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5 text-amber-600" />
+                  <span>
+                    <strong>Cảnh báo xung đột nghỉ phép:</strong> {formLeaveConflict.reason}. Hãy cân nhắc đổi người phụ trách hoặc bàn giao ca.
+                  </span>
+                </div>
+              )}
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>

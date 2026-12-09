@@ -668,6 +668,28 @@ function sendRouteError(res: Response, err: unknown, fallback = "Lỗi xử lý 
   });
 }
 
+export async function listAttendanceLeaveRequestsForServer(
+  year?: number
+): Promise<AttendanceLeaveRequest[]> {
+  const pool = getSharedPgPool();
+  if (!pool) {
+    const all = Object.values(loadFileStore().leaveRequests);
+    return (year ? all.filter((r) => r.year === year) : all).sort(
+      (a, b) => b.updatedAtMs - a.updatedAtMs
+    );
+  }
+  await ensureAttendancePgSchema(pool);
+  const result = year
+    ? await pool.query(
+        `SELECT * FROM his_attendance_leave_requests WHERE year = $1 ORDER BY updated_at_ms DESC`,
+        [year]
+      )
+    : await pool.query(
+        `SELECT * FROM his_attendance_leave_requests ORDER BY updated_at_ms DESC LIMIT 1000`
+      );
+  return result.rows.map(mapPgLeaveRequestRow);
+}
+
 export function registerAttendanceRoutes(app: Express): void {
   // 1. BOOTSTRAP (Symbols + Settings + Period Meta + Month Cells + Year Leave Data)
   app.get("/api/attendance/bootstrap", requireAppAuth, async (req: Request, res: Response) => {
@@ -1888,6 +1910,49 @@ export function registerAttendanceRoutes(app: Express): void {
   });
 
   // 7. LEAVE REQUESTS CREATE / UPDATE & WORKFLOW TRANSITIONS
+  app.get("/api/attendance/leave-requests", requireAppAuth, async (req: Request, res: Response) => {
+    try {
+      const yearParam = req.query.year ? Number(req.query.year) : null;
+      const pool = getSharedPgPool();
+      const settings = await loadAttendanceSettingsInternal(pool);
+      const actor = await resolveAttendanceActor(req, settings);
+
+      if (!pool) {
+        const all = Object.values(loadFileStore().leaveRequests);
+        const filtered = yearParam ? all.filter((r) => r.year === yearParam) : all;
+        return res.json({
+          success: true,
+          data: filtered.sort((a, b) => b.updatedAtMs - a.updatedAtMs),
+        });
+      }
+
+      await ensureAttendancePgSchema(pool);
+      const result = yearParam
+        ? await pool.query(
+            `SELECT * FROM his_attendance_leave_requests WHERE year = $1 ORDER BY updated_at_ms DESC`,
+            [yearParam]
+          )
+        : await pool.query(
+            `SELECT * FROM his_attendance_leave_requests ORDER BY updated_at_ms DESC LIMIT 1000`
+          );
+
+      let list = result.rows.map(mapPgLeaveRequestRow);
+      if (
+        !actor.access.isSystemAdmin &&
+        !actor.access.isDepartmentWide &&
+        !actor.permissions.canViewAttendance &&
+        !actor.permissions.canApproveLeave &&
+        !actor.permissions.canApproveAttendanceLeave
+      ) {
+        list = list.filter((r) => r.userId === actor.actorId || r.status === "Approved");
+      }
+
+      return res.json({ success: true, data: list });
+    } catch (err) {
+      sendRouteError(res, err, "Không thể tải danh sách đơn nghỉ phép.");
+    }
+  });
+
   app.post("/api/attendance/leave-requests", requireAppAuth, async (req: Request, res: Response) => {
     try {
       const pool = getSharedPgPool();
@@ -1900,7 +1965,8 @@ export function registerAttendanceRoutes(app: Express): void {
         actor.access.isSystemAdmin ||
         actor.permissions.canEditAttendance ||
         actor.permissions.canManageLeaveBalances ||
-        actor.permissions.canApproveAttendanceLeave;
+        actor.permissions.canApproveAttendanceLeave ||
+        actor.permissions.canApproveLeave;
       if (targetUserId !== actor.actorId && !canCreateForOthers) {
         return res.status(403).json({
           success: false,
@@ -2103,6 +2169,7 @@ export function registerAttendanceRoutes(app: Express): void {
       const reqId = String(req.params.id || "").trim();
       const nextStatus = String(req.body?.status || "").trim() as AttendanceLeaveRequest["status"];
       const reviewNote = req.body?.reviewNote ? String(req.body.reviewNote).trim() : undefined;
+      const overwriteConflicts = Boolean(req.body?.overwriteConflicts);
       if (!["Submitted", "Approved", "Rejected", "Cancelled"].includes(nextStatus)) {
         return res.status(400).json({ success: false, error: "Trạng thái chuyển đổi không hợp lệ." });
       }
@@ -2114,6 +2181,10 @@ export function registerAttendanceRoutes(app: Express): void {
       const nowMs = Date.now();
 
       const applySyncCells = settings.leavePolicy.syncApprovedLeaveToAttendance;
+      const canApproveAnyLeave =
+        actor.access.isSystemAdmin ||
+        actor.permissions.canApproveAttendanceLeave ||
+        actor.permissions.canApproveLeave;
 
       if (!pool) {
         const result = await runSerializedFileTx((store) => {
@@ -2123,18 +2194,14 @@ export function registerAttendanceRoutes(app: Express): void {
           }
 
           if (nextStatus === "Approved" || nextStatus === "Rejected") {
-            if (!actor.permissions.canApproveAttendanceLeave) {
+            if (!canApproveAnyLeave) {
               throw Object.assign(
                 new Error("Bạn không có quyền phê duyệt hoặc từ chối đơn nghỉ phép."),
                 { statusCode: 403 }
               );
             }
           } else if (nextStatus === "Cancelled" || nextStatus === "Submitted") {
-            if (
-              cur.userId !== actor.actorId &&
-              !actor.permissions.canApproveAttendanceLeave &&
-              !actor.access.isSystemAdmin
-            ) {
+            if (cur.userId !== actor.actorId && !canApproveAnyLeave) {
               throw Object.assign(
                 new Error("Bạn không có quyền cập nhật trạng thái đơn nghỉ phép của nhân sự khác."),
                 { statusCode: 403 }
@@ -2158,7 +2225,10 @@ export function registerAttendanceRoutes(app: Express): void {
             auditHistory: [
               ...cur.auditHistory,
               {
-                action: `Chuyển trạng thái -> ${nextStatus}`,
+                action:
+                  cur.status === "Approved" && nextStatus === "Approved" && overwriteConflicts
+                    ? "Ghi đè đồng bộ lại lên bảng chấm công"
+                    : `Chuyển trạng thái -> ${nextStatus}`,
                 actorId: actor.actorId,
                 actorName: actor.actorName,
                 timestamp: nowIso,
@@ -2172,6 +2242,7 @@ export function registerAttendanceRoutes(app: Express): void {
           };
 
           const syncedCells: AttendanceRecordCell[] = [];
+          const skippedConflicts: Array<{ date: string; existingSymbol: string }> = [];
           if (nextStatus === "Approved" && applySyncCells) {
             const symMap = new Map<string, AttendanceSymbolRule>();
             store.symbols.forEach((s) => symMap.set(normalizeAttendanceSymbolKey(s.code), s));
@@ -2180,35 +2251,63 @@ export function registerAttendanceRoutes(app: Express): void {
               const y = Number(yStr);
               const m = Number(mStr);
               const day = Number(dayStr);
-              const cellId = `${y}-${String(m).padStart(2, "0")}:${cur.userId}:${day}`;
+              const periodKey = `${y}-${String(m).padStart(2, "0")}`;
+              const isPeriodLocked = store.periods[periodKey]?.status === "locked";
+              const cellId = `${periodKey}:${cur.userId}:${day}`;
               const existingCell = store.records[cellId];
-              // Determine code: full -> cur.symbolCode (e.g. 'P'), half -> '1/2P' if annual_leave
+
               let targetCode = cur.symbolCode || "P";
               if (d.duration !== "full" && targetCode === "P") {
                 targetCode = "1/2P";
               }
               const rule = symMap.get(normalizeAttendanceSymbolKey(targetCode)) || symMap.get("P");
-              if (rule && !existingCell?.symbolCode) {
-                const newCell: AttendanceRecordCell = {
-                  id: cellId,
-                  year: y,
-                  month: m,
-                  userId: cur.userId,
-                  dayOfMonth: day,
-                  symbolCode: rule.code,
-                  rawSymbol: rule.code,
-                  note: `Đồng bộ từ đơn nghỉ phép ${cur.id}`,
-                  source: "leave_sync",
-                  linkedLeaveRequestId: cur.id,
-                  ruleSnapshot: extractWeightsFromRule(rule),
-                  version: 1,
-                  updatedById: actor.actorId,
-                  updatedByName: actor.actorName,
-                  updatedAtMs: nowMs,
-                };
-                store.records[cellId] = newCell;
-                syncedCells.push(newCell);
+              if (!rule) continue;
+
+              if (existingCell?.symbolCode) {
+                if (existingCell.symbolCode === rule.code) {
+                  continue;
+                }
+                if (isPeriodLocked) {
+                  skippedConflicts.push({
+                    date: d.date,
+                    existingSymbol: `${existingCell.symbolCode} (Kỳ đã khóa)`,
+                  });
+                  continue;
+                }
+                if (!overwriteConflicts) {
+                  skippedConflicts.push({
+                    date: d.date,
+                    existingSymbol: existingCell.symbolCode,
+                  });
+                  continue;
+                }
+              } else if (isPeriodLocked) {
+                skippedConflicts.push({
+                  date: d.date,
+                  existingSymbol: "Kỳ đã khóa",
+                });
+                continue;
               }
+
+              const newCell: AttendanceRecordCell = {
+                id: cellId,
+                year: y,
+                month: m,
+                userId: cur.userId,
+                dayOfMonth: day,
+                symbolCode: rule.code,
+                rawSymbol: rule.code,
+                note: `Đồng bộ từ đơn nghỉ phép ${cur.id}`,
+                source: "leave_sync",
+                linkedLeaveRequestId: cur.id,
+                ruleSnapshot: extractWeightsFromRule(rule),
+                version: existingCell ? existingCell.version + 1 : 1,
+                updatedById: actor.actorId,
+                updatedByName: actor.actorName,
+                updatedAtMs: nowMs,
+              };
+              store.records[cellId] = newCell;
+              syncedCells.push(newCell);
             }
           }
 
@@ -2232,10 +2331,12 @@ export function registerAttendanceRoutes(app: Express): void {
             targetUserName: cur.userName,
             previousValue: cur.status,
             newValue: nextStatus,
-            detail: reviewNote || cur.reason,
+            detail:
+              (reviewNote || cur.reason) +
+              (overwriteConflicts && syncedCells.length > 0 ? " (Ghi đè ô công xung đột)" : ""),
           });
 
-          return { request: updated, syncedCells };
+          return { request: updated, syncedCells, skippedConflicts };
         });
         return res.json({ success: true, data: result });
       }
@@ -2255,18 +2356,14 @@ export function registerAttendanceRoutes(app: Express): void {
         const cur = mapPgLeaveRequestRow(curRes.rows[0]);
 
         if (nextStatus === "Approved" || nextStatus === "Rejected") {
-          if (!actor.permissions.canApproveAttendanceLeave) {
+          if (!canApproveAnyLeave) {
             await client.query("ROLLBACK");
             return res.status(403).json({
               success: false,
               error: "Bạn không có quyền phê duyệt hoặc từ chối đơn nghỉ phép.",
             });
           }
-        } else if (
-          cur.userId !== actor.actorId &&
-          !actor.permissions.canApproveAttendanceLeave &&
-          !actor.access.isSystemAdmin
-        ) {
+        } else if (cur.userId !== actor.actorId && !canApproveAnyLeave) {
           await client.query("ROLLBACK");
           return res.status(403).json({
             success: false,
@@ -2290,7 +2387,10 @@ export function registerAttendanceRoutes(app: Express): void {
           auditHistory: [
             ...cur.auditHistory,
             {
-              action: `Chuyển trạng thái -> ${nextStatus}`,
+              action:
+                cur.status === "Approved" && nextStatus === "Approved" && overwriteConflicts
+                  ? "Ghi đè đồng bộ lại lên bảng chấm công"
+                  : `Chuyển trạng thái -> ${nextStatus}`,
               actorId: actor.actorId,
               actorName: actor.actorName,
               timestamp: nowIso,
@@ -2332,6 +2432,7 @@ export function registerAttendanceRoutes(app: Express): void {
         );
 
         const syncedCells: AttendanceRecordCell[] = [];
+        const skippedConflicts: Array<{ date: string; existingSymbol: string }> = [];
         if (nextStatus === "Approved" && applySyncCells) {
           const symRes = await client.query(`SELECT * FROM his_attendance_symbols`);
           const symMap = new Map<string, AttendanceSymbolRule>();
@@ -2344,62 +2445,107 @@ export function registerAttendanceRoutes(app: Express): void {
             const y = Number(yStr);
             const m = Number(mStr);
             const day = Number(dayStr);
-            const cellId = `${y}-${String(m).padStart(2, "0")}:${cur.userId}:${day}`;
+            const periodKey = `${y}-${String(m).padStart(2, "0")}`;
+            const periodRes = await client.query(
+              `SELECT status FROM his_attendance_periods WHERE period_key = $1 LIMIT 1`,
+              [periodKey]
+            );
+            const isPeriodLocked = periodRes.rows[0]?.status === "locked";
+
+            const cellId = `${periodKey}:${cur.userId}:${day}`;
             const checkCell = await client.query(
-              `SELECT id FROM his_attendance_records WHERE id = $1 LIMIT 1`,
+              `SELECT id, symbol_code, version FROM his_attendance_records WHERE id = $1 LIMIT 1`,
               [cellId]
             );
-            if (checkCell.rows.length > 0) continue;
+            const existingRow = checkCell.rows[0];
 
             let targetCode = cur.symbolCode || "P";
             if (d.duration !== "full" && targetCode === "P") {
               targetCode = "1/2P";
             }
             const rule = symMap.get(normalizeAttendanceSymbolKey(targetCode)) || symMap.get("P");
-            if (rule) {
-              const snapshot = extractWeightsFromRule(rule);
-              await client.query(
-                `INSERT INTO his_attendance_records (
-                  id, year, month, user_id, day_of_month, symbol_code, raw_symbol, note,
-                  source, linked_leave_request_id, rule_snapshot, version,
-                  updated_by_id, updated_by_name, updated_at_ms
-                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,1,$12,$13,$14)
-                ON CONFLICT (id) DO NOTHING`,
-                [
-                  cellId,
-                  y,
-                  m,
-                  cur.userId,
-                  day,
-                  rule.code,
-                  rule.code,
-                  `Đồng bộ từ đơn nghỉ phép ${cur.id}`,
-                  "leave_sync",
-                  cur.id,
-                  JSON.stringify(snapshot),
-                  actor.actorId,
-                  actor.actorName,
-                  nowMs,
-                ]
-              );
-              syncedCells.push({
-                id: cellId,
-                year: y,
-                month: m,
-                userId: cur.userId,
-                dayOfMonth: day,
-                symbolCode: rule.code,
-                rawSymbol: rule.code,
-                note: `Đồng bộ từ đơn nghỉ phép ${cur.id}`,
-                source: "leave_sync",
-                linkedLeaveRequestId: cur.id,
-                ruleSnapshot: snapshot,
-                version: 1,
-                updatedById: actor.actorId,
-                updatedByName: actor.actorName,
-                updatedAtMs: nowMs,
+            if (!rule) continue;
+
+            if (existingRow?.symbol_code) {
+              if (String(existingRow.symbol_code) === rule.code) {
+                continue;
+              }
+              if (isPeriodLocked) {
+                skippedConflicts.push({
+                  date: d.date,
+                  existingSymbol: `${existingRow.symbol_code} (Kỳ đã khóa)`,
+                });
+                continue;
+              }
+              if (!overwriteConflicts) {
+                skippedConflicts.push({
+                  date: d.date,
+                  existingSymbol: String(existingRow.symbol_code),
+                });
+                continue;
+              }
+            } else if (isPeriodLocked) {
+              skippedConflicts.push({
+                date: d.date,
+                existingSymbol: "Kỳ đã khóa",
               });
+              continue;
             }
+
+            const snapshot = extractWeightsFromRule(rule);
+            const nextVer = existingRow ? (Number(existingRow.version) || 1) + 1 : 1;
+            await client.query(
+              `INSERT INTO his_attendance_records (
+                id, year, month, user_id, day_of_month, symbol_code, raw_symbol, note,
+                source, linked_leave_request_id, rule_snapshot, version,
+                updated_by_id, updated_by_name, updated_at_ms
+              ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14,$15)
+              ON CONFLICT (id) DO UPDATE SET
+                symbol_code = EXCLUDED.symbol_code,
+                raw_symbol = EXCLUDED.raw_symbol,
+                note = EXCLUDED.note,
+                source = EXCLUDED.source,
+                linked_leave_request_id = EXCLUDED.linked_leave_request_id,
+                rule_snapshot = EXCLUDED.rule_snapshot,
+                version = EXCLUDED.version,
+                updated_by_id = EXCLUDED.updated_by_id,
+                updated_by_name = EXCLUDED.updated_by_name,
+                updated_at_ms = EXCLUDED.updated_at_ms`,
+              [
+                cellId,
+                y,
+                m,
+                cur.userId,
+                day,
+                rule.code,
+                rule.code,
+                `Đồng bộ từ đơn nghỉ phép ${cur.id}`,
+                "leave_sync",
+                cur.id,
+                JSON.stringify(snapshot),
+                nextVer,
+                actor.actorId,
+                actor.actorName,
+                nowMs,
+              ]
+            );
+            syncedCells.push({
+              id: cellId,
+              year: y,
+              month: m,
+              userId: cur.userId,
+              dayOfMonth: day,
+              symbolCode: rule.code,
+              rawSymbol: rule.code,
+              note: `Đồng bộ từ đơn nghỉ phép ${cur.id}`,
+              source: "leave_sync",
+              linkedLeaveRequestId: cur.id,
+              ruleSnapshot: snapshot,
+              version: nextVer,
+              updatedById: actor.actorId,
+              updatedByName: actor.actorName,
+              updatedAtMs: nowMs,
+            });
           }
         }
 
@@ -2423,11 +2569,13 @@ export function registerAttendanceRoutes(app: Express): void {
             targetUserName: cur.userName,
             previousValue: cur.status,
             newValue: nextStatus,
-            detail: reviewNote || cur.reason,
+            detail:
+              (reviewNote || cur.reason) +
+              (overwriteConflicts && syncedCells.length > 0 ? " (Ghi đè ô công xung đột)" : ""),
           },
         ]);
         await client.query("COMMIT");
-        return res.json({ success: true, data: { request: updated, syncedCells } });
+        return res.json({ success: true, data: { request: updated, syncedCells, skippedConflicts } });
       } catch (txErr) {
         await client.query("ROLLBACK").catch(() => {});
         throw txErr;
@@ -2436,6 +2584,210 @@ export function registerAttendanceRoutes(app: Express): void {
       }
     } catch (err) {
       sendRouteError(res, err, "Không thể cập nhật trạng thái đơn nghỉ phép.");
+    }
+  });
+
+  app.delete("/api/attendance/leave-requests/:id", requireAppAuth, async (req: Request, res: Response) => {
+    try {
+      const reqId = String(req.params.id || "").trim();
+      const pool = getSharedPgPool();
+      const settings = await loadAttendanceSettingsInternal(pool);
+      const actor = await resolveAttendanceActor(req, settings);
+      const nowIso = new Date().toISOString();
+      const nowMs = Date.now();
+
+      const canApproveAnyLeave =
+        actor.access.isSystemAdmin ||
+        actor.permissions.canApproveAttendanceLeave ||
+        actor.permissions.canApproveLeave;
+
+      if (!pool) {
+        await runSerializedFileTx((store) => {
+          const cur = store.leaveRequests[reqId];
+          if (!cur) {
+            throw Object.assign(new Error("Không tìm thấy đơn nghỉ phép."), { statusCode: 404 });
+          }
+          const isOwner = cur.userId === actor.actorId;
+          if (!canApproveAnyLeave && !(isOwner && cur.status !== "Approved")) {
+            throw Object.assign(
+              new Error("Bạn không có quyền xóa đơn nghỉ phép này."),
+              { statusCode: 403 }
+            );
+          }
+          delete store.leaveRequests[reqId];
+          store.auditLogs.unshift({
+            id: `AUD-${crypto.randomUUID().slice(0, 8)}`,
+            createdAt: nowIso,
+            createdAtMs: nowMs,
+            actorId: actor.actorId,
+            actorName: actor.actorName,
+            actionType: "LEAVE_CANCEL",
+            year: cur.year,
+            targetUserId: cur.userId,
+            targetUserName: cur.userName,
+            previousValue: cur.status,
+            newValue: "DELETED",
+            detail: `Xóa đơn nghỉ phép ${cur.id} (${cur.totalDays} ngày)`,
+          });
+        });
+        return res.json({ success: true, data: { deletedId: reqId } });
+      }
+
+      await ensureAttendancePgSchema(pool);
+      const curRes = await pool.query(
+        `SELECT * FROM his_attendance_leave_requests WHERE id = $1 LIMIT 1`,
+        [reqId]
+      );
+      if (!curRes.rows[0]) {
+        return res.status(404).json({ success: false, error: "Không tìm thấy đơn nghỉ phép." });
+      }
+      const cur = mapPgLeaveRequestRow(curRes.rows[0]);
+      const isOwner = cur.userId === actor.actorId;
+      if (!canApproveAnyLeave && !(isOwner && cur.status !== "Approved")) {
+        return res.status(403).json({
+          success: false,
+          error: "Bạn không có quyền xóa đơn nghỉ phép này.",
+        });
+      }
+
+      await pool.query(`DELETE FROM his_attendance_leave_requests WHERE id = $1`, [reqId]);
+      await pool.query(
+        `INSERT INTO his_attendance_audit_logs (
+          id, created_at, created_at_ms, actor_id, actor_name, action_type,
+          year, target_user_id, target_user_name, previous_value, new_value, detail
+        ) VALUES ($1,$2,$3,$4,$5,'LEAVE_CANCEL',$6,$7,$8,$9,'DELETED',$10)`,
+        [
+          `AUD-${crypto.randomUUID().slice(0, 8)}`,
+          nowIso,
+          nowMs,
+          actor.actorId,
+          actor.actorName,
+          cur.year,
+          cur.userId,
+          cur.userName,
+          cur.status,
+          `Xóa đơn nghỉ phép ${cur.id} (${cur.totalDays} ngày)`,
+        ]
+      );
+
+      return res.json({ success: true, data: { deletedId: reqId } });
+    } catch (err) {
+      sendRouteError(res, err, "Không thể xóa đơn nghỉ phép.");
+    }
+  });
+
+  app.post("/api/attendance/cascade-org-names", requireAppAuth, async (req: Request, res: Response) => {
+    try {
+      const pool = getSharedPgPool();
+      const settings = await loadAttendanceSettingsInternal(pool);
+      const actor = await resolveAttendanceActor(req, settings);
+      const body = req.body || {};
+
+      if (
+        !actor.access.isSystemAdmin &&
+        !actor.access.isDepartmentWide &&
+        !actor.permissions.canEditStaff &&
+        !actor.permissions.canConfigureAttendanceRules
+      ) {
+        return res.status(403).json({
+          success: false,
+          error: "Bạn không có quyền đồng bộ đổi tên danh mục nhân sự/phòng ban.",
+        });
+      }
+
+      const oldDepartment = typeof body.oldDepartment === "string" ? body.oldDepartment.trim() : "";
+      const newDepartment = typeof body.newDepartment === "string" ? body.newDepartment.trim() : "";
+      const oldRoom = typeof body.oldRoom === "string" ? body.oldRoom.trim() : "";
+      const newRoom = typeof body.newRoom === "string" ? body.newRoom.trim() : "";
+      const userId = typeof body.userId === "string" ? body.userId.trim() : "";
+      const oldName = typeof body.oldName === "string" ? body.oldName.trim() : "";
+      const newName = typeof body.newName === "string" ? body.newName.trim() : "";
+      const nowMs = Date.now();
+
+      if (!pool) {
+        const updatedCount = await runSerializedFileTx((store) => {
+          let count = 0;
+          Object.values(store.leaveRequests).forEach((lr) => {
+            let changed = false;
+            if (oldDepartment && newDepartment && lr.department === oldDepartment) {
+              lr.department = newDepartment;
+              changed = true;
+            }
+            if (oldRoom && newRoom && lr.room === oldRoom) {
+              lr.room = newRoom;
+              changed = true;
+            }
+            if (oldRoom && newRoom && lr.department === oldRoom) {
+              lr.department = newRoom;
+              changed = true;
+            }
+            if (newName && ((userId && lr.userId === userId) || (oldName && lr.userName === oldName))) {
+              lr.userName = newName;
+              changed = true;
+            }
+            if (
+              newName &&
+              ((userId && lr.substituteUserId === userId) || (oldName && lr.substituteUserName === oldName))
+            ) {
+              lr.substituteUserName = newName;
+              changed = true;
+            }
+            if (changed) {
+              lr.updatedAtMs = nowMs;
+              count += 1;
+            }
+          });
+          return count;
+        });
+        return res.json({ success: true, data: { updatedCount } });
+      }
+
+      await ensureAttendancePgSchema(pool);
+      let updatedCount = 0;
+
+      if (oldDepartment && newDepartment && oldDepartment !== newDepartment) {
+        const r = await pool.query(
+          `UPDATE his_attendance_leave_requests SET department = $1, updated_at_ms = $2 WHERE department = $3`,
+          [newDepartment, nowMs, oldDepartment]
+        );
+        updatedCount += r.rowCount || 0;
+      }
+      if (oldRoom && newRoom && oldRoom !== newRoom) {
+        const r1 = await pool.query(
+          `UPDATE his_attendance_leave_requests SET room = $1, updated_at_ms = $2 WHERE room = $3`,
+          [newRoom, nowMs, oldRoom]
+        );
+        const r2 = await pool.query(
+          `UPDATE his_attendance_leave_requests SET department = $1, updated_at_ms = $2 WHERE department = $3`,
+          [newRoom, nowMs, oldRoom]
+        );
+        updatedCount += (r1.rowCount || 0) + (r2.rowCount || 0);
+      }
+      if (newName && (userId || (oldName && oldName !== newName))) {
+        const r1 = userId
+          ? await pool.query(
+              `UPDATE his_attendance_leave_requests SET user_name = $1, updated_at_ms = $2 WHERE user_id = $3`,
+              [newName, nowMs, userId]
+            )
+          : await pool.query(
+              `UPDATE his_attendance_leave_requests SET user_name = $1, updated_at_ms = $2 WHERE user_name = $3`,
+              [newName, nowMs, oldName]
+            );
+        const r2 = userId
+          ? await pool.query(
+              `UPDATE his_attendance_leave_requests SET substitute_user_name = $1, updated_at_ms = $2 WHERE substitute_user_id = $3`,
+              [newName, nowMs, userId]
+            )
+          : await pool.query(
+              `UPDATE his_attendance_leave_requests SET substitute_user_name = $1, updated_at_ms = $2 WHERE substitute_user_name = $3`,
+              [newName, nowMs, oldName]
+            );
+        updatedCount += (r1.rowCount || 0) + (r2.rowCount || 0);
+      }
+
+      return res.json({ success: true, data: { updatedCount } });
+    } catch (err) {
+      sendRouteError(res, err, "Không thể đồng bộ đổi tên sang phân hệ chấm công.");
     }
   });
 

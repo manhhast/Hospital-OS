@@ -1,12 +1,20 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { exportMatrixToXlsxFile, readSpreadsheetFileToObjects } from '../../utils/excelWorkbook';
 import { 
-  Users, Award, Calendar, BookOpen, CheckCircle2, Clock, AlertCircle, 
+  Archive, Users, Award, Calendar, BookOpen, CheckCircle2, Clock, AlertCircle, 
   Search, Check, X, Edit3, Building2, Grid, Layers, History, Plus, Briefcase, ChevronRight, UserCheck, Phone, Mail,
   Trash2, AlertTriangle, ShieldCheck, Filter, FileText, FileSpreadsheet, Download, Upload, FileUp, Sparkles, CheckSquare, PlusCircle,
   Shield, KeyRound, Lock, User as UserIcon, Camera, RotateCcw, Smile, GraduationCap, Save
 } from 'lucide-react';
 import { storageService } from '../../services/storageService';
+import { attendanceService } from '../../services/attendanceService';
+import type { AttendanceLeaveRequest } from '../../types/attendance';
+import {
+  expandIsoRangeToDateEntries,
+  mapAttendanceLeaveToCalendarItem,
+  mapCalendarLeaveCategoryToAttendance,
+  normalizeLinkText,
+} from '../../utils/entityLinking';
 import { 
   StaffProfile, LeaveRequest, TrainingCourse, EmploymentStatus, WorkStatusHistoryItem, CLSTitle, UserRole,
   MedicalCertificate, DepartmentUnit, ParaclinicalRoom, User, ManagementTier, UserPermissionOverrides
@@ -159,6 +167,7 @@ const createEmojiSvgDataUri = (emoji: string, bg: string): string => {
 export const StaffManagementView: React.FC = () => {
   const [profiles, setProfiles] = useState<StaffProfile[]>([]);
   const [leaveRequests, setLeaveRequests] = useState<LeaveRequest[]>([]);
+  const [attendanceLeaveRequests, setAttendanceLeaveRequests] = useState<AttendanceLeaveRequest[]>([]);
   const [trainingCourses, setTrainingCourses] = useState<TrainingCourse[]>([]);
   
   // Tab 1 (Lịch nghỉ phép) is now moved to the far left!
@@ -351,6 +360,38 @@ export const StaffManagementView: React.FC = () => {
   // Delete Staff State
   const [deleteConfirmStaff, setDeleteConfirmStaff] = useState<StaffProfile | null>(null);
 
+  // Training Course CRUD & CME Completion State
+  const [showTrainingModal, setShowTrainingModal] = useState(false);
+  const [editingTrainingCourse, setEditingTrainingCourse] = useState<TrainingCourse | null>(null);
+  const [trainingForm, setTrainingForm] = useState<{
+    title: string;
+    category: TrainingCourse['category'];
+    trainer: string;
+    location: string;
+    startDate: string;
+    endDate: string;
+    creditsOrHours: string;
+    targetAudience: string;
+    status: TrainingCourse['status'];
+    enrolledUserIds: string[];
+  }>({
+    title: '',
+    category: 'CME',
+    trainer: '',
+    location: 'Hội trường Khoa Cận Lâm Sàng',
+    startDate: getTodayISODateVN(),
+    endDate: getTodayISODateVN(),
+    creditsOrHours: '8 tiết CME',
+    targetAudience: '',
+    status: 'Sắp diễn ra',
+    enrolledUserIds: [],
+  });
+  const [completingCourse, setCompletingCourse] = useState<TrainingCourse | null>(null);
+  const [selectedCompleterIds, setSelectedCompleterIds] = useState<string[]>([]);
+  const [cmeIssueDate, setCmeIssueDate] = useState(() => getTodayISODateVN());
+  const [cmeValidYears, setCmeValidYears] = useState<number>(5);
+  const [cmeCodePrefix, setCmeCodePrefix] = useState<string>('CME');
+
   // Import Excel Modal State
   const [showImportExcelModal, setShowImportExcelModal] = useState(false);
   const [excelFileName, setExcelFileName] = useState('');
@@ -453,6 +494,15 @@ export const StaffManagementView: React.FC = () => {
     return Math.max(0, years);
   };
 
+  const loadUnifiedAttendanceLeaves = async () => {
+    try {
+      const list = await attendanceService.fetchLeaveRequests();
+      setAttendanceLeaveRequests(Array.isArray(list) ? list : []);
+    } catch {
+      // Guest/offline or non-attendance role fallback: keep current list cleanly
+    }
+  };
+
   useEffect(() => {
     const loadData = () => {
       setProfiles(storageService.getStaffProfiles());
@@ -463,6 +513,7 @@ export const StaffManagementView: React.FC = () => {
       setAllUsers(storageService.getUsers());
     };
     loadData();
+    void loadUnifiedAttendanceLeaves();
     return storageService.subscribe(loadData);
   }, []);
 
@@ -518,14 +569,33 @@ export const StaffManagementView: React.FC = () => {
     [profiles]
   );
 
+  const unifiedLeaveRequests = useMemo<LeaveRequest[]>(() => {
+    const map = new Map<string, LeaveRequest>();
+    // Prefer unified PostgreSQL / Attendance source of truth first
+    for (const attReq of attendanceLeaveRequests) {
+      if (attReq.status === 'Cancelled' || attReq.status === 'Draft') continue;
+      const mapped = mapAttendanceLeaveToCalendarItem(attReq, profiles);
+      map.set(mapped.id, mapped);
+    }
+    // Include any legacy local records not yet migrated
+    for (const lr of leaveRequests) {
+      if (!map.has(lr.id)) {
+        map.set(lr.id, lr);
+      }
+    }
+    return Array.from(map.values()).sort((a, b) =>
+      (b.startDate || '').localeCompare(a.startDate || '')
+    );
+  }, [attendanceLeaveRequests, leaveRequests, profiles]);
+
   const activeLeaveRequests = useMemo(
     () =>
-      leaveRequests.filter(
+      unifiedLeaveRequests.filter(
         req =>
           !inactiveMatchers.ids.has(req.userId) &&
           !inactiveMatchers.names.has((req.userName || '').trim().toLowerCase())
       ),
-    [leaveRequests, inactiveMatchers]
+    [unifiedLeaveRequests, inactiveMatchers]
   );
 
   const leaveStaffOptions = useMemo<ComboboxOption[]>(
@@ -552,6 +622,23 @@ export const StaffManagementView: React.FC = () => {
     [activeProfiles, leaveApplicantId, currentUser.id]
   );
 
+  const modalShiftConflicts = useMemo(() => {
+    if (!showLeaveModal || !leaveStart) return [];
+    const targetId = isStrictLeaveAdmin ? (leaveApplicantId || currentUser.id) : (currentStaffProfile?.userId || currentUser.id);
+    const targetStaff = activeProfiles.find((p) => p.userId === targetId);
+    const targetNorm = normalizeLinkText(targetStaff?.fullName || currentUser.name);
+    const endRange = leaveEnd && leaveEnd >= leaveStart ? leaveEnd : leaveStart;
+    return storageService.getShifts().filter((sh) => {
+      if (sh.date < leaveStart || sh.date > endRange) return false;
+      if (sh.shiftType === 'Nghỉ' || sh.shiftType === 'Nghỉ bù') return false;
+      const shNorm = normalizeLinkText(sh.assignedUserName || sh.userName);
+      return (
+        (targetId && (sh.assignedUserId === targetId || sh.userId === targetId)) ||
+        (targetNorm && shNorm === targetNorm)
+      );
+    });
+  }, [showLeaveModal, leaveStart, leaveEnd, leaveApplicantId, isStrictLeaveAdmin, activeProfiles, currentStaffProfile, currentUser]);
+
   const openCreateLeaveModal = (prefillDate?: string) => {
     const baseDate = prefillDate || getLocalTodayISO();
     if (isStrictLeaveAdmin) {
@@ -567,22 +654,62 @@ export const StaffManagementView: React.FC = () => {
     setShowLeaveModal(true);
   };
 
-  const handleApproveLeave = (id: string, status: 'Đã phê duyệt' | 'Từ chối') => {
+  const handleApproveLeave = async (id: string, status: 'Đã phê duyệt' | 'Từ chối') => {
     if (!canApproveLeave) {
       setLeaveFeedbackMsg('Chỉ Admin hoặc Trưởng / Phó khoa mới có quyền phê duyệt đơn đăng ký nghỉ.');
       setTimeout(() => setLeaveFeedbackMsg(''), 4000);
       return;
     }
-    storageService.updateLeaveStatus(id, status, storageService.getCurrentUser().name);
+
+    const existsInAttendance = attendanceLeaveRequests.some((r) => r.id === id);
+    if (existsInAttendance) {
+      try {
+        const nextStatus = status === 'Đã phê duyệt' ? 'Approved' : 'Rejected';
+        const res = await attendanceService.transitionLeaveRequestStatus(id, nextStatus);
+        setAttendanceLeaveRequests((prev) =>
+          prev.map((r) => (r.id === res.request.id ? res.request : r))
+        );
+        if (status === 'Đã phê duyệt') {
+          const syncedCount = res.syncedCells?.length || 0;
+          const conflictCount = res.skippedConflicts?.length || 0;
+          setLeaveFeedbackMsg(
+            conflictCount > 0
+              ? `Đã duyệt đơn & đồng bộ ${syncedCount} ô công (${conflictCount} ngày đã có ký hiệu khác trên bảng chấm công).`
+              : `Đã duyệt đơn & tự động đồng bộ ${syncedCount} ngày lên Bảng chấm công.`
+          );
+        } else {
+          setLeaveFeedbackMsg('Đã từ chối đơn đăng ký nghỉ.');
+        }
+        setTimeout(() => setLeaveFeedbackMsg(''), 5500);
+      } catch (err: any) {
+        notifyStaffBanner(err?.message || 'Không thể cập nhật trạng thái đơn nghỉ phép.', 'error');
+      }
+    }
+
+    // Keep legacy local store synced if present
+    if (leaveRequests.some((r) => r.id === id)) {
+      storageService.updateLeaveStatus(id, status, storageService.getCurrentUser().name);
+    }
   };
 
-  const handleDeleteLeave = (id: string) => {
-    storageService.deleteLeaveRequest(id);
-    setLeaveFeedbackMsg('Đã xóa đơn đăng ký nghỉ khỏi lịch.');
+  const handleDeleteLeave = async (id: string) => {
+    if (attendanceLeaveRequests.some((r) => r.id === id)) {
+      try {
+        await attendanceService.deleteLeaveRequest(id);
+        setAttendanceLeaveRequests((prev) => prev.filter((r) => r.id !== id));
+      } catch (err: any) {
+        notifyStaffBanner(err?.message || 'Không thể xóa đơn nghỉ trên hệ thống chấm công.', 'error');
+        return;
+      }
+    }
+    if (leaveRequests.some((r) => r.id === id)) {
+      storageService.deleteLeaveRequest(id);
+    }
+    setLeaveFeedbackMsg('Đã xóa đơn đăng ký nghỉ khỏi lịch và hệ thống chấm công.');
     setTimeout(() => setLeaveFeedbackMsg(''), 4000);
   };
 
-  const handleCreateLeaveRequest = (e: React.FormEvent) => {
+  const handleCreateLeaveRequest = async (e: React.FormEvent) => {
     e.preventDefault();
     const currUser = storageService.getCurrentUser();
     const ownProfile = profiles.find(
@@ -595,28 +722,61 @@ export const StaffManagementView: React.FC = () => {
       : ownProfile;
     const normalizedStart = leaveStart || getLocalTodayISO();
     const normalizedEnd = leaveEnd && leaveEnd >= normalizedStart ? leaveEnd : normalizedStart;
-    const totalDays = calculateInclusiveDays(normalizedStart, normalizedEnd);
+    const dateEntries = expandIsoRangeToDateEntries(normalizedStart, normalizedEnd);
+    const totalDays = dateEntries.length || calculateInclusiveDays(normalizedStart, normalizedEnd);
 
-    const newReq: LeaveRequest = {
-      id: `LR-${Date.now()}`,
-      userId: isStrictLeaveAdmin ? (selectedStaff?.userId || currUser.id) : (ownProfile?.userId || currUser.id),
-      userName: isStrictLeaveAdmin ? (selectedStaff?.fullName || currUser.name) : (ownProfile?.fullName || currUser.name),
-      userRole: isStrictLeaveAdmin ? (selectedStaff?.title || currUser.title || 'Nhân viên') : (ownProfile?.title || currUser.title || 'Nhân viên'),
-      leaveType,
-      startDate: normalizedStart,
-      endDate: normalizedEnd,
-      totalDays,
-      reason: leaveReason.trim(),
-      substituteUserName: substituteUser.trim() || undefined,
-      status: 'Chờ duyệt',
-      createdAt: new Date().toLocaleString('vi-VN')
-    };
+    const applicantId = isStrictLeaveAdmin ? (selectedStaff?.userId || currUser.id) : (ownProfile?.userId || currUser.id);
+    const applicantName = isStrictLeaveAdmin ? (selectedStaff?.fullName || currUser.name) : (ownProfile?.fullName || currUser.name);
+    const applicantDept = selectedStaff?.room || selectedStaff?.departmentSection || currUser.department || 'Khoa Cận Lâm Sàng';
+    const subProfile = activeProfiles.find(
+      p => p.fullName.trim().toLowerCase() === substituteUser.trim().toLowerCase()
+    );
+    const mappedCat = mapCalendarLeaveCategoryToAttendance(leaveType);
 
-    storageService.saveLeaveRequest(newReq);
-    setShowLeaveModal(false);
-    setLeaveReason('');
-    setLeaveFeedbackMsg(`Đã đăng ký lịch nghỉ (${totalDays} ngày) cho ${newReq.userName}. Đơn đang chờ Admin hoặc Trưởng / Phó khoa phê duyệt.`);
-    setTimeout(() => setLeaveFeedbackMsg(''), 5000);
+    try {
+      const saved = await attendanceService.saveLeaveRequest({
+        userId: applicantId,
+        userName: applicantName,
+        department: applicantDept,
+        room: selectedStaff?.room,
+        year: Number(normalizedStart.slice(0, 4)) || new Date().getFullYear(),
+        leaveCategory: mappedCat.category,
+        symbolCode: mappedCat.symbolCode,
+        dates: dateEntries,
+        totalDays,
+        reason: leaveReason.trim(),
+        substituteUserId: subProfile?.userId,
+        substituteUserName: substituteUser.trim() || undefined,
+        status: 'Submitted',
+      });
+      setAttendanceLeaveRequests((prev) => [saved, ...prev.filter((r) => r.id !== saved.id)]);
+      setShowLeaveModal(false);
+      setLeaveReason('');
+      setLeaveFeedbackMsg(`Đã đăng ký lịch nghỉ (${totalDays} ngày) cho ${saved.userName} và đồng bộ sang mục Đăng ký nghỉ phép năm.`);
+      setTimeout(() => setLeaveFeedbackMsg(''), 5500);
+    } catch {
+      // Fallback to localStorage only if backend endpoint unreachable
+      const newReq: LeaveRequest = {
+        id: `LR-${Date.now()}`,
+        userId: applicantId,
+        userName: applicantName,
+        userRole: selectedStaff?.title || currUser.title || 'Nhân viên',
+        leaveType,
+        startDate: normalizedStart,
+        endDate: normalizedEnd,
+        totalDays,
+        reason: leaveReason.trim(),
+        substituteUserId: subProfile?.userId,
+        substituteUserName: substituteUser.trim() || undefined,
+        status: 'Chờ duyệt',
+        createdAt: new Date().toLocaleString('vi-VN')
+      };
+      storageService.saveLeaveRequest(newReq);
+      setShowLeaveModal(false);
+      setLeaveReason('');
+      setLeaveFeedbackMsg(`Đã đăng ký lịch nghỉ (${totalDays} ngày) cho ${newReq.userName}. Đơn đang chờ phê duyệt.`);
+      setTimeout(() => setLeaveFeedbackMsg(''), 5000);
+    }
   };
 
   // --- Certificate CRUD Handlers ---
@@ -1443,17 +1603,21 @@ export const StaffManagementView: React.FC = () => {
     notifyStaffBanner(`Đã thêm nhân viên ${newProfile.fullName} thành công!`);
   };
 
-  // --- Delete Staff Profile ---
-  const handleConfirmDeleteStaff = () => {
+  // --- Delete / Archive Staff Profile ---
+  const handleConfirmDeleteStaff = (mode: 'archive' | 'hard') => {
     if (!deleteConfirmStaff) return;
     if (!canManageStaffTarget(actorAccess, 'delete', deleteConfirmStaff, rooms)) {
       notifyStaffBanner('Bạn không có quyền xóa hồ sơ nhân viên này!', 'error');
       setDeleteConfirmStaff(null);
       return;
     }
-    storageService.deleteStaffProfile(deleteConfirmStaff.userId);
-    setProfiles(prev => prev.filter(p => p.userId !== deleteConfirmStaff.userId));
-    notifyStaffBanner(`Đã xóa hồ sơ nhân viên ${deleteConfirmStaff.fullName}.`);
+    storageService.deleteStaffProfile(deleteConfirmStaff.userId, { mode });
+    setProfiles(storageService.getStaffProfiles());
+    notifyStaffBanner(
+      mode === 'archive'
+        ? `Đã chuyển nhân viên ${deleteConfirmStaff.fullName} sang trạng thái "Đã nghỉ việc" và lưu trữ lịch sử.`
+        : `Đã xóa vĩnh viễn hồ sơ nhân viên ${deleteConfirmStaff.fullName} khỏi hệ thống.`
+    );
     setDeleteConfirmStaff(null);
   };
 
@@ -2067,7 +2231,7 @@ export const StaffManagementView: React.FC = () => {
             )}
 
             <LeaveCalendarTab
-              leaveRequests={leaveRequests}
+              leaveRequests={activeLeaveRequests}
               profiles={profiles}
               searchTerm={searchTerm}
               isAdmin={isStrictLeaveAdmin}
@@ -2714,41 +2878,198 @@ export const StaffManagementView: React.FC = () => {
         })()}
 
         {/* Tab 4: Training Courses */}
-        {activeTab === 'training' && (
-          <div className="p-4 space-y-4">
-            <h3 className="text-sm font-bold text-[#263445] dark:text-white">Lịch Đào Tạo Liên Tục CME & Tập Huấn Chất Lượng ISO 15189</h3>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              {trainingCourses.map(course => (
-                <div key={course.id} className="p-4 bg-white dark:bg-slate-900 rounded-xl border border-[#DFE7F0] dark:border-slate-800 shadow-xs space-y-2.5">
-                  <div className="flex items-start justify-between">
-                    <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-[#EAF4FF] dark:bg-blue-950/70 text-[#155A9C] dark:text-blue-300 uppercase border border-[#DFE7F0] dark:border-blue-900">
-                      {course.category}
-                    </span>
-                    <span className="text-xs font-semibold px-2 py-0.5 rounded bg-emerald-100 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300">
-                      {course.status}
-                    </span>
-                  </div>
-                  <h4 className="font-bold text-[#263445] dark:text-white text-sm">{course.title}</h4>
-                  <p className="text-xs text-[#718096] dark:text-slate-300">Giảng viên: <strong className="text-[#263445] dark:text-white">{course.trainer}</strong></p>
-                  <div className="p-3 bg-[#F4F7FB] dark:bg-slate-800/80 rounded-lg border border-[#DFE7F0] dark:border-slate-700 text-xs space-y-1.5">
-                    <div className="flex justify-between">
-                      <span className="text-[#718096] dark:text-slate-500">Địa điểm:</span>
-                      <span className="font-medium text-[#263445] dark:text-slate-200">{course.location}</span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span className="text-[#718096] dark:text-slate-500">Thời gian:</span>
-                      <span className="font-medium text-[#263445] dark:text-slate-200">{course.startDate} đến {course.endDate}</span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span className="text-[#718096]">Số tiết tích lũy:</span>
-                      <span className="font-bold text-[#1976D2]">{course.creditsOrHours}</span>
-                    </div>
-                  </div>
+        {activeTab === 'training' && (() => {
+          const canManageTraining =
+            actorAccess.permissions.canManageCertificates ||
+            actorAccess.permissions.canEditStaff ||
+            isStrictAdminUser(currentUser);
+
+          const openCreateTraining = () => {
+            setEditingTrainingCourse(null);
+            setTrainingForm({
+              title: '',
+              category: 'CME',
+              trainer: currentUser.name || '',
+              location: 'Hội trường BVĐK Sông Thương',
+              startDate: getTodayISODateVN(),
+              endDate: getTodayISODateVN(),
+              creditsOrHours: '8 tiết CME',
+              targetAudience: departments[0]?.name || 'Toàn khoa CLS',
+              status: 'Sắp diễn ra',
+              enrolledUserIds: [],
+            });
+            setShowTrainingModal(true);
+          };
+
+          const openEditTraining = (course: TrainingCourse) => {
+            const matchedIds = new Set<string>(course.enrolledUserIds || []);
+            (course.enrolledUsers || []).forEach((uName) => {
+              const found = activeProfiles.find(
+                (p) => normalizeLinkText(p.fullName) === normalizeLinkText(uName)
+              );
+              if (found) matchedIds.add(found.userId);
+            });
+            setEditingTrainingCourse(course);
+            setTrainingForm({
+              title: course.title,
+              category: course.category,
+              trainer: course.trainer,
+              location: course.location,
+              startDate: course.startDate,
+              endDate: course.endDate,
+              creditsOrHours: course.creditsOrHours,
+              targetAudience: course.targetAudience,
+              status: course.status,
+              enrolledUserIds: Array.from(matchedIds),
+            });
+            setShowTrainingModal(true);
+          };
+
+          const openCompleteCmeModal = (course: TrainingCourse) => {
+            const enrolledIds = new Set<string>(course.enrolledUserIds || []);
+            (course.enrolledUsers || []).forEach((uName) => {
+              const found = activeProfiles.find(
+                (p) => normalizeLinkText(p.fullName) === normalizeLinkText(uName)
+              );
+              if (found) enrolledIds.add(found.userId);
+            });
+            const completedSet = new Set(course.completedUserIds || []);
+            const defaultPending = Array.from(enrolledIds).filter((id) => !completedSet.has(id));
+            setCompletingCourse(course);
+            setSelectedCompleterIds(defaultPending.length > 0 ? defaultPending : Array.from(enrolledIds));
+            setCmeIssueDate(toInputDateFormat(course.endDate) || getTodayISODateVN());
+            setCmeValidYears(5);
+            setCmeCodePrefix(course.category === 'ISO 15189' ? 'ISO' : 'CME');
+          };
+
+          return (
+            <div className="p-4 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-bold text-[#263445] dark:text-white">
+                    Lịch Đào Tạo Liên Tục CME &amp; Tập Huấn Chất Lượng ISO 15189
+                  </h3>
+                  <p className="text-xs text-[#718096] dark:text-slate-400">
+                    Quản lý khóa học, danh sách học viên và tự động cấp chứng chỉ vào hồ sơ nhân sự khi hoàn thành.
+                  </p>
                 </div>
-              ))}
+                {canManageTraining && (
+                  <button
+                    type="button"
+                    onClick={openCreateTraining}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#1976D2] hover:bg-[#155A9C] text-white text-xs font-bold shadow-2xs cursor-pointer"
+                  >
+                    <Plus className="w-4 h-4" />
+                    <span>Tạo Khóa Đào Tạo / Tập Huấn</span>
+                  </button>
+                )}
+              </div>
+
+              {trainingCourses.length === 0 ? (
+                <div className="p-8 text-center rounded-xl border border-dashed border-[#DFE7F0] dark:border-slate-700 text-xs text-[#718096]">
+                  Chưa có khóa đào tạo hoặc tập huấn nào được tạo.
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  {trainingCourses.map(course => {
+                    const enrolledCount = Math.max(
+                      course.enrolledUserIds?.length || 0,
+                      course.enrolledUsers?.length || 0
+                    );
+                    const completedCount = course.completedUserIds?.length || 0;
+                    return (
+                      <div key={course.id} className="p-4 bg-white dark:bg-slate-900 rounded-xl border border-[#DFE7F0] dark:border-slate-800 shadow-xs space-y-3 flex flex-col justify-between">
+                        <div className="space-y-2.5">
+                          <div className="flex items-start justify-between gap-2">
+                            <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-[#EAF4FF] dark:bg-blue-950/70 text-[#155A9C] dark:text-blue-300 uppercase border border-[#DFE7F0] dark:border-blue-900">
+                              {course.category}
+                            </span>
+                            <div className="flex items-center gap-1.5">
+                              <span
+                                className={`text-xs font-semibold px-2 py-0.5 rounded ${
+                                  course.status === 'Đã hoàn thành'
+                                    ? 'bg-emerald-100 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300'
+                                    : course.status === 'Đang diễn ra'
+                                    ? 'bg-sky-100 dark:bg-sky-950/60 text-sky-800 dark:text-sky-300'
+                                    : 'bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300'
+                                }`}
+                              >
+                                {course.status}
+                              </span>
+                              {canManageTraining && (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => openEditTraining(course)}
+                                    className="p-1 rounded hover:bg-[#EAF4FF] text-[#155A9C] cursor-pointer"
+                                    title="Chỉnh sửa khóa học"
+                                  >
+                                    <Edit3 className="w-3.5 h-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      storageService.deleteTrainingCourse(course.id);
+                                      notifyStaffBanner(`Đã xóa khóa đào tạo "${course.title}".`, 'success');
+                                    }}
+                                    className="p-1 rounded hover:bg-rose-50 text-rose-600 cursor-pointer"
+                                    title="Xóa khóa học"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </>
+                              )}
+                            </div>
+                          </div>
+                          <h4 className="font-bold text-[#263445] dark:text-white text-sm">{course.title}</h4>
+                          <p className="text-xs text-[#718096] dark:text-slate-300">
+                            Giảng viên: <strong className="text-[#263445] dark:text-white">{course.trainer}</strong>
+                            {course.targetAudience && (
+                              <span className="ml-2 text-[#155A9C] dark:text-sky-300">· {course.targetAudience}</span>
+                            )}
+                          </p>
+                          <div className="p-3 bg-[#F4F7FB] dark:bg-slate-800/80 rounded-lg border border-[#DFE7F0] dark:border-slate-700 text-xs space-y-1.5">
+                            <div className="flex justify-between gap-2">
+                              <span className="text-[#718096] dark:text-slate-500">Địa điểm:</span>
+                              <span className="font-medium text-[#263445] dark:text-slate-200 text-right">{course.location}</span>
+                            </div>
+                            <div className="flex justify-between gap-2">
+                              <span className="text-[#718096] dark:text-slate-500">Thời gian:</span>
+                              <span className="font-medium text-[#263445] dark:text-slate-200">{course.startDate} đến {course.endDate}</span>
+                            </div>
+                            <div className="flex justify-between gap-2">
+                              <span className="text-[#718096]">Số tiết tích lũy:</span>
+                              <span className="font-bold text-[#1976D2]">{course.creditsOrHours}</span>
+                            </div>
+                            <div className="flex justify-between gap-2">
+                              <span className="text-[#718096]">Học viên tham gia:</span>
+                              <span className="font-semibold text-[#263445] dark:text-slate-200">
+                                {enrolledCount} nhân sự {completedCount > 0 ? `(Đã cấp CME: ${completedCount})` : ''}
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+
+                        {canManageTraining && (
+                          <div className="pt-2 border-t border-[#DFE7F0] dark:border-slate-800 flex items-center justify-end gap-2">
+                            <button
+                              type="button"
+                              onClick={() => openCompleteCmeModal(course)}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer"
+                            >
+                              <GraduationCap className="w-3.5 h-3.5" />
+                              <span>Hoàn thành &amp; Cấp chứng chỉ CME</span>
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
-          </div>
-        )}
+          );
+        })()}
       </div>
 
       {/* MODAL 1: Admin Edit Staff Profile Modal - Khoa học, cân đối, bố cục chuẩn công thái học */}
@@ -5170,6 +5491,14 @@ export const StaffManagementView: React.FC = () => {
                   <span className="text-[#263445] dark:text-slate-300">Tổng thời gian đăng ký:</span>
                   <strong className="text-[#155A9C] dark:text-blue-300 tabular-nums">{computedLeaveDays} ngày</strong>
                 </div>
+                {modalShiftConflicts.length > 0 && (
+                  <div className="flex items-start gap-2 px-3 py-2 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-[11px] text-amber-800 dark:text-amber-300">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-600" />
+                    <span>
+                      Trùng lịch phân ca/trực: <strong>{modalShiftConflicts.map(s => `${s.date} (${s.shiftType})`).join(', ')}</strong>. Hãy chọn người trực thay bên dưới.
+                    </span>
+                  </div>
+                )}
               </div>
 
               <div>
@@ -6274,24 +6603,447 @@ export const StaffManagementView: React.FC = () => {
             </div>
 
             <p className="text-xs text-[#718096]">
-              Bạn có chắc chắn muốn xóa hồ sơ nhân viên này không? Các ca trực và lịch sử công tác liên quan cũng sẽ không còn hiển thị.
+              Bạn có thể chọn <strong>Cho nghỉ việc (Lưu lịch sử)</strong> để giữ lại hồ sơ chấm công, lịch sử công tác, hoặc chọn <strong>Xóa vĩnh viễn</strong> để gỡ bỏ hoàn toàn khỏi hệ thống.
             </p>
 
-            <div className="flex justify-end gap-2 pt-2">
+            <div className="flex flex-wrap justify-end gap-2 pt-2">
               <button
                 type="button"
                 onClick={() => setDeleteConfirmStaff(null)}
-                className="px-4 py-2 bg-[#F4F7FB] dark:bg-slate-800 text-[#263445] dark:text-slate-300 border border-[#DFE7F0] dark:border-slate-700 rounded-lg font-semibold hover:bg-[#DFE7F0]/60 dark:hover:bg-slate-700 transition-all text-xs"
+                className="px-3.5 py-2 bg-[#F4F7FB] dark:bg-slate-800 text-[#263445] dark:text-slate-300 border border-[#DFE7F0] dark:border-slate-700 rounded-lg font-semibold hover:bg-[#DFE7F0]/60 dark:hover:bg-slate-700 transition-all text-xs"
               >
                 Hủy Bỏ
               </button>
               <button
                 type="button"
-                onClick={handleConfirmDeleteStaff}
-                className="px-4 py-2 bg-red-600 hover:bg-red-700 text-white rounded-lg font-semibold transition-all text-xs flex items-center gap-1.5"
+                onClick={() => handleConfirmDeleteStaff('archive')}
+                className="px-3.5 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-lg font-semibold transition-all text-xs flex items-center gap-1.5"
+              >
+                <Archive className="w-4 h-4" />
+                <span>Cho nghỉ việc (Lưu lịch sử)</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleConfirmDeleteStaff('hard')}
+                className="px-3.5 py-2 bg-red-600 hover:bg-red-700 text-white rounded-lg font-semibold transition-all text-xs flex items-center gap-1.5"
               >
                 <Trash2 className="w-4 h-4" />
-                <span>Xác Nhận Xóa</span>
+                <span>Xóa vĩnh viễn</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Modal: Tạo / Chỉnh sửa Khóa Đào Tạo */}
+      {showTrainingModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50 backdrop-blur-xs">
+          <div className="bg-white dark:bg-slate-900 w-full max-w-2xl rounded-xl shadow-xl border border-[#DFE7F0] dark:border-slate-800 overflow-hidden flex flex-col max-h-[90vh]">
+            <div className="px-5 py-3.5 border-b border-[#DFE7F0] dark:border-slate-800 flex items-center justify-between bg-[#F4F7FB] dark:bg-slate-800/40">
+              <h3 className="text-sm font-bold text-[#263445] dark:text-white flex items-center gap-2">
+                <BookOpen className="w-4 h-4 text-[#1976D2]" />
+                {editingTrainingCourse ? 'Chỉnh Sửa Khóa Đào Tạo' : 'Tạo Khóa Đào Tạo / Tập Huấn Mới'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowTrainingModal(false)}
+                className="p-1.5 rounded-lg text-[#718096] hover:bg-white dark:hover:bg-slate-800 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!trainingForm.title.trim()) return;
+                const enrolledNames = trainingForm.enrolledUserIds
+                  .map((uid) => activeProfiles.find((p) => p.userId === uid)?.fullName)
+                  .filter((n): n is string => Boolean(n));
+                const coursePayload: TrainingCourse = {
+                  id: editingTrainingCourse?.id || `TRN-${Date.now()}`,
+                  title: trainingForm.title.trim(),
+                  category: trainingForm.category,
+                  trainer: trainingForm.trainer.trim() || currentUser.name,
+                  location: trainingForm.location.trim(),
+                  startDate: trainingForm.startDate,
+                  endDate: trainingForm.endDate || trainingForm.startDate,
+                  creditsOrHours: trainingForm.creditsOrHours.trim() || '8 tiết CME',
+                  targetAudience: trainingForm.targetAudience.trim() || 'Toàn khoa CLS',
+                  enrolledUsers: enrolledNames,
+                  enrolledUserIds: trainingForm.enrolledUserIds,
+                  completedUserIds: editingTrainingCourse?.completedUserIds || [],
+                  status: trainingForm.status,
+                };
+                storageService.saveTrainingCourse(coursePayload);
+                setShowTrainingModal(false);
+                notifyStaffBanner(
+                  editingTrainingCourse
+                    ? `Đã cập nhật khóa đào tạo "${coursePayload.title}".`
+                    : `Đã tạo khóa đào tạo mới "${coursePayload.title}".`,
+                  'success'
+                );
+              }}
+              className="p-5 overflow-y-auto space-y-3 text-xs"
+            >
+              <div>
+                <label className="block font-semibold text-[#263445] dark:text-slate-300 mb-1">Tên khóa đào tạo / tập huấn *</label>
+                <input
+                  type="text"
+                  required
+                  value={trainingForm.title}
+                  onChange={(e) => setTrainingForm({ ...trainingForm, title: e.target.value })}
+                  placeholder="VD: Tập huấn kiểm chuẩn nội bộ ISO 15189:2022"
+                  className="w-full h-9 px-3 rounded-lg border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-800 text-[#263445] dark:text-white outline-none focus:border-[#1976D2]"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block font-semibold text-[#263445] dark:text-slate-300 mb-1">Phân loại</label>
+                  <select
+                    value={trainingForm.category}
+                    onChange={(e) => setTrainingForm({ ...trainingForm, category: e.target.value as TrainingCourse['category'] })}
+                    className="w-full h-9 px-2.5 rounded-lg border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-800 text-[#263445] dark:text-white"
+                  >
+                    <option value="CME">CME</option>
+                    <option value="ISO 15189">ISO 15189</option>
+                    <option value="An toàn sinh học">An toàn sinh học</option>
+                    <option value="Vận hành thiết bị">Vận hành thiết bị</option>
+                    <option value="Khác">Khác</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-semibold text-[#263445] dark:text-slate-300 mb-1">Số tiết / Tín chỉ</label>
+                  <input
+                    type="text"
+                    value={trainingForm.creditsOrHours}
+                    onChange={(e) => setTrainingForm({ ...trainingForm, creditsOrHours: e.target.value })}
+                    placeholder="8 tiết CME"
+                    className="w-full h-9 px-3 rounded-lg border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-800 text-[#263445] dark:text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-[#263445] dark:text-slate-300 mb-1">Trạng thái</label>
+                  <select
+                    value={trainingForm.status}
+                    onChange={(e) => setTrainingForm({ ...trainingForm, status: e.target.value as TrainingCourse['status'] })}
+                    className="w-full h-9 px-2.5 rounded-lg border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-800 text-[#263445] dark:text-white"
+                  >
+                    <option value="Sắp diễn ra">Sắp diễn ra</option>
+                    <option value="Đang diễn ra">Đang diễn ra</option>
+                    <option value="Đã hoàn thành">Đã hoàn thành</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-semibold text-[#263445] dark:text-slate-300 mb-1">Giảng viên / Đơn vị tổ chức</label>
+                  <input
+                    type="text"
+                    value={trainingForm.trainer}
+                    onChange={(e) => setTrainingForm({ ...trainingForm, trainer: e.target.value })}
+                    className="w-full h-9 px-3 rounded-lg border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-800 text-[#263445] dark:text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-[#263445] dark:text-slate-300 mb-1">Đối tượng / Bộ phận tham dự</label>
+                  <input
+                    type="text"
+                    list="training-dept-list"
+                    value={trainingForm.targetAudience}
+                    onChange={(e) => setTrainingForm({ ...trainingForm, targetAudience: e.target.value })}
+                    className="w-full h-9 px-3 rounded-lg border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-800 text-[#263445] dark:text-white"
+                  />
+                  <datalist id="training-dept-list">
+                    <option value="Toàn khoa CLS" />
+                    {departments.map((d) => (
+                      <option key={d.id} value={d.name} />
+                    ))}
+                  </datalist>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block font-semibold text-[#263445] dark:text-slate-300 mb-1">Địa điểm</label>
+                  <input
+                    type="text"
+                    value={trainingForm.location}
+                    onChange={(e) => setTrainingForm({ ...trainingForm, location: e.target.value })}
+                    className="w-full h-9 px-3 rounded-lg border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-800 text-[#263445] dark:text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-[#263445] dark:text-slate-300 mb-1">Từ ngày</label>
+                  <input
+                    type="date"
+                    value={trainingForm.startDate}
+                    onChange={(e) => setTrainingForm({ ...trainingForm, startDate: e.target.value })}
+                    className="w-full h-9 px-3 rounded-lg border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-800 text-[#263445] dark:text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-[#263445] dark:text-slate-300 mb-1">Đến ngày</label>
+                  <input
+                    type="date"
+                    value={trainingForm.endDate}
+                    onChange={(e) => setTrainingForm({ ...trainingForm, endDate: e.target.value })}
+                    className="w-full h-9 px-3 rounded-lg border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-800 text-[#263445] dark:text-white"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="font-semibold text-[#263445] dark:text-slate-300">
+                    Danh sách nhân sự tham gia ({trainingForm.enrolledUserIds.length} đã chọn)
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setTrainingForm((prev) => ({
+                        ...prev,
+                        enrolledUserIds:
+                          prev.enrolledUserIds.length === activeProfiles.length
+                            ? []
+                            : activeProfiles.map((p) => p.userId),
+                      }))
+                    }
+                    className="text-[11px] font-semibold text-[#1976D2] hover:underline cursor-pointer"
+                  >
+                    {trainingForm.enrolledUserIds.length === activeProfiles.length ? 'Bỏ chọn tất cả' : 'Chọn toàn khoa'}
+                  </button>
+                </div>
+                <div className="max-h-40 overflow-y-auto border border-[#DFE7F0] dark:border-slate-700 rounded-lg p-2 grid grid-cols-1 sm:grid-cols-2 gap-1.5 bg-[#F4F7FB] dark:bg-slate-800/40">
+                  {activeProfiles.map((p) => {
+                    const checked = trainingForm.enrolledUserIds.includes(p.userId);
+                    return (
+                      <label key={p.userId} className="flex items-center gap-2 px-2 py-1 rounded hover:bg-white dark:hover:bg-slate-800 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={(e) =>
+                            setTrainingForm((prev) => ({
+                              ...prev,
+                              enrolledUserIds: e.target.checked
+                                ? [...prev.enrolledUserIds, p.userId]
+                                : prev.enrolledUserIds.filter((id) => id !== p.userId),
+                            }))
+                          }
+                        />
+                        <span className="truncate font-medium text-[#263445] dark:text-slate-200">{p.fullName}</span>
+                        <span className="text-[10px] text-[#718096] ml-auto shrink-0">{p.title}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="pt-3 border-t border-[#DFE7F0] dark:border-slate-800 flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowTrainingModal(false)}
+                  className="px-4 py-2 rounded-lg border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-semibold cursor-pointer"
+                >
+                  Hủy
+                </button>
+                <button
+                  type="submit"
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#1976D2] hover:bg-[#155A9C] text-white text-xs font-bold cursor-pointer"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  <span>{editingTrainingCourse ? 'Lưu Thay Đổi' : 'Lưu Khóa Đào Tạo'}</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Hoàn thành & Cấp chứng chỉ CME vào Hồ sơ nhân sự */}
+      {completingCourse && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50 backdrop-blur-xs">
+          <div className="bg-white dark:bg-slate-900 w-full max-w-xl rounded-xl shadow-xl border border-[#DFE7F0] dark:border-slate-800 overflow-hidden flex flex-col max-h-[88vh]">
+            <div className="px-5 py-3.5 border-b border-[#DFE7F0] dark:border-slate-800 flex items-center justify-between bg-emerald-50 dark:bg-emerald-950/30">
+              <div>
+                <h3 className="text-sm font-bold text-emerald-900 dark:text-emerald-200 flex items-center gap-1.5">
+                  <GraduationCap className="w-4 h-4 text-emerald-600" />
+                  Hoàn Thành &amp; Cấp Chứng Chỉ CME
+                </h3>
+                <p className="text-xs text-emerald-700 dark:text-emerald-300 mt-0.5 truncate">
+                  Khóa: {completingCourse.title} ({completingCourse.creditsOrHours})
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setCompletingCourse(null)}
+                className="p-1.5 rounded-lg text-emerald-700 hover:bg-white/70 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 overflow-y-auto space-y-3 text-xs">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                <div>
+                  <label className="block font-semibold text-[#263445] dark:text-slate-300 mb-1">Ngày cấp chứng chỉ</label>
+                  <input
+                    type="date"
+                    value={cmeIssueDate}
+                    onChange={(e) => setCmeIssueDate(e.target.value)}
+                    className="w-full h-9 px-2.5 rounded-lg border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-800 text-[#263445] dark:text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-[#263445] dark:text-slate-300 mb-1">Hiệu lực (năm)</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={20}
+                    value={cmeValidYears}
+                    onChange={(e) => setCmeValidYears(Math.max(1, Number(e.target.value) || 5))}
+                    className="w-full h-9 px-2.5 rounded-lg border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-800 text-[#263445] dark:text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-[#263445] dark:text-slate-300 mb-1">Tiền tố mã số</label>
+                  <input
+                    type="text"
+                    value={cmeCodePrefix}
+                    onChange={(e) => setCmeCodePrefix(e.target.value.toUpperCase())}
+                    className="w-full h-9 px-2.5 rounded-lg border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-800 text-[#263445] dark:text-white font-mono"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="font-semibold text-[#263445] dark:text-slate-300">
+                    Chọn nhân sự hoàn thành ({selectedCompleterIds.length} được chọn)
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setSelectedCompleterIds((prev) =>
+                        prev.length === activeProfiles.length ? [] : activeProfiles.map((p) => p.userId)
+                      )
+                    }
+                    className="text-[11px] font-semibold text-[#1976D2] hover:underline cursor-pointer"
+                  >
+                    {selectedCompleterIds.length === activeProfiles.length ? 'Bỏ chọn tất cả' : 'Chọn toàn khoa'}
+                  </button>
+                </div>
+                <div className="max-h-56 overflow-y-auto border border-[#DFE7F0] dark:border-slate-700 rounded-lg p-2 space-y-1 bg-[#F4F7FB] dark:bg-slate-800/40">
+                  {activeProfiles.map((p) => {
+                    const checked = selectedCompleterIds.includes(p.userId);
+                    const alreadyDone = (completingCourse.completedUserIds || []).includes(p.userId);
+                    return (
+                      <label key={p.userId} className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded hover:bg-white dark:hover:bg-slate-800 cursor-pointer">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) =>
+                              setSelectedCompleterIds((prev) =>
+                                e.target.checked
+                                  ? [...prev, p.userId]
+                                  : prev.filter((id) => id !== p.userId)
+                              )
+                            }
+                          />
+                          <span className="font-semibold text-[#263445] dark:text-slate-200 truncate">{p.fullName}</span>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {alreadyDone && (
+                            <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-bold">
+                              Đã cấp
+                            </span>
+                          )}
+                          <span className="text-[11px] text-[#718096]">{p.title}</span>
+                        </div>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+
+            <div className="px-5 py-3 bg-[#F4F7FB] dark:bg-slate-800/40 border-t border-[#DFE7F0] dark:border-slate-800 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setCompletingCourse(null)}
+                className="px-4 py-2 rounded-lg border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-semibold cursor-pointer"
+              >
+                Hủy
+              </button>
+              <button
+                type="button"
+                disabled={selectedCompleterIds.length === 0}
+                onClick={() => {
+                  const issueBase = cmeIssueDate || getTodayISODateVN();
+                  const [iy, im, id] = issueBase.split('-').map(Number);
+                  const expiryIso =
+                    Number.isFinite(iy) && Number.isFinite(im) && Number.isFinite(id)
+                      ? `${iy + cmeValidYears}-${String(im).padStart(2, '0')}-${String(id).padStart(2, '0')}`
+                      : issueBase;
+
+                  let issuedCount = 0;
+                  selectedCompleterIds.forEach((uid, idx) => {
+                    const st = profiles.find((p) => p.userId === uid);
+                    if (!st) return;
+                    const certNameTarget = `${completingCourse.title} (${completingCourse.creditsOrHours})`;
+                    const alreadyHas = (st.certificates || []).some(
+                      (c) => normalizeLinkText(c.name) === normalizeLinkText(certNameTarget)
+                    );
+                    if (alreadyHas) return;
+                    const newCert: MedicalCertificate = {
+                      id: `CERT-CME-${Date.now()}-${idx}`,
+                      name: certNameTarget,
+                      code: `${cmeCodePrefix || 'CME'}-${new Date().getFullYear()}-${uid.slice(-4)}-${idx + 1}`,
+                      issuedBy: completingCourse.trainer || 'BVĐK Sông Thương',
+                      issuedDate: issueBase,
+                      expiryDate: expiryIso,
+                      status: 'Còn hiệu lực',
+                    };
+                    storageService.saveStaffProfile({
+                      ...st,
+                      certificates: [newCert, ...(st.certificates || [])],
+                    });
+                    issuedCount += 1;
+                  });
+
+                  const mergedCompleted = Array.from(
+                    new Set([...(completingCourse.completedUserIds || []), ...selectedCompleterIds])
+                  );
+                  const enrolledNames = Array.from(
+                    new Set([
+                      ...(completingCourse.enrolledUsers || []),
+                      ...selectedCompleterIds
+                        .map((id) => profiles.find((p) => p.userId === id)?.fullName)
+                        .filter((n): n is string => Boolean(n)),
+                    ])
+                  );
+                  const enrolledIds = Array.from(
+                    new Set([...(completingCourse.enrolledUserIds || []), ...selectedCompleterIds])
+                  );
+                  storageService.saveTrainingCourse({
+                    ...completingCourse,
+                    status: 'Đã hoàn thành',
+                    completedUserIds: mergedCompleted,
+                    enrolledUsers: enrolledNames,
+                    enrolledUserIds: enrolledIds,
+                  });
+
+                  setCompletingCourse(null);
+                  notifyStaffBanner(
+                    `Đã hoàn thành khóa học và cấp ${issuedCount} chứng chỉ CME vào tab Chứng chỉ & Hồ sơ nhân sự.`,
+                    'success'
+                  );
+                }}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
+              >
+                <Check className="w-3.5 h-3.5" />
+                <span>Xác nhận cấp chứng chỉ ({selectedCompleterIds.length})</span>
               </button>
             </div>
           </div>

@@ -102,6 +102,7 @@ interface RosterCellCoord {
 
 interface PendingRosterCellChange {
   employeeName: string;
+  department?: string;
   day: string;
   prevCode: string;
   nextCode: string;
@@ -109,8 +110,15 @@ interface PendingRosterCellChange {
 
 interface PendingRosterNoteChange {
   employeeName: string;
+  department?: string;
   prevNote: string;
   nextNote: string;
+}
+
+function makeRosterEmpKey(employeeName: string, department?: string): string {
+  const normDept = normalizeClsMatchName(department || '');
+  const normName = normalizeClsMatchName(employeeName);
+  return normDept ? `${normDept}::${normName}` : normName;
 }
 
 const MONTH_OPTIONS = Array.from({ length: 12 }, (_, idx) => ({
@@ -206,6 +214,7 @@ export const WeeklyRosterView: React.FC<WeeklyRosterViewProps> = ({ onShowToast 
   const gridContainerRef = useRef<HTMLDivElement>(null);
   const autoSaveTimerRef = useRef<number | null>(null);
   const skipNoteBlurRef = useRef<boolean>(false);
+  const dragStartPointRef = useRef<{ x: number; y: number } | null>(null);
 
   const activeSheetName = useMemo(
     () => formatWeeklyRosterSheetName(selectedYear, selectedMonth),
@@ -287,9 +296,16 @@ export const WeeklyRosterView: React.FC<WeeklyRosterViewProps> = ({ onShowToast 
   }, []);
 
   useEffect(() => {
-    const onMouseUp = () => setIsDraggingSelection(false);
-    window.addEventListener('mouseup', onMouseUp);
-    return () => window.removeEventListener('mouseup', onMouseUp);
+    const stopDrag = () => {
+      setIsDraggingSelection(false);
+      dragStartPointRef.current = null;
+    };
+    window.addEventListener('mouseup', stopDrag);
+    window.addEventListener('blur', stopDrag);
+    return () => {
+      window.removeEventListener('mouseup', stopDrag);
+      window.removeEventListener('blur', stopDrag);
+    };
   }, []);
 
   // Reset selection when switching view mode or week
@@ -328,12 +344,14 @@ export const WeeklyRosterView: React.FC<WeeklyRosterViewProps> = ({ onShowToast 
     return () => document.removeEventListener('mousedown', handleOutside);
   }, [isExportMenuOpen]);
 
-  // Merge server sheet data with pending inline drafts
+  // Merge server sheet data with pending inline drafts (keyed by department::name to prevent duplicates colliding)
   const serverEmployeeMap = useMemo(() => {
     const map = new Map<string, WeeklyRosterEmployeeRow>();
     if (!sheetData) return map;
     for (const emp of sheetData.employees) {
-      map.set(normalizeClsMatchName(emp.fullName), emp);
+      map.set(makeRosterEmpKey(emp.fullName, emp.department), emp);
+      const nameOnly = normalizeClsMatchName(emp.fullName);
+      if (!map.has(nameOnly)) map.set(nameOnly, emp);
     }
     return map;
   }, [sheetData]);
@@ -348,14 +366,14 @@ export const WeeklyRosterView: React.FC<WeeklyRosterViewProps> = ({ onShowToast 
 
     const editsByEmpKey = new Map<string, PendingRosterCellChange[]>();
     for (const item of draftEntries) {
-      const empKey = normalizeClsMatchName(item.employeeName);
+      const empKey = makeRosterEmpKey(item.employeeName, item.department);
       const bucket = editsByEmpKey.get(empKey);
       if (bucket) bucket.push(item);
       else editsByEmpKey.set(empKey, [item]);
     }
 
     return sheetData.employees.map((emp) => {
-      const empKey = normalizeClsMatchName(emp.fullName);
+      const empKey = makeRosterEmpKey(emp.fullName, emp.department);
       const cellEdits = editsByEmpKey.get(empKey);
       const noteDraft = draftNotes[empKey];
       if (!cellEdits && !noteDraft) return emp;
@@ -609,21 +627,21 @@ export const WeeklyRosterView: React.FC<WeeklyRosterViewProps> = ({ onShowToast 
 
     const grouped = new Map<
       string,
-      { employeeName: string; updates: Array<{ day: string; code: string }>; note?: string }
+      { employeeName: string; department?: string; updates: Array<{ day: string; code: string }>; note?: string }
     >();
 
     for (const c of cellEntries) {
-      const empKey = normalizeClsMatchName(c.employeeName);
+      const empKey = makeRosterEmpKey(c.employeeName, c.department);
       let entry = grouped.get(empKey);
       if (!entry) {
-        entry = { employeeName: c.employeeName, updates: [] };
+        entry = { employeeName: c.employeeName, department: c.department, updates: [] };
         grouped.set(empKey, entry);
       }
       entry.updates.push({ day: c.day, code: c.nextCode });
     }
 
     for (const n of noteEntries) {
-      const empKey = normalizeClsMatchName(n.employeeName);
+      const empKey = makeRosterEmpKey(n.employeeName, n.department);
       let entry = grouped.get(empKey);
       if (!entry) {
         // Backend validateSubmitPayload requires at least 1 day update; keep day '01' existing code
@@ -632,6 +650,7 @@ export const WeeklyRosterView: React.FC<WeeklyRosterViewProps> = ({ onShowToast 
         const fallbackCode = normalizeRosterShiftCode(existingEmp?.days[fallbackDay] || '');
         entry = {
           employeeName: n.employeeName,
+          department: n.department,
           updates: [{ day: fallbackDay, code: fallbackCode }],
         };
         grouped.set(empKey, entry);
@@ -642,6 +661,7 @@ export const WeeklyRosterView: React.FC<WeeklyRosterViewProps> = ({ onShowToast 
     const payloads: WeeklyRosterSubmitPayload[] = Array.from(grouped.values()).map((g) => ({
       sheetName: activeSheetName,
       employeeName: g.employeeName,
+      ...(g.department ? { department: g.department } : {}),
       updates: g.updates,
       ...(g.note !== undefined ? { note: g.note } : {}),
     }));
@@ -687,14 +707,14 @@ export const WeeklyRosterView: React.FC<WeeklyRosterViewProps> = ({ onShowToast 
 
   // Stage cell changes into draft state + undo stack
   const stageCellChanges = useCallback(
-    (batch: Array<{ employeeName: string; day: string; nextCode: string }>) => {
+    (batch: Array<{ employeeName: string; department?: string; day: string; nextCode: string }>) => {
       if (batch.length === 0) return;
       const undoEntries: PendingRosterCellChange[] = [];
 
       setDraftEdits((prev) => {
         const next = { ...prev };
         for (const item of batch) {
-          const empKey = normalizeClsMatchName(item.employeeName);
+          const empKey = makeRosterEmpKey(item.employeeName, item.department);
           const cellKey = `${empKey}::${item.day}`;
           const serverCode = normalizeRosterShiftCode(
             serverEmployeeMap.get(empKey)?.days[item.day] || ''
@@ -705,6 +725,7 @@ export const WeeklyRosterView: React.FC<WeeklyRosterViewProps> = ({ onShowToast 
 
           undoEntries.push({
             employeeName: item.employeeName,
+            department: item.department,
             day: item.day,
             prevCode: currentVal,
             nextCode: normNext,
@@ -715,6 +736,7 @@ export const WeeklyRosterView: React.FC<WeeklyRosterViewProps> = ({ onShowToast 
           } else {
             next[cellKey] = {
               employeeName: item.employeeName,
+              department: item.department,
               day: item.day,
               prevCode: serverCode,
               nextCode: normNext,
@@ -742,7 +764,7 @@ export const WeeklyRosterView: React.FC<WeeklyRosterViewProps> = ({ onShowToast 
     setDraftEdits((prev) => {
       const next = { ...prev };
       for (const item of lastBatch) {
-        const empKey = normalizeClsMatchName(item.employeeName);
+        const empKey = makeRosterEmpKey(item.employeeName, item.department);
         const cellKey = `${empKey}::${item.day}`;
         const serverCode = normalizeRosterShiftCode(
           serverEmployeeMap.get(empKey)?.days[item.day] || ''
@@ -752,6 +774,7 @@ export const WeeklyRosterView: React.FC<WeeklyRosterViewProps> = ({ onShowToast 
         } else {
           next[cellKey] = {
             employeeName: item.employeeName,
+            department: item.department,
             day: item.day,
             prevCode: serverCode,
             nextCode: item.prevCode,
@@ -772,7 +795,7 @@ export const WeeklyRosterView: React.FC<WeeklyRosterViewProps> = ({ onShowToast 
     setDraftEdits((prev) => {
       const next = { ...prev };
       for (const item of nextBatch) {
-        const empKey = normalizeClsMatchName(item.employeeName);
+        const empKey = makeRosterEmpKey(item.employeeName, item.department);
         const cellKey = `${empKey}::${item.day}`;
         const serverCode = normalizeRosterShiftCode(
           serverEmployeeMap.get(empKey)?.days[item.day] || ''
@@ -782,6 +805,7 @@ export const WeeklyRosterView: React.FC<WeeklyRosterViewProps> = ({ onShowToast 
         } else {
           next[cellKey] = {
             employeeName: item.employeeName,
+            department: item.department,
             day: item.day,
             prevCode: serverCode,
             nextCode: item.nextCode,
@@ -813,6 +837,7 @@ export const WeeklyRosterView: React.FC<WeeklyRosterViewProps> = ({ onShowToast 
       stageCellChanges([
         {
           employeeName: emp.fullName,
+          department: emp.department,
           day: dayCol.day,
           nextCode: resolved.code,
         },
@@ -825,7 +850,7 @@ export const WeeklyRosterView: React.FC<WeeklyRosterViewProps> = ({ onShowToast 
     (emp: WeeklyRosterEmployeeRow, rawText: string) => {
       setEditingNoteEmpKey(null);
       const cleaned = rawText.replace(/[\u0000-\u001F\u007F]/g, '').trim().slice(0, 500);
-      const empKey = normalizeClsMatchName(emp.fullName);
+      const empKey = makeRosterEmpKey(emp.fullName, emp.department);
       const serverNote = (serverEmployeeMap.get(empKey)?.note || '').trim();
       if (cleaned === (emp.note || '').trim()) return;
 
@@ -836,6 +861,7 @@ export const WeeklyRosterView: React.FC<WeeklyRosterViewProps> = ({ onShowToast 
         } else {
           next[empKey] = {
             employeeName: emp.fullName,
+            department: emp.department,
             prevNote: serverNote,
             nextNote: cleaned,
           };
@@ -853,7 +879,7 @@ export const WeeklyRosterView: React.FC<WeeklyRosterViewProps> = ({ onShowToast 
         onShowToast?.('Chưa chọn ô', 'Hãy nhấp chọn ít nhất một ô ngày trên bảng.', 'info');
         return;
       }
-      const batch: Array<{ employeeName: string; day: string; nextCode: string }> = [];
+      const batch: Array<{ employeeName: string; department?: string; day: string; nextCode: string }> = [];
       for (let r = selectedBounds.minRow; r <= selectedBounds.maxRow; r++) {
         const emp = filteredEmployees[r];
         if (!emp) continue;
@@ -862,6 +888,7 @@ export const WeeklyRosterView: React.FC<WeeklyRosterViewProps> = ({ onShowToast 
           if (!dayCol) continue;
           batch.push({
             employeeName: emp.fullName,
+            department: emp.department,
             day: dayCol.day,
             nextCode: code,
           });
@@ -911,7 +938,7 @@ export const WeeklyRosterView: React.FC<WeeklyRosterViewProps> = ({ onShowToast 
 
       const startRow = selectedBounds ? selectedBounds.minRow : 0;
       const startCol = selectedBounds ? selectedBounds.minCol : 0;
-      const batch: Array<{ employeeName: string; day: string; nextCode: string }> = [];
+      const batch: Array<{ employeeName: string; department?: string; day: string; nextCode: string }> = [];
       const invalidCodes = new Set<string>();
 
       for (let rOff = 0; rOff < matrix.length; rOff++) {
@@ -930,6 +957,7 @@ export const WeeklyRosterView: React.FC<WeeklyRosterViewProps> = ({ onShowToast 
           }
           batch.push({
             employeeName: emp.fullName,
+            department: emp.department,
             day: dayCol.day,
             nextCode: resolved.code,
           });
@@ -1110,7 +1138,7 @@ export const WeeklyRosterView: React.FC<WeeklyRosterViewProps> = ({ onShowToast 
         if (Object.keys(prev).length === 0) return prev;
         const filledKeys = new Set<string>();
         for (const p of payloads) {
-          const empKey = normalizeClsMatchName(p.employeeName);
+          const empKey = makeRosterEmpKey(p.employeeName, p.department);
           for (const u of p.updates) filledKeys.add(`${empKey}::${u.day}`);
         }
         const next = { ...prev };
@@ -1220,12 +1248,12 @@ export const WeeklyRosterView: React.FC<WeeklyRosterViewProps> = ({ onShowToast 
         items: payloads,
       });
 
-      const syncedEmpKeys = new Set(payloads.map((p) => normalizeClsMatchName(p.employeeName)));
+      const syncedEmpKeys = new Set(payloads.map((p) => makeRosterEmpKey(p.employeeName, p.department)));
       setDraftEdits((prev) => {
         if (Object.keys(prev).length === 0) return prev;
         const next: Record<string, PendingRosterCellChange> = {};
         for (const [k, item] of Object.entries(prev) as Array<[string, PendingRosterCellChange]>) {
-          if (!syncedEmpKeys.has(normalizeClsMatchName(item.employeeName))) {
+          if (!syncedEmpKeys.has(makeRosterEmpKey(item.employeeName, item.department))) {
             next[k] = item;
           }
         }
@@ -1235,7 +1263,7 @@ export const WeeklyRosterView: React.FC<WeeklyRosterViewProps> = ({ onShowToast 
         if (Object.keys(prev).length === 0) return prev;
         const next: Record<string, PendingRosterNoteChange> = {};
         for (const [k, item] of Object.entries(prev) as Array<[string, PendingRosterNoteChange]>) {
-          if (!syncedEmpKeys.has(normalizeClsMatchName(item.employeeName))) {
+          if (!syncedEmpKeys.has(makeRosterEmpKey(item.employeeName, item.department))) {
             next[k] = item;
           }
         }
@@ -2205,41 +2233,48 @@ export const WeeklyRosterView: React.FC<WeeklyRosterViewProps> = ({ onShowToast 
                   </div>
                 </div>
 
-                {/* Active Cell Helper & Quick-Stamp Bar */}
-                {anchorCell && (
-                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-[#DFE7F0] dark:border-slate-700/70 text-[11px]">
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <span className="font-semibold text-[#155A9C] dark:text-sky-300 shrink-0">
-                        Ô:
+                {/* Active Cell Helper & Quick-Stamp Bar (always reserved to avoid layout shift on click) */}
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-[#DFE7F0] dark:border-slate-700/70 text-[11px]">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <span className="font-semibold text-[#155A9C] dark:text-sky-300 shrink-0">
+                      Ô:
+                    </span>
+                    {anchorCell ? (
+                      <>
+                        <span className="font-medium text-slate-800 dark:text-slate-200 truncate">
+                          {selectedCoordLabel}
+                        </span>
+                        {selectedBounds &&
+                          (selectedBounds.maxRow > selectedBounds.minRow ||
+                            selectedBounds.maxCol > selectedBounds.minCol) && (
+                            <span className="font-mono text-slate-500 tabular-nums">
+                              ({selectedBounds.maxRow - selectedBounds.minRow + 1}×
+                              {selectedBounds.maxCol - selectedBounds.minCol + 1})
+                            </span>
+                          )}
+                      </>
+                    ) : (
+                      <span className="text-[#718096] dark:text-slate-400 truncate">
+                        Nhấp chọn một ô ngày trên bảng để sửa hoặc ghi nhanh ký hiệu...
                       </span>
-                      <span className="font-medium text-slate-800 dark:text-slate-200 truncate">
-                        {selectedCoordLabel}
-                      </span>
-                      {selectedBounds &&
-                        (selectedBounds.maxRow > selectedBounds.minRow ||
-                          selectedBounds.maxCol > selectedBounds.minCol) && (
-                          <span className="font-mono text-slate-500 tabular-nums">
-                            ({selectedBounds.maxRow - selectedBounds.minRow + 1}×
-                            {selectedBounds.maxCol - selectedBounds.minCol + 1})
-                          </span>
-                        )}
-                    </div>
-
-                    <div className="flex items-center gap-1 flex-wrap">
-                      <span className="text-[#718096] dark:text-slate-400 mr-0.5">Ghi nhanh:</span>
-                      {QUICK_MARK_CODES.map((code) => (
-                        <button
-                          key={code}
-                          type="button"
-                          onClick={() => handleStampCodeOnSelection(code)}
-                          className="px-1.5 py-0.5 rounded border border-[#DFE7F0] dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-[#1976D2] hover:text-white hover:border-[#1976D2] font-mono font-semibold text-[10px] cursor-pointer transition-colors"
-                        >
-                          {code}
-                        </button>
-                      ))}
-                    </div>
+                    )}
                   </div>
-                )}
+
+                  <div className="flex items-center gap-1 flex-wrap">
+                    <span className="text-[#718096] dark:text-slate-400 mr-0.5">Ghi nhanh:</span>
+                    {QUICK_MARK_CODES.map((code) => (
+                      <button
+                        key={code}
+                        type="button"
+                        disabled={!anchorCell}
+                        onClick={() => handleStampCodeOnSelection(code)}
+                        className="px-1.5 py-0.5 rounded border border-[#DFE7F0] dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-[#1976D2] hover:text-white hover:border-[#1976D2] font-mono font-semibold text-[10px] cursor-pointer disabled:opacity-45 disabled:pointer-events-none transition-colors"
+                      >
+                        {code}
+                      </button>
+                    ))}
+                  </div>
+                </div>
               </div>
 
               {/* WEEKLY ROSTER VIEW */}
@@ -2307,9 +2342,9 @@ export const WeeklyRosterView: React.FC<WeeklyRosterViewProps> = ({ onShowToast 
                             </tr>
                           ) : (
                             filteredEmployees.map((emp, rowIdx) => {
-                              const empKey = normalizeClsMatchName(emp.fullName);
+                              const empKey = makeRosterEmpKey(emp.fullName, emp.department);
                               const empLeaveMeta = isClsDepartment(emp.department)
-                                ? clsLeaveCountByEmployeeKey.get(empKey)
+                                ? clsLeaveCountByEmployeeKey.get(normalizeClsMatchName(emp.fullName))
                                 : undefined;
                               const isEditingNote = editingNoteEmpKey === empKey;
 
@@ -2415,20 +2450,40 @@ export const WeeklyRosterView: React.FC<WeeklyRosterViewProps> = ({ onShowToast 
                                       <td
                                         key={dayStr}
                                         onMouseDown={(e) => {
-                                          if (isEditing || colIdx < 0) return;
+                                          if (e.button !== 0 || isEditing || colIdx < 0) return;
                                           if (e.shiftKey && anchorCell) {
                                             setFocusCell({ rowIdx, colIdx });
+                                            dragStartPointRef.current = null;
+                                            setIsDraggingSelection(false);
                                           } else {
+                                            dragStartPointRef.current = {
+                                              x: e.clientX,
+                                              y: e.clientY,
+                                            };
                                             setAnchorCell({ rowIdx, colIdx });
                                             setFocusCell({ rowIdx, colIdx });
                                             setIsDraggingSelection(true);
                                           }
-                                          gridContainerRef.current?.focus();
+                                          gridContainerRef.current?.focus({ preventScroll: true });
                                         }}
-                                        onMouseEnter={() => {
-                                          if (isDraggingSelection && colIdx >= 0) {
-                                            setFocusCell({ rowIdx, colIdx });
+                                        onMouseEnter={(e) => {
+                                          if (!isDraggingSelection || colIdx < 0) return;
+                                          if ((e.buttons & 1) !== 1) {
+                                            setIsDraggingSelection(false);
+                                            dragStartPointRef.current = null;
+                                            return;
                                           }
+                                          const startPt = dragStartPointRef.current;
+                                          if (
+                                            startPt &&
+                                            Math.hypot(
+                                              e.clientX - startPt.x,
+                                              e.clientY - startPt.y
+                                            ) < 4
+                                          ) {
+                                            return;
+                                          }
+                                          setFocusCell({ rowIdx, colIdx });
                                         }}
                                         onDoubleClick={() => {
                                           if (colIdx < 0) return;
@@ -2476,7 +2531,7 @@ export const WeeklyRosterView: React.FC<WeeklyRosterViewProps> = ({ onShowToast 
                                                 );
                                                 setAnchorCell({ rowIdx: nextR, colIdx });
                                                 setFocusCell({ rowIdx: nextR, colIdx });
-                                                gridContainerRef.current?.focus();
+                                                gridContainerRef.current?.focus({ preventScroll: true });
                                               } else if (e.key === 'Tab') {
                                                 e.preventDefault();
                                                 e.stopPropagation();
@@ -2487,12 +2542,12 @@ export const WeeklyRosterView: React.FC<WeeklyRosterViewProps> = ({ onShowToast 
                                                 );
                                                 setAnchorCell({ rowIdx, colIdx: nextC });
                                                 setFocusCell({ rowIdx, colIdx: nextC });
-                                                gridContainerRef.current?.focus();
+                                                gridContainerRef.current?.focus({ preventScroll: true });
                                               } else if (e.key === 'Escape') {
                                                 e.preventDefault();
                                                 e.stopPropagation();
                                                 setEditingCell(null);
-                                                gridContainerRef.current?.focus();
+                                                gridContainerRef.current?.focus({ preventScroll: true });
                                               }
                                             }}
                                             className="w-full h-8 px-0.5 text-center font-mono text-[11px] font-bold bg-white dark:bg-slate-900 text-[#0F355B] dark:text-white focus:outline-none"
@@ -2775,7 +2830,7 @@ export const WeeklyRosterView: React.FC<WeeklyRosterViewProps> = ({ onShowToast 
                           </tr>
                         ) : (
                           filteredEmployees.map((emp, rowIdx) => {
-                            const empKey = normalizeClsMatchName(emp.fullName);
+                            const empKey = makeRosterEmpKey(emp.fullName, emp.department);
                             const isCls = isClsDepartment(emp.department);
                             const isEditingNote = editingNoteEmpKey === empKey;
 
@@ -2832,20 +2887,40 @@ export const WeeklyRosterView: React.FC<WeeklyRosterViewProps> = ({ onShowToast 
                                     <td
                                       key={dayCol.day}
                                       onMouseDown={(e) => {
-                                        if (isEditing) return;
+                                        if (e.button !== 0 || isEditing) return;
                                         if (e.shiftKey && anchorCell) {
                                           setFocusCell({ rowIdx, colIdx });
+                                          dragStartPointRef.current = null;
+                                          setIsDraggingSelection(false);
                                         } else {
+                                          dragStartPointRef.current = {
+                                            x: e.clientX,
+                                            y: e.clientY,
+                                          };
                                           setAnchorCell({ rowIdx, colIdx });
                                           setFocusCell({ rowIdx, colIdx });
                                           setIsDraggingSelection(true);
                                         }
-                                        gridContainerRef.current?.focus();
+                                        gridContainerRef.current?.focus({ preventScroll: true });
                                       }}
-                                      onMouseEnter={() => {
-                                        if (isDraggingSelection) {
-                                          setFocusCell({ rowIdx, colIdx });
+                                      onMouseEnter={(e) => {
+                                        if (!isDraggingSelection) return;
+                                        if ((e.buttons & 1) !== 1) {
+                                          setIsDraggingSelection(false);
+                                          dragStartPointRef.current = null;
+                                          return;
                                         }
+                                        const startPt = dragStartPointRef.current;
+                                        if (
+                                          startPt &&
+                                          Math.hypot(
+                                            e.clientX - startPt.x,
+                                            e.clientY - startPt.y
+                                          ) < 4
+                                        ) {
+                                          return;
+                                        }
+                                        setFocusCell({ rowIdx, colIdx });
                                       }}
                                       onDoubleClick={() => {
                                         setAnchorCell({ rowIdx, colIdx });
@@ -2896,7 +2971,7 @@ export const WeeklyRosterView: React.FC<WeeklyRosterViewProps> = ({ onShowToast 
                                               );
                                               setAnchorCell({ rowIdx: nextR, colIdx });
                                               setFocusCell({ rowIdx: nextR, colIdx });
-                                              gridContainerRef.current?.focus();
+                                              gridContainerRef.current?.focus({ preventScroll: true });
                                             } else if (e.key === 'Tab') {
                                               e.preventDefault();
                                               e.stopPropagation();
@@ -2907,12 +2982,12 @@ export const WeeklyRosterView: React.FC<WeeklyRosterViewProps> = ({ onShowToast 
                                               );
                                               setAnchorCell({ rowIdx, colIdx: nextC });
                                               setFocusCell({ rowIdx, colIdx: nextC });
-                                              gridContainerRef.current?.focus();
+                                              gridContainerRef.current?.focus({ preventScroll: true });
                                             } else if (e.key === 'Escape') {
                                               e.preventDefault();
                                               e.stopPropagation();
                                               setEditingCell(null);
-                                              gridContainerRef.current?.focus();
+                                              gridContainerRef.current?.focus({ preventScroll: true });
                                             }
                                           }}
                                           className="w-full h-8 px-0.5 text-center font-mono text-[10px] font-bold bg-white dark:bg-slate-900 text-[#0F355B] dark:text-white focus:outline-none"

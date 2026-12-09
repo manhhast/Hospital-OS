@@ -91,8 +91,15 @@ registerScheduledAlertRoutes(app);
 registerAttendanceRoutes(app);
 registerWeeklyRosterRoutes(app);
 
-// Health Check API
-app.get("/api/health", (_req, res) => {
+// Health Check API (also wakes scheduled-alert catch-up at most once every 15s)
+let lastHealthWakeTickAt = 0;
+app.get("/api/health", (req, res) => {
+  telegramManager.updateHostLabel(getRequestHostLabel(req));
+  const nowMs = Date.now();
+  if (nowMs - lastHealthWakeTickAt >= 15000) {
+    lastHealthWakeTickAt = nowMs;
+    triggerScheduledAlertsCatchUp();
+  }
   res.json({
     status: "ok",
     hasGeminiKey: Boolean(process.env.GEMINI_API_KEY),
@@ -328,6 +335,55 @@ app.post("/api/telegram/detect-chats", requireAdminAuth, async (req, res) => {
     res.status(400).json({
       success: false,
       error: sanitizeTelegramErrorMessage(error, "Không thể dò Chat ID từ Telegram"),
+    });
+  }
+});
+
+app.post("/api/telegram/send-test-message", requireAdminAuth, async (req, res) => {
+  try {
+    telegramManager.updateHostLabel(getRequestHostLabel(req));
+    const { botToken, defaultChatId, customMessage } = req.body || {};
+    const cleanToken = typeof botToken === "string" && botToken.trim().length > 10
+      ? botToken.trim()
+      : telegramManager.getDeliveryConfig().botToken || "";
+    const targetChatId =
+      String(defaultChatId || "").trim() ||
+      telegramManager.getDeliveryConfig().defaultChatId ||
+      "";
+    if (!cleanToken) {
+      return res.status(400).json({
+        success: false,
+        error: "Chưa có Telegram Bot Token trên máy chủ để gửi tin nhắn thử.",
+      });
+    }
+    if (!targetChatId) {
+      return res.status(400).json({
+        success: false,
+        error: "Vui lòng nhập Chat ID đích trước khi gửi tin nhắn thử.",
+      });
+    }
+    const nowVN = new Intl.DateTimeFormat("vi-VN", {
+      timeZone: "Asia/Ho_Chi_Minh",
+      dateStyle: "short",
+      timeStyle: "medium",
+      hour12: false,
+    }).format(new Date());
+    const text =
+      typeof customMessage === "string" && customMessage.trim()
+        ? customMessage.trim().slice(0, 3500)
+        : `🔔 **KIỂM TRA KẾT NỐI TELEGRAM THÀNH CÔNG**\n🏥 Hệ thống Bệnh viện ĐK Sông Thương · Khoa Cận Lâm Sàng\n🕒 Thời điểm kiểm tra: **${nowVN}** (Asia/Ho_Chi_Minh)\n✅ Kênh nhận thông báo tự động (${targetChatId}) đã hoạt động ổn định.`;
+    const sendRes = await telegramManager.sendMessage(targetChatId, text, cleanToken);
+    res.json({
+      success: true,
+      messageCount: sendRes.messageCount,
+      targetChatId,
+      status: telegramManager.getStatus(),
+    });
+  } catch (error: any) {
+    res.status(400).json({
+      success: false,
+      error: sanitizeTelegramErrorMessage(error, "Không thể gửi tin nhắn thử qua Telegram"),
+      status: telegramManager.getStatus(),
     });
   }
 });
@@ -808,37 +864,61 @@ app.post("/api/ai/predictive-maintenance", requireAppAuth, async (req, res) => {
     const todayMs = Date.now();
     const mappedList = rawEq.map((eq: any) => {
       const nextMaintMs = eq.nextMaintenanceDate ? Date.parse(eq.nextMaintenanceDate) : NaN;
-      const calibMs = eq.calibrationExpiry ? Date.parse(eq.calibrationExpiry) : NaN;
+      const calibMs = eq.calibrationExpiry
+        ? Date.parse(eq.calibrationExpiry)
+        : eq.calibrationDate
+        ? Date.parse(eq.calibrationDate)
+        : NaN;
       const radMs = eq.radiationSurveyExpiry ? Date.parse(eq.radiationSurveyExpiry) : NaN;
+      const permitMs = eq.operatingPermitExpiry ? Date.parse(eq.operatingPermitExpiry) : NaN;
 
-      const minDueDays = [nextMaintMs, calibMs, radMs]
+      const minDueDays = [nextMaintMs, calibMs, radMs, permitMs]
         .filter((t) => !Number.isNaN(t))
         .map((t) => Math.round((t - todayMs) / (1000 * 60 * 60 * 24)));
 
       const soonestDays = minDueDays.length > 0 ? Math.min(...minDueDays) : 90;
 
-      let riskLevel: "CRITICAL_RISK" | "HIGH_RISK" | "MODERATE_RISK" | "HEALTHY" = "HEALTHY";
-      let failureProbabilityPct = 12;
-      let healthScore = 92;
+      const repairHistory = Array.isArray(eq.repairHistory) ? eq.repairHistory : [];
+      const maintenanceHistory = Array.isArray(eq.maintenanceHistory) ? eq.maintenanceHistory : [];
+      const unresolvedRepairs =
+        typeof eq.unresolvedRepairs === "number"
+          ? eq.unresolvedRepairs
+          : repairHistory.filter((r: any) => r?.status && r.status !== "Đã khôi phục").length;
+      const repairCount = repairHistory.length;
+      const maintenanceCount = maintenanceHistory.length;
 
-      if (eq.isLockedOut || eq.status === "Sự cố hỏng hóc" || soonestDays < 0) {
+      let riskLevel: "CRITICAL_RISK" | "HIGH_RISK" | "MODERATE_RISK" | "HEALTHY" = "HEALTHY";
+      let failureProbabilityPct = 10 + Math.min(20, repairCount * 4);
+      let healthScore = Math.max(72, 95 - repairCount * 4);
+
+      if (eq.isLockedOut || eq.status === "Sự cố hỏng hóc" || unresolvedRepairs > 0 || soonestDays < 0) {
         riskLevel = "CRITICAL_RISK";
-        failureProbabilityPct = 82;
-        healthScore = 40;
-      } else if (eq.status === "Cần bảo trì" || eq.status === "Đang hiệu chuẩn" || soonestDays <= 15) {
+        failureProbabilityPct = Math.min(96, 78 + unresolvedRepairs * 6);
+        healthScore = Math.max(15, 42 - unresolvedRepairs * 8);
+      } else if (
+        eq.status === "Cần bảo trì" ||
+        eq.status === "Đang hiệu chuẩn" ||
+        eq.status === "Tạm ngưng" ||
+        soonestDays <= 15
+      ) {
         riskLevel = "HIGH_RISK";
-        failureProbabilityPct = 62;
-        healthScore = 62;
-      } else if (soonestDays <= 35) {
+        failureProbabilityPct = 58 + Math.min(18, repairCount * 3);
+        healthScore = Math.max(45, 64 - repairCount * 3);
+      } else if (soonestDays <= 35 || repairCount >= 3) {
         riskLevel = "MODERATE_RISK";
-        failureProbabilityPct = 36;
-        healthScore = 76;
+        failureProbabilityPct = 34 + Math.min(15, repairCount * 3);
+        healthScore = Math.max(62, 78 - repairCount * 2);
       }
 
       const lastMaintMs = eq.lastMaintenanceDate ? Date.parse(eq.lastMaintenanceDate) : NaN;
       const daysSinceLastMaintenance = !Number.isNaN(lastMaintMs)
         ? Math.max(0, Math.round((todayMs - lastMaintMs) / (1000 * 60 * 60 * 24)))
-        : 30;
+        : 0;
+
+      const installMs = eq.installationDate ? Date.parse(eq.installationDate) : NaN;
+      const installedYear = !Number.isNaN(installMs)
+        ? new Date(installMs).getFullYear()
+        : eq.yearOfManufacture || new Date().getFullYear();
 
       return {
         id: eq.id,
@@ -847,25 +927,35 @@ app.post("/api/ai/predictive-maintenance", requireAppAuth, async (req, res) => {
         model: eq.model || "Chưa cập nhật",
         department: eq.category || "Khoa CLS",
         room: eq.room || "Chưa phân phòng",
-        installedYear: eq.yearOfManufacture || 2022,
-        totalOperatingHours: Math.max(200, daysSinceLastMaintenance * 14),
-        cumulativeCases: Math.max(100, daysSinceLastMaintenance * 35),
+        installedYear,
+        totalOperatingHours: 0,
+        cumulativeCases: 0,
         daysSinceLastMaintenance,
-        sensorTempC: 22.5,
-        sensorHumidityPct: 52,
+        maintenanceCount,
+        repairCount,
+        unresolvedRepairCount: unresolvedRepairs,
+        sensorTempC: null,
+        sensorHumidityPct: null,
+        iotSensorConnected: false,
         failureProbabilityPct,
         healthScore,
         riskLevel,
         criticalComponent:
           eq.lockoutReason ||
-          (soonestDays < 0
-            ? `Đã quá hạn kiểm tra/hiệu chuẩn ${Math.abs(soonestDays)} ngày`
+          (unresolvedRepairs > 0
+            ? `Có ${unresolvedRepairs} phiếu sửa chữa chưa hoàn tất`
+            : soonestDays < 0
+            ? `Đã quá hạn kiểm định/bảo trì ${Math.abs(soonestDays)} ngày`
             : soonestDays <= 30
-            ? `Sắp đến hạn bảo trì/hiệu chuẩn sau ${soonestDays} ngày`
+            ? `Sắp đến hạn bảo trì/kiểm định sau ${soonestDays} ngày`
             : "Vận hành bình thường theo lịch định kỳ"),
         componentRULDays: Math.max(1, soonestDays),
         predictedFailureWindow:
-          soonestDays < 0 ? "Quá hạn — Cần xử lý ngay" : soonestDays <= 15 ? `${soonestDays} ngày tới` : "> 30 ngày",
+          soonestDays < 0
+            ? "Quá hạn — Cần xử lý ngay"
+            : soonestDays <= 15
+            ? `${soonestDays} ngày tới`
+            : "> 30 ngày",
         recommendedAction:
           riskLevel === "CRITICAL_RISK"
             ? `Ưu tiên xử lý ngay cho ${eq.name} (${eq.room}). Liên hệ KTV phụ trách: ${eq.assignedTechnician || "TBYT"}.`

@@ -116,6 +116,7 @@ export interface WeeklyRosterDayUpdate {
 export interface WeeklyRosterSubmitPayload {
   sheetName: string;
   employeeName: string;
+  department?: string;
   updates: WeeklyRosterDayUpdate[];
   note?: string;
 }
@@ -131,6 +132,7 @@ export interface WeeklyRosterConfigState {
 export interface WeeklyRosterOverrideEntry {
   sheetName: string;
   employeeName: string;
+  department?: string;
   days: Record<string, string>;
   note?: string;
   updatedAtMs: number;

@@ -3,7 +3,7 @@ import {
   ShiftDuty, WorkTaskRow, WeeklyMeeting, ChatChannelMessage, ChatGroupChannel, DepartmentAnnouncement, MessageType, ShareCardData,
   EquipmentItem, EquipmentDurationDefaults, DepartmentUnit, ParaclinicalRoom, RoomReservation, StaffProfile, LeaveRequest, TrainingCourse,
   MeetingItem, MeetingMinutes, MeetingActionItem, IntegrationEndpoint, IntegrationPayloadSample, MaintenanceLog, RepairLog,
-  SyncHistoryEntry, SyncHistoryStatus, AssistantMemoryItem, AssistantMemoryCategory
+  SyncHistoryEntry, SyncHistoryStatus, AssistantMemoryItem, AssistantMemoryCategory, WorkStatusHistoryItem
 } from '../types/hospital';
 import { 
   initialTasks, initialDocuments, initialUsers, initialNotifications, initialAuditLogs, initialSettings,
@@ -13,6 +13,7 @@ import {
 } from './mockData';
 import * as sampleDemoData from './sampleDemoData';
 import { isResignedOrEndedStaff, isUserAccountBlockedOrResigned } from '../utils/staffStatus';
+import { enrichDualForeignKeysForSave, normalizeLinkText } from '../utils/entityLinking';
 
 const PRODUCTION_MODE_KEY = 'cls_workhub_prod_clean_state_v2';
 
@@ -1073,18 +1074,52 @@ class HospitalStorageService {
     }
   }
 
+  private readArrayRaw<T>(storageKey: string, fallback: T[]): T[] {
+    try {
+      const raw = this.readBucketRaw(storageKey);
+      const parsed = raw ? JSON.parse(raw) : fallback;
+      return Array.isArray(parsed) ? parsed : fallback;
+    } catch {
+      return fallback;
+    }
+  }
+
+  private getFkEnricher() {
+    return enrichDualForeignKeysForSave({
+      staffProfiles: this.readArrayRaw<StaffProfile>(STORAGE_KEYS.STAFF_PROFILES, initialStaffProfiles),
+      users: this.readArrayRaw<User>(STORAGE_KEYS.USERS, initialUsers),
+      departments: this.readArrayRaw<DepartmentUnit>(STORAGE_KEYS.DEPARTMENTS, DEFAULT_DEPARTMENTS),
+      rooms: this.readArrayRaw<ParaclinicalRoom>(STORAGE_KEYS.ROOMS, initialRooms),
+    });
+  }
+
+  private triggerBackendOrgCascade(payload: {
+    oldDepartment?: string;
+    newDepartment?: string;
+    oldRoom?: string;
+    newRoom?: string;
+    userId?: string;
+    oldName?: string;
+    newName?: string;
+  }) {
+    import('./attendanceService')
+      .then(({ attendanceService }) => attendanceService.cascadeOrgNames(payload))
+      .catch(() => {});
+  }
+
   public saveShift(shift: ShiftDuty): ShiftDuty {
     const shifts = this.getShifts();
-    const idx = shifts.findIndex(s => s.id === shift.id);
+    const enrichedShift = this.getFkEnricher().enrichShift(shift);
+    const idx = shifts.findIndex(s => s.id === enrichedShift.id);
     if (idx >= 0) {
-      shifts[idx] = shift;
+      shifts[idx] = enrichedShift;
     } else {
-      shifts.unshift(shift);
+      shifts.unshift(enrichedShift);
     }
     this.writeBucketRaw(STORAGE_KEYS.SHIFTS, JSON.stringify(shifts));
-    this.logAudit('SAVE_SHIFT', 'Shift', undefined, shift);
+    this.logAudit('SAVE_SHIFT', 'Shift', undefined, enrichedShift);
     this.notify();
-    return shift;
+    return enrichedShift;
   }
 
   public deleteShift(shiftId: string): boolean {
@@ -1729,23 +1764,25 @@ class HospitalStorageService {
 
   public saveTask(task: TaskItem): TaskItem {
     const tasks = this.getTasks();
+    const fk = this.getFkEnricher();
     const existingIndex = tasks.findIndex(t => t.id === task.id);
     const now = new Date().toLocaleString('sv-SE').replace('T', ' ').slice(0, 16);
 
     let updatedTask: TaskItem;
     if (existingIndex >= 0) {
       const oldTask = tasks[existingIndex];
-      updatedTask = { ...task, updatedDate: now };
+      updatedTask = fk.enrichTask({ ...task, updatedDate: now });
       tasks[existingIndex] = updatedTask;
       this.logAudit('UPDATE_TASK', 'Task', oldTask, updatedTask);
     } else {
-      updatedTask = {
+      updatedTask = fk.enrichTask({
         ...task,
         id: task.id || `TSK-${Math.floor(1000 + Math.random() * 9000)}`,
         createdDate: now,
         updatedDate: now,
-        creator: this.currentUser.name
-      };
+        creator: task.creator || this.currentUser.name,
+        creatorId: task.creatorId || this.currentUser.id,
+      });
       tasks.unshift(updatedTask);
       this.logAudit('CREATE_TASK', 'Task', undefined, updatedTask);
     }
@@ -2324,6 +2361,7 @@ class HospitalStorageService {
   public saveUser(user: User): User {
     const users = this.getUsers();
     const idx = users.findIndex(u => u.id === user.id);
+    const prevUser = idx >= 0 ? users[idx] : undefined;
     if (idx >= 0) {
       users[idx] = user;
     } else {
@@ -2331,28 +2369,86 @@ class HospitalStorageService {
     }
     this.writeBucketRaw(STORAGE_KEYS.USERS, JSON.stringify(users));
 
-    // Sync RBAC & department/room fields back to matching StaffProfile if it exists
+    // Bidirectional sync: update matching StaffProfile OR auto-create one for non-Admin accounts
     try {
       const profiles = this.getStaffProfiles();
+      const targetNameKey = normalizeLinkText(user.name);
       const pIdx = profiles.findIndex(
-        p => p.userId === user.id || (user.name && p.fullName.trim().toLowerCase() === user.name.trim().toLowerCase())
+        p => p.userId === user.id || (targetNameKey && normalizeLinkText(p.fullName) === targetNameKey)
       );
       if (pIdx >= 0) {
+        const curStatus = profiles[pIdx].currentStatus;
         profiles[pIdx] = {
           ...profiles[pIdx],
+          fullName: user.name || profiles[pIdx].fullName,
           role: user.role,
           title: user.title || profiles[pIdx].title,
           departmentSection: user.department || profiles[pIdx].departmentSection,
           room: user.room ?? profiles[pIdx].room,
+          email: user.email || profiles[pIdx].email,
+          phone: user.phone || profiles[pIdx].phone,
+          currentStatus:
+            user.status === 'Inactive'
+              ? 'Đã nghỉ việc'
+              : curStatus === 'Đã nghỉ việc' && user.status === 'Active'
+                ? 'Đang làm việc'
+                : curStatus,
           managementLevel: user.managementLevel,
           managedDepartments: user.managedDepartments,
           managedRooms: user.managedRooms,
           permissionOverrides: user.permissionOverrides,
         };
         this.writeBucketRaw(STORAGE_KEYS.STAFF_PROFILES, JSON.stringify(profiles));
+      } else if (user.id !== 'USR-ADMIN' && user.role !== 'Admin') {
+        const todayDisplay = new Date().toLocaleDateString('vi-VN');
+        const newProfile: StaffProfile = {
+          userId: user.id,
+          fullName: user.name,
+          title: user.title || 'Nhân viên',
+          role: user.role,
+          departmentSection: user.department || 'Khoa Cận Lâm Sàng',
+          room: user.room || 'Chưa phân phòng',
+          phone: user.phone || '',
+          email: user.email || `${user.id.toLowerCase()}@hospital.vn`,
+          dob: '',
+          gender: 'Nam',
+          specialty: user.department ? `Chuyên môn ${user.department}` : 'Cận Lâm Sàng',
+          experienceYears: 0,
+          joinDate: todayDisplay,
+          degrees: [],
+          certificates: [],
+          totalShiftsThisMonth: 0,
+          leaveBalanceDays: 12,
+          currentStatus: user.status === 'Inactive' ? 'Đã nghỉ việc' : 'Đang làm việc',
+          statusHistory: [
+            {
+              id: `SH-${Date.now()}`,
+              startDate: todayDisplay,
+              endDate: user.status === 'Inactive' ? 'Đã kết thúc' : 'Hiện tại',
+              status: user.status === 'Inactive' ? 'Đã nghỉ việc' : 'Đang làm việc',
+              departmentSection: user.department || 'Khoa Cận Lâm Sàng',
+              room: user.room || 'Chưa phân phòng',
+              positionOrTitle: user.title || 'Nhân viên',
+              note: 'Đồng bộ tự động từ quản lý tài khoản người dùng',
+              updatedBy: this.currentUser.name,
+              createdAt: todayDisplay,
+            },
+          ],
+          avatar: user.avatar,
+          managementLevel: user.managementLevel,
+          managedDepartments: user.managedDepartments,
+          managedRooms: user.managedRooms,
+          permissionOverrides: user.permissionOverrides,
+        };
+        profiles.unshift(newProfile);
+        this.writeBucketRaw(STORAGE_KEYS.STAFF_PROFILES, JSON.stringify(profiles));
       }
     } catch (e) {
       // ignore staff profile sync error
+    }
+
+    if (prevUser && prevUser.name && user.name && prevUser.name.trim() !== user.name.trim()) {
+      this.cascadeStaffNameChange(user.id, prevUser.name, user.name);
     }
 
     if (this.currentUser.id === user.id) {
@@ -2451,16 +2547,17 @@ class HospitalStorageService {
 
   public saveEquipment(item: EquipmentItem): EquipmentItem {
     const list = this.getEquipment();
-    const idx = list.findIndex(e => e.id === item.id);
+    const enriched = this.getFkEnricher().enrichEquipment(item);
+    const idx = list.findIndex(e => e.id === enriched.id);
     if (idx >= 0) {
-      list[idx] = item;
+      list[idx] = enriched;
     } else {
-      list.unshift(item);
+      list.unshift(enriched);
     }
     this.writeBucketRaw(STORAGE_KEYS.EQUIPMENT, JSON.stringify(list));
-    this.logAudit('SAVE_EQUIPMENT', 'Equipment', undefined, item);
+    this.logAudit('SAVE_EQUIPMENT', 'Equipment', undefined, enriched);
     this.notify();
-    return item;
+    return enriched;
   }
 
   public deleteEquipment(equipmentId: string): boolean {
@@ -2612,32 +2709,34 @@ class HospitalStorageService {
 
   public saveDepartment(dept: DepartmentUnit): DepartmentUnit {
     const depts = this.getDepartments();
-    const idx = depts.findIndex(d => d.id === dept.id);
+    const enriched = this.getFkEnricher().enrichDepartment(dept);
+    const idx = depts.findIndex(d => d.id === enriched.id);
     let oldDept: DepartmentUnit | undefined;
 
     if (idx >= 0) {
       oldDept = depts[idx];
-      depts[idx] = dept;
-      if (oldDept && oldDept.name !== dept.name) {
-        this.cascadeDepartmentNameChange(oldDept.name, dept.name);
+      depts[idx] = enriched;
+      if (oldDept && oldDept.name !== enriched.name) {
+        this.cascadeDepartmentNameChange(oldDept.name, enriched.name);
       }
     } else {
-      depts.push(dept);
+      depts.push(enriched);
     }
 
     this.writeBucketRaw(STORAGE_KEYS.DEPARTMENTS, JSON.stringify(depts));
-    this.logAudit('SAVE_DEPARTMENT', 'Room', oldDept, dept);
+    this.logAudit('SAVE_DEPARTMENT', 'Room', oldDept, enriched);
     this.notify();
-    return dept;
+    return enriched;
   }
 
   public cascadeDepartmentNameChange(oldName: string, newName: string) {
     if (!oldName || !newName || oldName === newName) return;
+    const oldNorm = normalizeLinkText(oldName);
 
     const rooms = this.getRooms();
     let roomsUpdated = false;
     rooms.forEach(r => {
-      if (r.departmentSection === oldName) {
+      if (r.departmentSection === oldName || normalizeLinkText(r.departmentSection) === oldNorm) {
         r.departmentSection = newName;
         roomsUpdated = true;
       }
@@ -2649,8 +2748,12 @@ class HospitalStorageService {
     const staffList = this.getStaffProfiles();
     let staffUpdated = false;
     staffList.forEach(s => {
-      if (s.departmentSection === oldName) {
+      if (s.departmentSection === oldName || normalizeLinkText(s.departmentSection) === oldNorm) {
         s.departmentSection = newName;
+        staffUpdated = true;
+      }
+      if (Array.isArray(s.managedDepartments) && s.managedDepartments.some(d => d === oldName || normalizeLinkText(d) === oldNorm)) {
+        s.managedDepartments = s.managedDepartments.map(d => (d === oldName || normalizeLinkText(d) === oldNorm ? newName : d));
         staffUpdated = true;
       }
     });
@@ -2664,8 +2767,12 @@ class HospitalStorageService {
         const users: User[] = JSON.parse(rawUsers);
         let usersUpdated = false;
         users.forEach(u => {
-          if (u.department === oldName) {
+          if (u.department === oldName || normalizeLinkText(u.department) === oldNorm) {
             u.department = newName;
+            usersUpdated = true;
+          }
+          if (Array.isArray(u.managedDepartments) && u.managedDepartments.some(d => d === oldName || normalizeLinkText(d) === oldNorm)) {
+            u.managedDepartments = u.managedDepartments.map(d => (d === oldName || normalizeLinkText(d) === oldNorm ? newName : d));
             usersUpdated = true;
           }
         });
@@ -2676,6 +2783,45 @@ class HospitalStorageService {
         // Ignore parse errors
       }
     }
+
+    // Cascade to Tasks, Shifts, and Training Courses
+    const tasks = this.getTasks();
+    let tasksUpdated = false;
+    tasks.forEach(t => {
+      if (t.level === oldName || normalizeLinkText(t.level) === oldNorm) {
+        t.level = newName;
+        tasksUpdated = true;
+      }
+    });
+    if (tasksUpdated) {
+      this.writeBucketRaw(STORAGE_KEYS.TASKS, JSON.stringify(tasks));
+    }
+
+    const shifts = this.getShifts();
+    let shiftsUpdated = false;
+    shifts.forEach(s => {
+      if (s.department === oldName || (s.department && normalizeLinkText(s.department) === oldNorm)) {
+        s.department = newName;
+        shiftsUpdated = true;
+      }
+    });
+    if (shiftsUpdated) {
+      this.writeBucketRaw(STORAGE_KEYS.SHIFTS, JSON.stringify(shifts));
+    }
+
+    const courses = this.getTrainingCourses();
+    let coursesUpdated = false;
+    courses.forEach(c => {
+      if (c.targetAudience === oldName || normalizeLinkText(c.targetAudience) === oldNorm) {
+        c.targetAudience = newName;
+        coursesUpdated = true;
+      }
+    });
+    if (coursesUpdated) {
+      this.writeBucketRaw(STORAGE_KEYS.TRAINING_COURSES, JSON.stringify(courses));
+    }
+
+    this.triggerBackendOrgCascade({ oldDepartment: oldName, newDepartment: newName });
   }
 
   public deleteDepartment(
@@ -2777,22 +2923,23 @@ class HospitalStorageService {
 
   public saveRoom(room: ParaclinicalRoom): ParaclinicalRoom {
     const rooms = this.getRooms();
-    const idx = rooms.findIndex(r => r.id === room.id);
+    const enriched = this.getFkEnricher().enrichRoom(room);
+    const idx = rooms.findIndex(r => r.id === enriched.id);
     let oldRoom: ParaclinicalRoom | undefined;
     if (idx >= 0) {
       oldRoom = rooms[idx];
-      rooms[idx] = room;
-      // If room name changed, cascade update to staff and equipment
-      if (oldRoom && oldRoom.name !== room.name) {
-        this.cascadeRoomNameChange(oldRoom.name, room.name);
+      rooms[idx] = enriched;
+      // If room name changed, cascade update to staff, equipment, shifts, meetings, tasks, attendance
+      if (oldRoom && oldRoom.name !== enriched.name) {
+        this.cascadeRoomNameChange(oldRoom.name, enriched.name);
       }
     } else {
-      rooms.unshift(room);
+      rooms.unshift(enriched);
     }
     this.writeBucketRaw(STORAGE_KEYS.ROOMS, JSON.stringify(rooms));
-    this.logAudit('SAVE_ROOM', 'Room', oldRoom, room);
+    this.logAudit('SAVE_ROOM', 'Room', oldRoom, enriched);
     this.notify();
-    return room;
+    return enriched;
   }
 
   public deleteRoom(roomId: string, transferRoomName?: string): boolean {
@@ -2835,13 +2982,18 @@ class HospitalStorageService {
 
   public cascadeRoomNameChange(oldName: string, newName: string) {
     if (!oldName || !newName || oldName === newName) return;
-    
-    // Update Staff
+    const oldNorm = normalizeLinkText(oldName);
+
+    // Update Staff Profiles (room + managedRooms)
     const staffList = this.getStaffProfiles();
     let staffUpdated = false;
     staffList.forEach(s => {
-      if (s.room === oldName) {
+      if (s.room === oldName || (s.room && normalizeLinkText(s.room) === oldNorm)) {
         s.room = newName;
+        staffUpdated = true;
+      }
+      if (Array.isArray(s.managedRooms) && s.managedRooms.some(r => r === oldName || normalizeLinkText(r) === oldNorm)) {
+        s.managedRooms = s.managedRooms.map(r => (r === oldName || normalizeLinkText(r) === oldNorm ? newName : r));
         staffUpdated = true;
       }
     });
@@ -2849,11 +3001,35 @@ class HospitalStorageService {
       this.writeBucketRaw(STORAGE_KEYS.STAFF_PROFILES, JSON.stringify(staffList));
     }
 
+    // Update Users (room + managedRooms)
+    const rawUsers = this.readBucketRaw(STORAGE_KEYS.USERS);
+    if (rawUsers) {
+      try {
+        const users: User[] = JSON.parse(rawUsers);
+        let usersUpdated = false;
+        users.forEach(u => {
+          if (u.room === oldName || (u.room && normalizeLinkText(u.room) === oldNorm)) {
+            u.room = newName;
+            usersUpdated = true;
+          }
+          if (Array.isArray(u.managedRooms) && u.managedRooms.some(r => r === oldName || normalizeLinkText(r) === oldNorm)) {
+            u.managedRooms = u.managedRooms.map(r => (r === oldName || normalizeLinkText(r) === oldNorm ? newName : r));
+            usersUpdated = true;
+          }
+        });
+        if (usersUpdated) {
+          this.writeBucketRaw(STORAGE_KEYS.USERS, JSON.stringify(users));
+        }
+      } catch {
+        // ignore parse errors
+      }
+    }
+
     // Update Equipment
     const eqList = this.getEquipment();
     let eqUpdated = false;
     eqList.forEach(e => {
-      if (e.room === oldName) {
+      if (e.room === oldName || normalizeLinkText(e.room) === oldNorm) {
         e.room = newName;
         eqUpdated = true;
       } else if (e.room.includes(oldName)) {
@@ -2864,6 +3040,262 @@ class HospitalStorageService {
     if (eqUpdated) {
       this.writeBucketRaw(STORAGE_KEYS.EQUIPMENT, JSON.stringify(eqList));
     }
+
+    // Update Shifts, Tasks, and Meetings
+    const shifts = this.getShifts();
+    let shiftsUpdated = false;
+    shifts.forEach(s => {
+      if (s.room === oldName || (s.room && normalizeLinkText(s.room) === oldNorm)) {
+        s.room = newName;
+        shiftsUpdated = true;
+      }
+      if (s.roomLocation === oldName || (s.roomLocation && normalizeLinkText(s.roomLocation) === oldNorm)) {
+        s.roomLocation = newName;
+        shiftsUpdated = true;
+      }
+    });
+    if (shiftsUpdated) {
+      this.writeBucketRaw(STORAGE_KEYS.SHIFTS, JSON.stringify(shifts));
+    }
+
+    const tasks = this.getTasks();
+    let tasksUpdated = false;
+    tasks.forEach(t => {
+      if (t.level === oldName || normalizeLinkText(t.level) === oldNorm) {
+        t.level = newName;
+        tasksUpdated = true;
+      }
+    });
+    if (tasksUpdated) {
+      this.writeBucketRaw(STORAGE_KEYS.TASKS, JSON.stringify(tasks));
+    }
+
+    const weeklyMeetings = this.getMeetings();
+    let wmUpdated = false;
+    weeklyMeetings.forEach(m => {
+      if (m.location === oldName || (m.location && normalizeLinkText(m.location) === oldNorm)) {
+        m.location = newName;
+        wmUpdated = true;
+      }
+    });
+    if (wmUpdated) {
+      this.writeBucketRaw(STORAGE_KEYS.MEETINGS, JSON.stringify(weeklyMeetings));
+    }
+
+    const meetingItems = this.getMeetingItems();
+    let miUpdated = false;
+    meetingItems.forEach(m => {
+      if (m.location === oldName || (m.location && normalizeLinkText(m.location) === oldNorm)) {
+        m.location = newName;
+        miUpdated = true;
+      }
+    });
+    if (miUpdated) {
+      this.writeBucketRaw(STORAGE_KEYS.MEETING_ITEMS, JSON.stringify(meetingItems));
+    }
+
+    this.triggerBackendOrgCascade({ oldRoom: oldName, newRoom: newName });
+  }
+
+  public cascadeStaffNameChange(userId: string, oldName: string, newName: string) {
+    const cleanOld = (oldName || '').trim();
+    const cleanNew = (newName || '').trim();
+    if (!cleanNew || (!cleanOld && !userId) || cleanOld === cleanNew) return;
+    const oldNorm = normalizeLinkText(cleanOld);
+    const isSamePerson = (candidateName?: string, candidateId?: string) => {
+      if (userId && candidateId && candidateId === userId) return true;
+      return Boolean(oldNorm) && normalizeLinkText(candidateName) === oldNorm;
+    };
+
+    const depts = this.getDepartments();
+    let deptsChanged = false;
+    depts.forEach(d => {
+      if (isSamePerson(d.managerName, d.managerUserId)) {
+        d.managerName = cleanNew;
+        if (userId) d.managerUserId = userId;
+        deptsChanged = true;
+      }
+    });
+    if (deptsChanged) this.writeBucketRaw(STORAGE_KEYS.DEPARTMENTS, JSON.stringify(depts));
+
+    const rooms = this.getRooms();
+    let roomsChanged = false;
+    rooms.forEach(r => {
+      if (isSamePerson(r.managerInCharge, r.managerUserId)) {
+        r.managerInCharge = cleanNew;
+        if (userId) r.managerUserId = userId;
+        roomsChanged = true;
+      }
+      if (isSamePerson(r.deputyManager, r.deputyUserId)) {
+        r.deputyManager = cleanNew;
+        if (userId) r.deputyUserId = userId;
+        roomsChanged = true;
+      }
+      if (Array.isArray(r.reservations)) {
+        r.reservations.forEach(res => {
+          if (isSamePerson(res.requesterName, res.requesterId)) {
+            res.requesterName = cleanNew;
+            if (userId) res.requesterId = userId;
+            roomsChanged = true;
+          }
+          if (isSamePerson(res.doctorInCharge, res.doctorInChargeId)) {
+            res.doctorInCharge = cleanNew;
+            if (userId) res.doctorInChargeId = userId;
+            roomsChanged = true;
+          }
+          if (isSamePerson(res.technicianInCharge, res.technicianInChargeId)) {
+            res.technicianInCharge = cleanNew;
+            if (userId) res.technicianInChargeId = userId;
+            roomsChanged = true;
+          }
+        });
+      }
+    });
+    if (roomsChanged) this.writeBucketRaw(STORAGE_KEYS.ROOMS, JSON.stringify(rooms));
+
+    const eqList = this.getEquipment();
+    let eqChanged = false;
+    eqList.forEach(e => {
+      if (isSamePerson(e.assignedTechnician, e.assignedTechnicianId)) {
+        e.assignedTechnician = cleanNew;
+        if (userId) e.assignedTechnicianId = userId;
+        eqChanged = true;
+      }
+      if (isSamePerson(e.managerInCharge, e.managerInChargeId)) {
+        e.managerInCharge = cleanNew;
+        if (userId) e.managerInChargeId = userId;
+        eqChanged = true;
+      }
+    });
+    if (eqChanged) this.writeBucketRaw(STORAGE_KEYS.EQUIPMENT, JSON.stringify(eqList));
+
+    const tasks = this.getTasks();
+    let tasksChanged = false;
+    tasks.forEach(t => {
+      if (isSamePerson(t.assignee, t.assigneeId)) {
+        t.assignee = cleanNew;
+        if (userId) t.assigneeId = userId;
+        tasksChanged = true;
+      }
+      if (isSamePerson(t.creator, t.creatorId)) {
+        t.creator = cleanNew;
+        if (userId) t.creatorId = userId;
+        tasksChanged = true;
+      }
+      if (t.reporter && isSamePerson(t.reporter)) {
+        t.reporter = cleanNew;
+        tasksChanged = true;
+      }
+    });
+    if (tasksChanged) this.writeBucketRaw(STORAGE_KEYS.TASKS, JSON.stringify(tasks));
+
+    const shifts = this.getShifts();
+    let shiftsChanged = false;
+    shifts.forEach(s => {
+      if (isSamePerson(s.assignedUserName || s.userName, s.assignedUserId || s.userId)) {
+        if (s.assignedUserName !== undefined) s.assignedUserName = cleanNew;
+        if (s.userName !== undefined) s.userName = cleanNew;
+        shiftsChanged = true;
+      }
+      if (s.swapRequest) {
+        if (isSamePerson(s.swapRequest.requesterName, s.swapRequest.requesterId)) {
+          s.swapRequest.requesterName = cleanNew;
+          shiftsChanged = true;
+        }
+        if (isSamePerson(s.swapRequest.targetUserName, s.swapRequest.targetUserId)) {
+          s.swapRequest.targetUserName = cleanNew;
+          shiftsChanged = true;
+        }
+      }
+    });
+    if (shiftsChanged) this.writeBucketRaw(STORAGE_KEYS.SHIFTS, JSON.stringify(shifts));
+
+    const docs = this.getDocuments();
+    let docsChanged = false;
+    docs.forEach(d => {
+      if (isSamePerson(d.owner)) {
+        d.owner = cleanNew;
+        docsChanged = true;
+      }
+    });
+    if (docsChanged) this.safeSetItem(STORAGE_KEYS.DOCUMENTS, JSON.stringify(docs));
+
+    const courses = this.getTrainingCourses();
+    let coursesChanged = false;
+    courses.forEach(c => {
+      if (Array.isArray(c.enrolledUsers) && c.enrolledUsers.some(name => isSamePerson(name))) {
+        c.enrolledUsers = c.enrolledUsers.map(name => (isSamePerson(name) ? cleanNew : name));
+        coursesChanged = true;
+      }
+    });
+    if (coursesChanged) this.writeBucketRaw(STORAGE_KEYS.TRAINING_COURSES, JSON.stringify(courses));
+
+    const leaves = this.getLeaveRequests();
+    let leavesChanged = false;
+    leaves.forEach(l => {
+      if (isSamePerson(l.userName, l.userId)) {
+        l.userName = cleanNew;
+        leavesChanged = true;
+      }
+      if (isSamePerson(l.substituteUserName, l.substituteUserId)) {
+        l.substituteUserName = cleanNew;
+        leavesChanged = true;
+      }
+      if (l.approvedBy && isSamePerson(l.approvedBy)) {
+        l.approvedBy = cleanNew;
+        leavesChanged = true;
+      }
+    });
+    if (leavesChanged) this.writeBucketRaw(STORAGE_KEYS.LEAVE_REQUESTS, JSON.stringify(leaves));
+
+    const weeklyMeetings = this.getMeetings();
+    let wmChanged = false;
+    weeklyMeetings.forEach(m => {
+      if (isSamePerson(m.chairperson)) {
+        m.chairperson = cleanNew;
+        wmChanged = true;
+      }
+    });
+    if (wmChanged) this.writeBucketRaw(STORAGE_KEYS.MEETINGS, JSON.stringify(weeklyMeetings));
+
+    const meetingItems = this.getMeetingItems();
+    let miChanged = false;
+    meetingItems.forEach(m => {
+      if (isSamePerson(m.chairperson)) {
+        m.chairperson = cleanNew;
+        miChanged = true;
+      }
+      if (m.secretary && isSamePerson(m.secretary)) {
+        m.secretary = cleanNew;
+        miChanged = true;
+      }
+      if (Array.isArray(m.attendees) && m.attendees.some(a => isSamePerson(a))) {
+        m.attendees = m.attendees.map(a => (isSamePerson(a) ? cleanNew : a));
+        miChanged = true;
+      }
+    });
+    if (miChanged) this.writeBucketRaw(STORAGE_KEYS.MEETING_ITEMS, JSON.stringify(meetingItems));
+
+    const rawUsers = this.readBucketRaw(STORAGE_KEYS.USERS);
+    if (rawUsers) {
+      try {
+        const users: User[] = JSON.parse(rawUsers);
+        let usersChanged = false;
+        users.forEach(u => {
+          if (isSamePerson(u.name, u.id) && u.name !== cleanNew) {
+            u.name = cleanNew;
+            usersChanged = true;
+          }
+        });
+        if (usersChanged) {
+          this.writeBucketRaw(STORAGE_KEYS.USERS, JSON.stringify(users));
+        }
+      } catch {
+        // ignore parse errors
+      }
+    }
+
+    this.triggerBackendOrgCascade({ userId, oldName: cleanOld, newName: cleanNew });
   }
 
   public assignStaffToRoom(staffUserId: string, targetRoomName: string, departmentSection?: string): boolean {
@@ -2927,11 +3359,48 @@ class HospitalStorageService {
     const room = rooms.find(r => r.id === roomId);
     if (!room) return null;
     if (!room.reservations) room.reservations = [];
-    room.reservations.unshift(reservation);
+    const enriched: RoomReservation = {
+      ...reservation,
+      id: reservation.id || this.nextUniqueId('RES'),
+      roomId: reservation.roomId || room.id,
+      roomName: reservation.roomName || room.name,
+    };
+    room.reservations.unshift(enriched);
     this.writeBucketRaw(STORAGE_KEYS.ROOMS, JSON.stringify(rooms));
-    this.logAudit('ADD_ROOM_RESERVATION', 'Room', undefined, reservation);
+    this.logAudit('ADD_ROOM_RESERVATION', 'Room', undefined, enriched);
     this.notify();
     return room;
+  }
+
+  public updateRoomReservationStatus(
+    roomId: string,
+    reservationId: string,
+    status: RoomReservation['status']
+  ): ParaclinicalRoom | null {
+    const rooms = this.getRooms();
+    const room = rooms.find(r => r.id === roomId);
+    if (!room || !Array.isArray(room.reservations)) return null;
+    const resIdx = room.reservations.findIndex(r => r.id === reservationId);
+    if (resIdx < 0) return null;
+    const prev = room.reservations[resIdx];
+    room.reservations[resIdx] = { ...prev, status };
+    this.writeBucketRaw(STORAGE_KEYS.ROOMS, JSON.stringify(rooms));
+    this.logAudit('UPDATE_ROOM_RESERVATION_STATUS', 'Room', prev, room.reservations[resIdx]);
+    this.notify();
+    return room;
+  }
+
+  public deleteRoomReservation(roomId: string, reservationId: string): boolean {
+    const rooms = this.getRooms();
+    const room = rooms.find(r => r.id === roomId);
+    if (!room || !Array.isArray(room.reservations)) return false;
+    const target = room.reservations.find(r => r.id === reservationId);
+    if (!target) return false;
+    room.reservations = room.reservations.filter(r => r.id !== reservationId);
+    this.writeBucketRaw(STORAGE_KEYS.ROOMS, JSON.stringify(rooms));
+    this.logAudit('DELETE_ROOM_RESERVATION', 'Room', target, undefined);
+    this.notify();
+    return true;
   }
 
   // --- Staff Profiles & HR ---
@@ -3110,6 +3579,10 @@ class HospitalStorageService {
       // ignore user sync error
     }
 
+    if (prevProfile && prevProfile.fullName && profile.fullName && prevProfile.fullName.trim() !== profile.fullName.trim()) {
+      this.cascadeStaffNameChange(profile.userId, prevProfile.fullName, profile.fullName);
+    }
+
     if (isResignedOrEndedStaff(profile)) {
       this.clearResignedStaffAssignments([profile]);
     }
@@ -3137,13 +3610,88 @@ class HospitalStorageService {
     this.notify();
   }
 
-  public deleteStaffProfile(userId: string): boolean {
+  public deleteStaffProfile(userId: string, options?: { mode?: 'archive' | 'hard' }): boolean {
     const list = this.getStaffProfiles();
     const target = list.find(s => s.userId === userId);
     if (!target) return false;
+    const mode = options?.mode || 'hard';
+
+    if (mode === 'archive') {
+      const todayVN = new Date().toLocaleDateString('vi-VN');
+      const closedHistory = (target.statusHistory || []).map(item =>
+        item.endDate === 'Hiện tại' ? { ...item, endDate: todayVN } : item
+      );
+      const resignedEntry: WorkStatusHistoryItem = {
+        id: `SH-${Date.now()}`,
+        startDate: todayVN,
+        endDate: 'Đã kết thúc',
+        status: 'Đã nghỉ việc',
+        departmentSection: target.departmentSection,
+        room: target.room,
+        positionOrTitle: target.title,
+        note: 'Lưu trữ hồ sơ nhân sự (Đã nghỉ việc)',
+        updatedBy: this.currentUser.name,
+        createdAt: todayVN,
+      };
+      const archivedProfile: StaffProfile = {
+        ...target,
+        currentStatus: 'Đã nghỉ việc',
+        statusHistory: [resignedEntry, ...closedHistory],
+      };
+      const updated = list.map(s => (s.userId === userId ? archivedProfile : s));
+      this.writeBucketRaw(STORAGE_KEYS.STAFF_PROFILES, JSON.stringify(updated));
+      this.clearResignedStaffAssignments([archivedProfile]);
+      this.logAudit('ARCHIVE_STAFF_PROFILE', 'HR', target, archivedProfile);
+      this.notify();
+      return true;
+    }
+
     const filtered = list.filter(s => s.userId !== userId);
     this.writeBucketRaw(STORAGE_KEYS.STAFF_PROFILES, JSON.stringify(filtered));
-    this.logAudit('DELETE_STAFF_PROFILE', 'HR', target, undefined);
+    this.clearResignedStaffAssignments([target]);
+
+    // Remove non-Admin matching User record cleanly on hard delete
+    try {
+      const rawUsers = this.readBucketRaw(STORAGE_KEYS.USERS);
+      if (rawUsers) {
+        const users: User[] = JSON.parse(rawUsers);
+        const normTarget = normalizeLinkText(target.fullName);
+        const remainingUsers = users.filter(u => {
+          if (u.id === 'USR-ADMIN' || u.role === 'Admin') return true;
+          if (u.id === userId) return false;
+          if (normTarget && normalizeLinkText(u.name) === normTarget) return false;
+          return true;
+        });
+        if (remainingUsers.length !== users.length) {
+          this.writeBucketRaw(STORAGE_KEYS.USERS, JSON.stringify(remainingUsers));
+        }
+      }
+    } catch {
+      // ignore user cleanup errors
+    }
+
+    // Strip deleted user from TrainingCourse enrollments
+    const courses = this.getTrainingCourses();
+    const normTargetName = normalizeLinkText(target.fullName);
+    let coursesChanged = false;
+    const updatedCourses = courses.map(c => {
+      const hasName = (c.enrolledUsers || []).some(n => normalizeLinkText(n) === normTargetName);
+      const hasId = (c.enrolledUserIds || []).includes(userId);
+      const hasCompleted = (c.completedUserIds || []).includes(userId);
+      if (!hasName && !hasId && !hasCompleted) return c;
+      coursesChanged = true;
+      return {
+        ...c,
+        enrolledUsers: (c.enrolledUsers || []).filter(n => normalizeLinkText(n) !== normTargetName),
+        enrolledUserIds: (c.enrolledUserIds || []).filter(id => id !== userId),
+        completedUserIds: (c.completedUserIds || []).filter(id => id !== userId),
+      };
+    });
+    if (coursesChanged) {
+      this.writeBucketRaw(STORAGE_KEYS.TRAINING_COURSES, JSON.stringify(updatedCourses));
+    }
+
+    this.logAudit('DELETE_STAFF_PROFILE', 'HR', target, { mode: 'hard' });
     this.notify();
     return true;
   }
@@ -3205,16 +3753,28 @@ class HospitalStorageService {
 
   public saveTrainingCourse(course: TrainingCourse): TrainingCourse {
     const list = this.getTrainingCourses();
-    const idx = list.findIndex(c => c.id === course.id);
+    const enriched = this.getFkEnricher().enrichTrainingCourse(course);
+    const idx = list.findIndex(c => c.id === enriched.id);
     if (idx >= 0) {
-      list[idx] = course;
+      list[idx] = enriched;
     } else {
-      list.unshift(course);
+      list.unshift(enriched);
     }
     this.writeBucketRaw(STORAGE_KEYS.TRAINING_COURSES, JSON.stringify(list));
-    this.logAudit('SAVE_TRAINING_COURSE', 'HR', undefined, course);
+    this.logAudit('SAVE_TRAINING_COURSE', 'HR', undefined, enriched);
     this.notify();
-    return course;
+    return enriched;
+  }
+
+  public deleteTrainingCourse(courseId: string): boolean {
+    const list = this.getTrainingCourses();
+    const target = list.find(c => c.id === courseId);
+    if (!target) return false;
+    const filtered = list.filter(c => c.id !== courseId);
+    this.writeBucketRaw(STORAGE_KEYS.TRAINING_COURSES, JSON.stringify(filtered));
+    this.logAudit('DELETE_TRAINING_COURSE', 'HR', target, undefined);
+    this.notify();
+    return true;
   }
 
   // --- Meeting Management ---

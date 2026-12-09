@@ -1,21 +1,53 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { 
   Users, Calendar, Clock, FileText, CheckCircle2, Plus, ArrowRight, 
-  Send, ListTodo, AlertCircle, Bookmark, MessageSquare
+  Send, ListTodo, AlertCircle, Bookmark, MessageSquare, X, Edit3
 } from 'lucide-react';
 import { storageService } from '../../services/storageService';
-import { MeetingItem, MeetingMinutes, MeetingActionItem, TaskItem } from '../../types/hospital';
+import { MeetingItem, MeetingMinutes, MeetingActionItem, TaskItem, StaffProfile } from '../../types/hospital';
+import { filterActiveStaffProfiles } from '../../utils/staffStatus';
+import { getTodayISODateVN } from '../../utils/dateUtils';
+import { findDepartmentIdByName, findStaffOrUserIdByName } from '../../utils/entityLinking';
 
 interface MeetingManagementViewProps {
   onShowToast?: (title: string, message: string, type: 'success' | 'error' | 'warning' | 'info') => void;
 }
 
+const MEETING_CATEGORIES: MeetingItem['category'][] = [
+  'Giao ban khoa',
+  'Hội chẩn ca khó',
+  'Hội đồng ISO',
+  'Họp chuyên môn',
+  'Khác',
+];
+
+const MEETING_STATUSES: MeetingItem['status'][] = [
+  'Sắp diễn ra',
+  'Đang diễn ra',
+  'Đã hoàn thành',
+  'Hủy',
+];
+
 export const MeetingManagementView: React.FC<MeetingManagementViewProps> = ({ onShowToast }) => {
   const [meetings, setMeetings] = useState<MeetingItem[]>([]);
   const [selectedMeeting, setSelectedMeeting] = useState<MeetingItem | null>(null);
+  const [staffProfiles, setStaffProfiles] = useState<StaffProfile[]>([]);
   
   const [showCreateModal, setShowCreateModal] = useState(false);
+  const [editingMeetingId, setEditingMeetingId] = useState<string | null>(null);
   const [showMinutesModal, setShowMinutesModal] = useState(false);
+
+  // Create / Edit meeting form state
+  const [formTitle, setFormTitle] = useState('');
+  const [formCategory, setFormCategory] = useState<MeetingItem['category']>('Giao ban khoa');
+  const [formDate, setFormDate] = useState(() => getTodayISODateVN());
+  const [formTime, setFormTime] = useState('07:30 - 08:30');
+  const [formLocation, setFormLocation] = useState('Phòng Giao ban Khoa Cận Lâm Sàng');
+  const [formChairperson, setFormChairperson] = useState('');
+  const [formSecretary, setFormSecretary] = useState('');
+  const [formAttendees, setFormAttendees] = useState<string[]>([]);
+  const [formStatus, setFormStatus] = useState<MeetingItem['status']>('Sắp diễn ra');
+  const [formAgenda, setFormAgenda] = useState('');
 
   // Form states for meeting minutes
   const [minutesSummary, setMinutesSummary] = useState('');
@@ -30,13 +62,91 @@ export const MeetingManagementView: React.FC<MeetingManagementViewProps> = ({ on
     const loadData = () => {
       const list = storageService.getMeetingItems();
       setMeetings(list);
-      if (list.length > 0 && !selectedMeeting) {
-        setSelectedMeeting(list[0]);
-      }
+      setStaffProfiles(filterActiveStaffProfiles(storageService.getStaffProfiles()));
+      setSelectedMeeting((prev) => {
+        if (!prev) return list[0] || null;
+        return list.find((m) => m.id === prev.id) || list[0] || null;
+      });
     };
     loadData();
     return storageService.subscribe(loadData);
   }, []);
+
+  const roomLocations = useMemo(() => {
+    const base = ['Phòng Giao ban Khoa Cận Lâm Sàng', 'Hội trường Bệnh viện', 'Họp trực tuyến Google Meet'];
+    const roomNames = storageService.getRooms().map((r) => r.name);
+    return Array.from(new Set([...base, ...roomNames]));
+  }, [meetings.length]);
+
+  const openCreateMeetingModal = () => {
+    const currentUser = storageService.getCurrentUser();
+    setEditingMeetingId(null);
+    setFormTitle('');
+    setFormCategory('Giao ban khoa');
+    setFormDate(getTodayISODateVN());
+    setFormTime('07:30 - 08:30');
+    setFormLocation('Phòng Giao ban Khoa Cận Lâm Sàng');
+    setFormChairperson(staffProfiles[0]?.fullName || currentUser.name);
+    setFormSecretary(currentUser.name);
+    setFormAttendees(staffProfiles.slice(0, 4).map((s) => s.fullName));
+    setFormStatus('Sắp diễn ra');
+    setFormAgenda('');
+    setShowCreateModal(true);
+  };
+
+  const openEditMeetingModal = (meeting: MeetingItem) => {
+    setEditingMeetingId(meeting.id);
+    setFormTitle(meeting.title);
+    setFormCategory(meeting.category);
+    setFormDate(meeting.date);
+    setFormTime(meeting.time);
+    setFormLocation(meeting.location);
+    setFormChairperson(meeting.chairperson);
+    setFormSecretary(meeting.secretary);
+    setFormAttendees(meeting.attendees || []);
+    setFormStatus(meeting.status);
+    setFormAgenda(meeting.agenda);
+    setShowCreateModal(true);
+  };
+
+  const handleSaveMeetingSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!formTitle.trim()) {
+      onShowToast?.('Thiếu tiêu đề', 'Vui lòng nhập tiêu đề cuộc họp.', 'warning');
+      return;
+    }
+    const existing = editingMeetingId ? meetings.find((m) => m.id === editingMeetingId) : null;
+    const savedItem: MeetingItem = {
+      id: existing ? existing.id : `MTG-${Date.now().toString().slice(-6)}`,
+      title: formTitle.trim(),
+      category: formCategory,
+      date: formDate || getTodayISODateVN(),
+      time: formTime.trim() || '07:30 - 08:30',
+      location: formLocation.trim() || 'Phòng Giao ban Khoa Cận Lâm Sàng',
+      chairperson: formChairperson.trim() || storageService.getCurrentUser().name,
+      secretary: formSecretary.trim() || storageService.getCurrentUser().name,
+      attendees: formAttendees,
+      status: formStatus,
+      agenda: formAgenda.trim() || 'Trao đổi chuyên môn và kế hoạch công tác khoa.',
+      minutes: existing?.minutes,
+      attachments: existing?.attachments,
+    };
+
+    const saved = storageService.saveMeetingItem(savedItem);
+    setSelectedMeeting(saved);
+    setShowCreateModal(false);
+    onShowToast?.(
+      existing ? 'Đã cập nhật lịch họp' : 'Đã lên lịch cuộc họp mới',
+      `${saved.title} (${saved.date} · ${saved.time})`,
+      'success'
+    );
+  };
+
+  const handleToggleAttendee = (fullName: string) => {
+    setFormAttendees((prev) =>
+      prev.includes(fullName) ? prev.filter((n) => n !== fullName) : [...prev, fullName]
+    );
+  };
 
   const handleAddActionItem = () => {
     if (!actionTitle) return;
@@ -66,7 +176,8 @@ export const MeetingManagementView: React.FC<MeetingManagementViewProps> = ({ on
       approvedBy: selectedMeeting.chairperson
     };
 
-    storageService.saveMeetingMinutes(selectedMeeting.id, minutes);
+    const updated = storageService.saveMeetingMinutes(selectedMeeting.id, minutes);
+    if (updated) setSelectedMeeting(updated);
     setShowMinutesModal(false);
     onShowToast?.('Biên bản cuộc họp', 'Đã lưu biên bản cuộc họp thành công!', 'success');
   };
@@ -74,6 +185,8 @@ export const MeetingManagementView: React.FC<MeetingManagementViewProps> = ({ on
   // Convert Meeting Action Item directly to TaskManager task!
   const handleConvertToTask = (meeting: MeetingItem, action: MeetingActionItem) => {
     const nowStr = new Date().toLocaleString('vi-VN');
+    const allUsers = storageService.getUsers();
+    const allDepts = storageService.getDepartments();
     const newTask: TaskItem = {
       id: `TSK-MTG-${Date.now()}`,
       title: action.taskTitle,
@@ -82,13 +195,16 @@ export const MeetingManagementView: React.FC<MeetingManagementViewProps> = ({ on
       createdDate: nowStr,
       updatedDate: nowStr,
       creator: meeting.chairperson,
+      creatorId: findStaffOrUserIdByName(meeting.chairperson, staffProfiles, allUsers),
       assignee: action.assigneeName,
+      assigneeId: findStaffOrUserIdByName(action.assigneeName, staffProfiles, allUsers),
       assigneeEmail: `${action.assigneeName.toLowerCase().replace(/[^a-z]/g, '')}@benhvien.vn`,
       telegramChatId: '',
       taskType: 'Hành chính',
       priority: action.priority,
       status: 'Chờ xử lý',
       level: 'Khoa Cận Lâm Sàng',
+      departmentId: findDepartmentIdByName('Khoa Cận Lâm Sàng', allDepts),
       recurrence: 'Không',
       recurrenceCount: 0,
       notes: `Tự động tạo từ biên bản cuộc họp ID ${meeting.id}`,
@@ -99,13 +215,19 @@ export const MeetingManagementView: React.FC<MeetingManagementViewProps> = ({ on
 
     storageService.saveTask(newTask);
 
-    // Update status in meeting minutes
     if (meeting.minutes) {
       const updatedActionItems = meeting.minutes.actionItems.map(act => 
         act.id === action.id ? { ...act, status: 'Đã giao thành task' as const, createdTaskId: newTask.id } : act
       );
-      meeting.minutes.actionItems = updatedActionItems;
-      storageService.saveMeetingItem(meeting);
+      const updatedMeeting: MeetingItem = {
+        ...meeting,
+        minutes: {
+          ...meeting.minutes,
+          actionItems: updatedActionItems,
+        },
+      };
+      storageService.saveMeetingItem(updatedMeeting);
+      setSelectedMeeting(updatedMeeting);
     }
 
     onShowToast?.(
@@ -129,8 +251,8 @@ export const MeetingManagementView: React.FC<MeetingManagementViewProps> = ({ on
           </p>
         </div>
         <button
-          onClick={() => setShowCreateModal(true)}
-          className="inline-flex items-center gap-2 px-4 py-2 bg-[#1976D2] hover:bg-[#155A9C] text-white rounded-lg font-semibold text-xs transition-all shrink-0"
+          onClick={openCreateMeetingModal}
+          className="inline-flex items-center gap-2 px-4 py-2 bg-[#1976D2] hover:bg-[#155A9C] text-white rounded-lg font-semibold text-xs transition-all shrink-0 cursor-pointer"
         >
           <Plus className="w-4 h-4" /> Lên Lịch Họp Mới
         </button>
@@ -156,7 +278,7 @@ export const MeetingManagementView: React.FC<MeetingManagementViewProps> = ({ on
                   {m.category}
                 </span>
                 <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
-                  m.status === 'Đã hoàn thành' ? 'bg-emerald-100 dark:bg-emerald-950 text-emerald-800 dark:text-emerald-300' : 'bg-amber-100 dark:bg-amber-950 text-amber-800 dark:text-amber-300'
+                  m.status === 'Đã hoàn thành' ? 'bg-emerald-100 dark:bg-emerald-950 text-emerald-800 dark:text-emerald-300' : m.status === 'Hủy' ? 'bg-rose-100 dark:bg-rose-950 text-rose-700 dark:text-rose-300' : 'bg-amber-100 dark:bg-amber-950 text-amber-800 dark:text-amber-300'
                 }`}>
                   {m.status}
                 </span>
@@ -173,16 +295,31 @@ export const MeetingManagementView: React.FC<MeetingManagementViewProps> = ({ on
           {selectedMeeting ? (
             <>
               <div className="border-b border-[#DFE7F0] dark:border-slate-800 pb-4 space-y-2">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-2">
                   <span className="text-xs font-bold text-[#1976D2] dark:text-blue-400 uppercase tracking-wider">{selectedMeeting.category}</span>
-                  <span className="text-xs text-[#718096] dark:text-slate-400">Chủ trì: <strong className="text-[#263445] dark:text-slate-200">{selectedMeeting.chairperson}</strong></span>
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs text-[#718096] dark:text-slate-400">Chủ trì: <strong className="text-[#263445] dark:text-slate-200">{selectedMeeting.chairperson}</strong></span>
+                    <button
+                      type="button"
+                      onClick={() => openEditMeetingModal(selectedMeeting)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[#DFE7F0] dark:border-slate-700 text-xs font-semibold text-[#155A9C] dark:text-blue-300 hover:bg-[#EAF4FF] dark:hover:bg-slate-800 cursor-pointer"
+                    >
+                      <Edit3 className="w-3.5 h-3.5" /> Sửa
+                    </button>
+                  </div>
                 </div>
                 <h2 className="text-lg font-bold text-[#263445] dark:text-white">{selectedMeeting.title}</h2>
                 <div className="flex flex-wrap gap-4 text-xs text-[#263445] dark:text-slate-300 bg-[#F4F7FB] dark:bg-slate-800/50 p-3 rounded-lg border border-[#DFE7F0] dark:border-slate-800">
                   <span>📅 Ngày: <strong>{selectedMeeting.date}</strong></span>
                   <span>⏰ Giờ: <strong>{selectedMeeting.time}</strong></span>
                   <span>📍 Địa điểm: <strong>{selectedMeeting.location}</strong></span>
+                  {selectedMeeting.secretary && <span>✍️ Thư ký: <strong>{selectedMeeting.secretary}</strong></span>}
                 </div>
+                {selectedMeeting.attendees && selectedMeeting.attendees.length > 0 && (
+                  <p className="text-[11px] text-[#718096] dark:text-slate-400">
+                    Thành phần ({selectedMeeting.attendees.length}): {selectedMeeting.attendees.join(', ')}
+                  </p>
+                )}
               </div>
 
               {/* Agenda */}
@@ -206,7 +343,7 @@ export const MeetingManagementView: React.FC<MeetingManagementViewProps> = ({ on
                         setActionList([]);
                         setShowMinutesModal(true);
                       }}
-                      className="px-3 py-1.5 bg-[#1976D2] hover:bg-[#155A9C] text-white rounded-lg text-xs font-semibold transition-all"
+                      className="px-3 py-1.5 bg-[#1976D2] hover:bg-[#155A9C] text-white rounded-lg text-xs font-semibold transition-all cursor-pointer"
                     >
                       + Lập Biên Bản Họp
                     </button>
@@ -252,7 +389,7 @@ export const MeetingManagementView: React.FC<MeetingManagementViewProps> = ({ on
                             ) : (
                               <button
                                 onClick={() => handleConvertToTask(selectedMeeting, action)}
-                                className="px-3 py-1.5 bg-[#1976D2] hover:bg-[#155A9C] text-white rounded-lg font-semibold text-xs transition-all flex items-center gap-1 self-start sm:self-auto"
+                                className="px-3 py-1.5 bg-[#1976D2] hover:bg-[#155A9C] text-white rounded-lg font-semibold text-xs transition-all flex items-center gap-1 self-start sm:self-auto cursor-pointer"
                               >
                                 🚀 Giao Thành Task
                               </button>
@@ -274,6 +411,199 @@ export const MeetingManagementView: React.FC<MeetingManagementViewProps> = ({ on
           )}
         </div>
       </div>
+
+      {/* Create / Edit Meeting Modal */}
+      {showCreateModal && (
+        <div
+          className="fixed inset-0 bg-slate-900/50 backdrop-blur-xs z-50 flex items-center justify-center p-4 overflow-y-auto"
+          onClick={() => setShowCreateModal(false)}
+        >
+          <div
+            className="bg-white dark:bg-slate-900 rounded-xl max-w-2xl w-full max-h-[92vh] overflow-y-auto p-5 space-y-4 shadow-xl border border-[#DFE7F0] dark:border-slate-800"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between pb-3 border-b border-[#DFE7F0] dark:border-slate-800">
+              <div className="flex items-center gap-2">
+                <Calendar className="w-4 h-4 text-[#1976D2]" />
+                <h3 className="text-base font-bold text-[#263445] dark:text-white">
+                  {editingMeetingId ? 'Chỉnh Sửa Lịch Cuộc Họp' : 'Lên Lịch Cuộc Họp Mới'}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowCreateModal(false)}
+                className="p-1 rounded-lg text-[#718096] hover:text-[#263445] cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveMeetingSubmit} className="space-y-3.5 text-xs">
+              <div>
+                <label className="block font-semibold text-[#263445] dark:text-slate-300 mb-1">Tiêu đề cuộc họp *</label>
+                <input
+                  type="text"
+                  required
+                  value={formTitle}
+                  onChange={(e) => setFormTitle(e.target.value)}
+                  placeholder="VD: Giao ban chuyên môn Khoa Cận Lâm Sàng tuần 50"
+                  className="w-full p-2.5 bg-[#F4F7FB] dark:bg-slate-800 border border-[#DFE7F0] dark:border-slate-700 text-[#263445] dark:text-slate-100 rounded-lg outline-none focus:border-[#1976D2]"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block font-semibold text-[#263445] dark:text-slate-300 mb-1">Phân loại</label>
+                  <select
+                    value={formCategory}
+                    onChange={(e) => setFormCategory(e.target.value as MeetingItem['category'])}
+                    className="w-full p-2.5 bg-[#F4F7FB] dark:bg-slate-800 border border-[#DFE7F0] dark:border-slate-700 rounded-lg outline-none"
+                  >
+                    {MEETING_CATEGORIES.map((cat) => (
+                      <option key={cat} value={cat}>{cat}</option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-semibold text-[#263445] dark:text-slate-300 mb-1">Ngày họp *</label>
+                  <input
+                    type="date"
+                    required
+                    value={formDate}
+                    onChange={(e) => setFormDate(e.target.value)}
+                    className="w-full p-2.5 bg-[#F4F7FB] dark:bg-slate-800 border border-[#DFE7F0] dark:border-slate-700 rounded-lg outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-[#263445] dark:text-slate-300 mb-1">Khung giờ</label>
+                  <input
+                    type="text"
+                    value={formTime}
+                    onChange={(e) => setFormTime(e.target.value)}
+                    placeholder="07:30 - 08:30"
+                    className="w-full p-2.5 bg-[#F4F7FB] dark:bg-slate-800 border border-[#DFE7F0] dark:border-slate-700 rounded-lg outline-none"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-semibold text-[#263445] dark:text-slate-300 mb-1">Địa điểm / Phòng họp</label>
+                  <select
+                    value={formLocation}
+                    onChange={(e) => setFormLocation(e.target.value)}
+                    className="w-full p-2.5 bg-[#F4F7FB] dark:bg-slate-800 border border-[#DFE7F0] dark:border-slate-700 rounded-lg outline-none"
+                  >
+                    {Array.from(new Set([...roomLocations, ...(formLocation ? [formLocation] : [])])).map((loc) => (
+                      <option key={loc} value={loc}>{loc}</option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-semibold text-[#263445] dark:text-slate-300 mb-1">Trạng thái</label>
+                  <select
+                    value={formStatus}
+                    onChange={(e) => setFormStatus(e.target.value as MeetingItem['status'])}
+                    className="w-full p-2.5 bg-[#F4F7FB] dark:bg-slate-800 border border-[#DFE7F0] dark:border-slate-700 rounded-lg outline-none"
+                  >
+                    {MEETING_STATUSES.map((st) => (
+                      <option key={st} value={st}>{st}</option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-semibold text-[#263445] dark:text-slate-300 mb-1">Chủ trì cuộc họp</label>
+                  <select
+                    value={formChairperson}
+                    onChange={(e) => setFormChairperson(e.target.value)}
+                    className="w-full p-2.5 bg-[#F4F7FB] dark:bg-slate-800 border border-[#DFE7F0] dark:border-slate-700 rounded-lg outline-none"
+                  >
+                    <option value="">-- Chọn người chủ trì --</option>
+                    {staffProfiles.map((s) => (
+                      <option key={`chair-${s.userId}`} value={s.fullName}>
+                        {s.fullName} ({s.title})
+                      </option>
+                    ))}
+                    {formChairperson && !staffProfiles.some((s) => s.fullName === formChairperson) && (
+                      <option value={formChairperson}>{formChairperson}</option>
+                    )}
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-semibold text-[#263445] dark:text-slate-300 mb-1">Thư ký ghi biên bản</label>
+                  <select
+                    value={formSecretary}
+                    onChange={(e) => setFormSecretary(e.target.value)}
+                    className="w-full p-2.5 bg-[#F4F7FB] dark:bg-slate-800 border border-[#DFE7F0] dark:border-slate-700 rounded-lg outline-none"
+                  >
+                    <option value="">-- Chọn thư ký --</option>
+                    {staffProfiles.map((s) => (
+                      <option key={`sec-${s.userId}`} value={s.fullName}>
+                        {s.fullName} ({s.title})
+                      </option>
+                    ))}
+                    {formSecretary && !staffProfiles.some((s) => s.fullName === formSecretary) && (
+                      <option value={formSecretary}>{formSecretary}</option>
+                    )}
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label className="block font-semibold text-[#263445] dark:text-slate-300 mb-1">
+                  Thành phần tham dự ({formAttendees.length} người được chọn)
+                </label>
+                <div className="max-h-32 overflow-y-auto p-2.5 bg-[#F4F7FB] dark:bg-slate-800/60 border border-[#DFE7F0] dark:border-slate-700 rounded-lg grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                  {staffProfiles.map((s) => {
+                    const checked = formAttendees.includes(s.fullName);
+                    return (
+                      <label key={`att-${s.userId}`} className="flex items-center gap-2 cursor-pointer text-[11px] hover:text-[#1976D2]">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => handleToggleAttendee(s.fullName)}
+                          className="rounded border-slate-300 text-[#1976D2]"
+                        />
+                        <span className="truncate">{s.fullName}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div>
+                <label className="block font-semibold text-[#263445] dark:text-slate-300 mb-1">Nội dung chuẩn bị họp (Agenda)</label>
+                <textarea
+                  rows={3}
+                  value={formAgenda}
+                  onChange={(e) => setFormAgenda(e.target.value)}
+                  placeholder="- Kiểm điểm tình hình vận hành máy móc, vật tư tiêu hao&#10;- Phân công trực tuần tới & kiểm soát chất lượng ISO 15189"
+                  className="w-full p-2.5 bg-[#F4F7FB] dark:bg-slate-800 border border-[#DFE7F0] dark:border-slate-700 text-[#263445] dark:text-slate-100 rounded-lg outline-none focus:border-[#1976D2]"
+                />
+              </div>
+
+              <div className="flex justify-end gap-2 pt-3 border-t border-[#DFE7F0] dark:border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setShowCreateModal(false)}
+                  className="px-4 py-2 bg-[#F4F7FB] dark:bg-slate-800 text-[#263445] dark:text-slate-300 border border-[#DFE7F0] dark:border-slate-700 rounded-lg font-semibold cursor-pointer"
+                >
+                  Hủy
+                </button>
+                <button
+                  type="submit"
+                  className="px-4 py-2 bg-[#1976D2] hover:bg-[#155A9C] text-white rounded-lg font-semibold cursor-pointer"
+                >
+                  {editingMeetingId ? 'Lưu Thay Đổi' : 'Lưu Lịch Họp'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
 
       {/* Minutes Modal */}
       {showMinutesModal && selectedMeeting && (
@@ -318,17 +648,22 @@ export const MeetingManagementView: React.FC<MeetingManagementViewProps> = ({ on
                   className="w-full p-2 bg-white dark:bg-slate-900 border border-[#DFE7F0] dark:border-slate-700 text-[#263445] dark:text-slate-100 rounded-lg outline-none focus:border-[#1976D2]"
                 />
                 <div className="grid grid-cols-2 gap-2">
-                  <input
-                    type="text"
-                    placeholder="Người phụ trách..."
+                  <select
                     value={actionAssignee}
                     onChange={e => setActionAssignee(e.target.value)}
                     className="p-2 bg-white dark:bg-slate-900 border border-[#DFE7F0] dark:border-slate-700 text-[#263445] dark:text-slate-100 rounded-lg outline-none focus:border-[#1976D2]"
-                  />
+                  >
+                    {staffProfiles.map((s) => (
+                      <option key={`act-${s.userId}`} value={s.fullName}>{s.fullName}</option>
+                    ))}
+                    {actionAssignee && !staffProfiles.some((s) => s.fullName === actionAssignee) && (
+                      <option value={actionAssignee}>{actionAssignee}</option>
+                    )}
+                  </select>
                   <button
                     type="button"
                     onClick={handleAddActionItem}
-                    className="p-2 bg-[#155A9C] dark:bg-slate-800 text-white rounded-lg font-semibold hover:bg-[#1976D2] dark:hover:bg-slate-700 transition-all"
+                    className="p-2 bg-[#155A9C] dark:bg-slate-800 text-white rounded-lg font-semibold hover:bg-[#1976D2] dark:hover:bg-slate-700 transition-all cursor-pointer"
                   >
                     + Thêm Nhiệm Vụ
                   </button>
@@ -349,13 +684,13 @@ export const MeetingManagementView: React.FC<MeetingManagementViewProps> = ({ on
                 <button
                   type="button"
                   onClick={() => setShowMinutesModal(false)}
-                  className="px-4 py-2 bg-[#F4F7FB] dark:bg-slate-800 text-[#263445] dark:text-slate-300 border border-[#DFE7F0] dark:border-slate-700 rounded-lg font-semibold hover:bg-[#DFE7F0]/60 dark:hover:bg-slate-700 transition-all"
+                  className="px-4 py-2 bg-[#F4F7FB] dark:bg-slate-800 text-[#263445] dark:text-slate-300 border border-[#DFE7F0] dark:border-slate-700 rounded-lg font-semibold hover:bg-[#DFE7F0]/60 dark:hover:bg-slate-700 transition-all cursor-pointer"
                 >
                   Hủy
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-2 bg-[#1976D2] text-white rounded-lg font-semibold hover:bg-[#155A9C] transition-all"
+                  className="px-4 py-2 bg-[#1976D2] text-white rounded-lg font-semibold hover:bg-[#155A9C] transition-all cursor-pointer"
                 >
                   Lưu Biên Bản Họp
                 </button>

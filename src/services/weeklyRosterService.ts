@@ -60,17 +60,26 @@ function upsertLocalOverride(entry: WeeklyRosterOverrideEntry): void {
   upsertLocalOverridesBatch([entry]);
 }
 
+function makeLocalOverrideKey(item: {
+  sheetName: string;
+  employeeName: string;
+  department?: string;
+}): string {
+  const deptNorm = normalizeRosterNameKey(item.department);
+  return deptNorm
+    ? `${item.sheetName.trim()}::${deptNorm}::${normalizeRosterNameKey(item.employeeName)}`
+    : `${item.sheetName.trim()}::${normalizeRosterNameKey(item.employeeName)}`;
+}
+
 function upsertLocalOverridesBatch(entries: WeeklyRosterOverrideEntry[]): void {
   if (entries.length === 0) return;
   const existing = readLocalOverrides();
   const byKey = new Map<string, WeeklyRosterOverrideEntry>();
   for (const item of existing) {
-    const k = `${item.sheetName.trim()}::${normalizeRosterNameKey(item.employeeName)}`;
-    byKey.set(k, item);
+    byKey.set(makeLocalOverrideKey(item), item);
   }
   for (const entry of entries) {
-    const k = `${entry.sheetName.trim()}::${normalizeRosterNameKey(entry.employeeName)}`;
-    byKey.set(k, entry);
+    byKey.set(makeLocalOverrideKey(entry), entry);
   }
   writeLocalOverrides(Array.from(byKey.values()));
 }
@@ -230,6 +239,7 @@ export const weeklyRosterService = {
       result.override || {
         sheetName: payload.sheetName,
         employeeName: payload.employeeName,
+        ...(payload.department ? { department: payload.department } : {}),
         days: nextDays,
         note: payload.note,
         updatedAtMs: Date.now(),

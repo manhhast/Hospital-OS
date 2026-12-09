@@ -127,26 +127,6 @@ export const aiService = {
     const cleanChatId = typeof params.defaultChatId === 'string' ? params.defaultChatId.trim() : '';
     const qaEnabled = params.enabled !== false;
 
-    if (!postgresSyncService.isActiveBackend()) {
-      const current = storageService.getSettings();
-      const nextToken = params.clearToken ? '' : (cleanToken || current.telegramBotToken || '');
-      storageService.saveSettings({
-        ...current,
-        telegramBotToken: nextToken,
-        hasTelegramBotToken: Boolean(nextToken),
-        telegramBotTokenHint: nextToken.length >= 8 ? `••••${nextToken.slice(-6)}` : '',
-        defaultTelegramChatId: cleanChatId,
-        telegramQaEnabled: qaEnabled
-      });
-      await syncLiveContextToServer(true);
-      const st = await this.getTelegramBotStatus();
-      return {
-        hasBotToken: Boolean(nextToken),
-        tokenHint: nextToken.length >= 8 ? `••••${nextToken.slice(-6)}` : '',
-        status: st || undefined
-      };
-    }
-
     const liveContext = buildLiveHospitalContext();
     const res = await fetch('/api/telegram/config', {
       method: 'POST',
@@ -178,6 +158,36 @@ export const aiService = {
     return {
       hasBotToken: Boolean(json.hasBotToken),
       tokenHint: json.tokenHint,
+      status: json.status as TelegramBotStatus | undefined
+    };
+  },
+
+  async sendTelegramTestMessage(params: {
+    botToken?: string;
+    defaultChatId?: string;
+    customMessage?: string;
+  }): Promise<{
+    messageCount: number;
+    targetChatId: string;
+    status?: TelegramBotStatus;
+  }> {
+    const res = await fetch('/api/telegram/send-test-message', {
+      method: 'POST',
+      headers: postgresSyncService.getAuthHeaders({ 'Content-Type': 'application/json' }),
+      credentials: 'include',
+      body: JSON.stringify({
+        botToken: params.botToken || '',
+        defaultChatId: params.defaultChatId || '',
+        customMessage: params.customMessage || ''
+      })
+    });
+    const json = await res.json();
+    if (!res.ok || !json?.success) {
+      throw new Error(json?.error || 'Không thể gửi tin nhắn thử qua Telegram');
+    }
+    return {
+      messageCount: Number(json.messageCount || 1),
+      targetChatId: String(json.targetChatId || params.defaultChatId || ''),
       status: json.status as TelegramBotStatus | undefined
     };
   },
@@ -416,15 +426,18 @@ export const aiService = {
   },
 
   /**
-   * Fixed-Time Scheduled Alert System (07:00, 12:45, 17:00 VN Time)
+   * Fixed-Time Scheduled Alert System (06:00, 11:30, 13:02, 17:00 VN Time)
    */
   async getScheduledAlertStatus(): Promise<{
     vnNow: { dateISO: string; timeHHmm: string; dateTimeVN: string };
     rules: ScheduledAlertRuleConfig[];
+    nextRuns?: Record<string, string>;
     history: ScheduledAlertHistoryItem[];
     telegramConfigured: boolean;
     hasBotToken: boolean;
     defaultChatId: string;
+    telegramLastSuccessfulSentAt?: string;
+    telegramLastError?: string;
   }> {
     const res = await fetch('/api/alerts/schedule-status', {
       headers: postgresSyncService.getAuthHeaders(),
@@ -516,6 +529,47 @@ export const aiService = {
     return {
       historyItem: json.historyItem as ScheduledAlertHistoryItem,
       preview: json.preview as ScheduledAlertPreviewResult
+    };
+  },
+
+  async restoreDefaultScheduledAlertRules(): Promise<ScheduledAlertRuleConfig[]> {
+    const res = await fetch('/api/alerts/schedule-rules/reset', {
+      method: 'POST',
+      headers: postgresSyncService.getAuthHeaders({ 'Content-Type': 'application/json' }),
+      credentials: 'include',
+      body: JSON.stringify({})
+    });
+    const json = await res.json();
+    if (!res.ok || !json?.success || !Array.isArray(json.rules)) {
+      throw new Error(json?.error || 'Không thể khôi phục cấu hình lịch mặc định');
+    }
+    const savedRules = json.rules as ScheduledAlertRuleConfig[];
+    const currentSettings = storageService.getSettings();
+    storageService.saveSettings({
+      ...currentSettings,
+      scheduledAlertsConfig: savedRules
+    });
+    return savedRules;
+  },
+
+  async retryScheduledAlertHistoryItem(historyId: string): Promise<{
+    historyItem: ScheduledAlertHistoryItem;
+    preview?: ScheduledAlertPreviewResult;
+  }> {
+    const liveContext = buildLiveHospitalContext();
+    const res = await fetch(`/api/alerts/history/${encodeURIComponent(historyId)}/retry`, {
+      method: 'POST',
+      headers: postgresSyncService.getAuthHeaders({ 'Content-Type': 'application/json' }),
+      credentials: 'include',
+      body: JSON.stringify({ liveContext })
+    });
+    const json = await res.json();
+    if (!res.ok || !json?.historyItem) {
+      throw new Error(json?.error || 'Không thể thử gửi lại thông báo');
+    }
+    return {
+      historyItem: json.historyItem as ScheduledAlertHistoryItem,
+      preview: json.preview as ScheduledAlertPreviewResult | undefined
     };
   }
 };

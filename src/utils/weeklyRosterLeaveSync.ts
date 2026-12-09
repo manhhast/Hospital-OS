@@ -374,7 +374,7 @@ export function buildClsBatchSubmitPayloads(params: {
   >();
 
   for (const item of params.selectedItems) {
-    const key = normalizeClsMatchName(item.employee.fullName);
+    const key = `${normalizeClsMatchName(item.employee.department)}::${normalizeClsMatchName(item.employee.fullName)}`;
     let group = byEmployee.get(key);
     if (!group) {
       group = {
@@ -404,6 +404,7 @@ export function buildClsBatchSubmitPayloads(params: {
     payloads.push({
       sheetName: params.sheetName,
       employeeName: group.employee.fullName,
+      department: group.employee.department,
       updates: group.updates,
       ...(mergedNote !== undefined ? { note: mergedNote } : {}),
     });

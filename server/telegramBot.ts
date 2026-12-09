@@ -64,6 +64,7 @@ export interface TelegramBotStatusSnapshot {
   botFirstName?: string;
   lastPollAt?: string;
   lastMessageAt?: string;
+  lastSuccessfulSentAt?: string;
   totalAnswered: number;
   hasLiveContext: boolean;
   contextUpdatedAt?: string;
@@ -113,6 +114,7 @@ class TelegramAssistantManager {
   private botFirstName: string | undefined;
   private lastPollAt: string | undefined;
   private lastMessageAt: string | undefined;
+  private lastSuccessfulSentAt: string | undefined;
   private totalAnswered = 0;
   private lastError: string | undefined;
   private reconnectingNotice: string | undefined;
@@ -358,6 +360,7 @@ class TelegramAssistantManager {
       botFirstName: this.botFirstName,
       lastPollAt: this.lastPollAt,
       lastMessageAt: this.lastMessageAt,
+      lastSuccessfulSentAt: this.lastSuccessfulSentAt,
       totalAnswered: this.totalAnswered,
       hasLiveContext: Boolean(this.liveContext),
       contextUpdatedAt: this.contextUpdatedAt,
@@ -515,12 +518,13 @@ class TelegramAssistantManager {
     rawText: string,
     tokenOverride?: string,
     extraParams?: { reply_markup?: any; reply_to_message_id?: number }
-  ) {
+  ): Promise<{ messageCount: number }> {
     const token = tokenOverride || this.botToken;
     if (!token) throw new Error("Thiếu Telegram Bot Token");
 
     // Chunk raw markdown FIRST along natural line/section boundaries so HTML tags never split mid-tag
     const rawChunks = this.splitTelegramMessage(rawText, 3200);
+    let sentCount = 0;
 
     for (let i = 0; i < rawChunks.length; i++) {
       const rawChunk = rawChunks[i];
@@ -543,6 +547,7 @@ class TelegramAssistantManager {
             disable_web_page_preview: true,
             ...tailParams,
           });
+          sentCount += 1;
         } catch {
           // Fallback plain text if Telegram rejects any HTML formatting
           await this.telegramApiCall(token, "sendMessage", {
@@ -551,9 +556,17 @@ class TelegramAssistantManager {
             disable_web_page_preview: true,
             ...tailParams,
           });
+          sentCount += 1;
         }
       }
     }
+
+    if (sentCount > 0) {
+      this.lastSuccessfulSentAt = new Date().toISOString();
+      this.lastError = undefined;
+    }
+
+    return { messageCount: sentCount };
   }
 
   public getBotMenuCommands() {
