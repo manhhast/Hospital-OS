@@ -6,9 +6,33 @@ import {
   loadCloudBucketsForServer,
   loadReportArchiveMonthForServer,
 } from "./postgresSync";
-import { listAttendanceLeaveRequestsForServer } from "./attendanceStore";
+import {
+  getOfficialAttendanceSnapshotForServer,
+  listAttendanceLeaveRequestsForServer,
+  type ServerOfficialAttendanceSnapshot,
+} from "./attendanceStore";
 import { listWeeklyRosterOverridesForServer } from "./weeklyRosterStore";
 import { formatWeeklyRosterSheetName, normalizeRosterNameKey } from "../src/utils/weeklyRosterEngine";
+import {
+  buildSymbolLookupMap,
+  calculateEmployeeMonthSummary,
+  computeSeniorityBonusDays,
+  normalizeAttendanceSymbolKey,
+  toIsoDateStr,
+} from "../src/utils/attendanceEngine";
+import { filterStaffForAttendancePeriod, isActiveEmployedStaff } from "../src/utils/staffStatus";
+import { applyAttendanceStaffOrder, filterAttendanceVisibleStaff } from "../src/utils/attendanceStaffOrder";
+import type { AttendanceRecordCell, AttendanceSymbolRule } from "../src/types/attendance";
+import type { StaffProfile } from "../src/types/hospital";
+
+export interface AssistantActorContext {
+  userId?: string;
+  userName?: string;
+  telegramSenderId?: string;
+  telegramUsername?: string;
+  telegramChatId?: string;
+  chatType?: string;
+}
 
 export const VALID_PRIMARY_MODEL = "gemini-4-hydrogen";
 export const VALID_FALLBACK_MODEL = "gemini-3.1-flash-lite";
@@ -426,12 +450,653 @@ function buildDaySummariesFromArchiveItems(
   return out;
 }
 
+function roundHalfUpAtt(val: number): number {
+  return Math.round(val * 100) / 100;
+}
+
+function detectQuestionExplicitYear(question: string, fallbackYear: number): number {
+  const q = normalizeText(question);
+  const yearMatch =
+    q.match(/\b(?:nam|\/)\s*(202\d|203\d)\b/) ||
+    q.match(/\b(202\d|203\d)\b/);
+  if (yearMatch) {
+    const parsed = parseInt(yearMatch[1], 10);
+    if (parsed >= 2020 && parsed <= 2035) return parsed;
+  }
+  return fallbackYear;
+}
+
+function detectAsksForSelf(rawQuestion: string): boolean {
+  const rawLower = String(rawQuestion || "").trim().toLowerCase();
+  if (!rawLower) return false;
+  if (
+    /\bcủa\s+(tôi|mình|em|bản thân)\b/.test(rawLower) ||
+    /\b(bản thân tôi|chính tôi|riêng tôi)\b/.test(rawLower) ||
+    /\b(tôi|mình|em)\s+(đã dùng|đã nghỉ|còn lại|còn bao nhiêu|nghỉ mấy|dùng mấy|dùng bao nhiêu)\b/.test(
+      rawLower
+    )
+  ) {
+    return true;
+  }
+  const ascii = normalizeText(rawQuestion);
+  if (
+    /\bcua\s+(toi|minh|em)\b/.test(ascii) ||
+    /\bban than\b/.test(ascii) ||
+    /\b(toi|minh|em)\s+(da dung|da nghi|con lai|con bao nhieu|nghi may|dung may|dung bao nhieu)\b/.test(
+      ascii
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function buildAttendanceIntelligence(params: {
+  year: number;
+  snapshot: ServerOfficialAttendanceSnapshot;
+  staffItems: any[];
+  usersList: any[];
+  rawLeaves: any[];
+  actorContext?: AssistantActorContext;
+  question: string;
+}) {
+  const { year, snapshot, staffItems, usersList, rawLeaves, actorContext, question } = params;
+  const allRulesMap = buildSymbolLookupMap(snapshot.symbols, { includeInactive: true });
+
+  const resolveCellWeights = (cell?: AttendanceRecordCell | null): Partial<AttendanceSymbolRule> | undefined => {
+    if (!cell) return undefined;
+    const key = normalizeAttendanceSymbolKey(cell.symbolCode || cell.rawSymbol);
+    const liveRule = key ? allRulesMap.get(key) : undefined;
+    if (snapshot.settings.calculationRules.autoUseRuleSnapshotForPastRecords && cell.ruleSnapshot) {
+      return cell.ruleSnapshot;
+    }
+    return liveRule;
+  };
+
+  // Period compilation status for months 1..12
+  const recordsByMonth = new Map<number, AttendanceRecordCell[]>();
+  const periodMetaByMonth = new Map<number, (typeof snapshot.periods)[number]>();
+  for (const p of snapshot.periods) {
+    if (p.year === year) periodMetaByMonth.set(p.month, p);
+  }
+  for (const rec of snapshot.records) {
+    if (rec.year !== year) continue;
+    const arr = recordsByMonth.get(rec.month) || [];
+    arr.push(rec);
+    recordsByMonth.set(rec.month, arr);
+  }
+
+  const periodStatuses = Array.from({ length: 12 }, (_, i) => {
+    const month = i + 1;
+    const meta = periodMetaByMonth.get(month);
+    const cells = recordsByMonth.get(month) || [];
+    const filledEmployees = new Set(cells.map((c) => c.userId)).size;
+    const status: "locked" | "open" | "empty" =
+      meta?.status === "locked" ? "locked" : cells.length > 0 ? "open" : "empty";
+    return {
+      month,
+      periodKey: `${year}-${String(month).padStart(2, "0")}`,
+      status,
+      statusLabel:
+        status === "locked"
+          ? "Đã khóa sổ"
+          : status === "open"
+          ? "Đang mở / Đang tổng hợp"
+          : "Chưa nhập bảng chấm công",
+      recordCount: cells.length,
+      filledEmployees,
+      updatedAtMs: meta?.updatedAtMs || 0,
+    };
+  });
+
+  // Build visible/meaningful staff list for this year
+  const recordUserIds = new Set(snapshot.records.filter((r) => r.year === year).map((r) => r.userId));
+  const balanceUserIds = new Set(snapshot.balances.filter((b) => b.year === year).map((b) => b.userId));
+  const baseStaffList: StaffProfile[] = Array.isArray(staffItems) ? staffItems : [];
+  const visibleMap = new Map<string, StaffProfile>();
+  for (let m = 1; m <= 12; m++) {
+    for (const s of filterStaffForAttendancePeriod(baseStaffList, year, m)) {
+      if (s?.userId) visibleMap.set(s.userId, s);
+    }
+  }
+  for (const s of baseStaffList) {
+    if (!s?.userId) continue;
+    if (recordUserIds.has(s.userId) || balanceUserIds.has(s.userId) || isActiveEmployedStaff(s)) {
+      if (!visibleMap.has(s.userId)) visibleMap.set(s.userId, s);
+    }
+  }
+  const orderedStaff = applyAttendanceStaffOrder(
+    filterAttendanceVisibleStaff(
+      Array.from(visibleMap.values()),
+      snapshot.settings.excludedStaffIds
+    ),
+    snapshot.settings.staffDisplayOrder
+  );
+  // Ensure anyone who already has records/balances in this year is never hidden by excludedStaffIds
+  const finalStaffMap = new Map<string, StaffProfile>();
+  for (const s of orderedStaff) finalStaffMap.set(s.userId, s);
+  for (const s of baseStaffList) {
+    if (s?.userId && !finalStaffMap.has(s.userId) && (recordUserIds.has(s.userId) || balanceUserIds.has(s.userId))) {
+      finalStaffMap.set(s.userId, s);
+    }
+  }
+  const finalStaffList = Array.from(finalStaffMap.values());
+
+  const balanceByUserId = new Map(
+    snapshot.balances.filter((b) => b.year === year).map((b) => [b.userId, b])
+  );
+  const cellByUserDate = new Map<string, AttendanceRecordCell>();
+  for (const rec of snapshot.records) {
+    if (rec.year !== year) continue;
+    const iso = toIsoDateStr(year, rec.month, rec.dayOfMonth);
+    cellByUserDate.set(`${rec.userId}|${iso}`, rec);
+  }
+
+  // Group normalized leave requests (both AttendanceLeaveRequest + legacy leave_requests) by userId / name
+  interface RegDateItem {
+    dateIso: string;
+    month: number;
+    weight: number;
+    symbolHint: string;
+    category: string;
+    status: "approved" | "pending";
+    reason?: string;
+    substituteUserName?: string;
+  }
+
+  const expandIsoRange = (startIso: string, endIso: string): string[] => {
+    const out: string[] = [];
+    const s = normalizeIsoDateStr(startIso);
+    const e = normalizeIsoDateStr(endIso) || s;
+    if (!s) return out;
+    let cur = s;
+    for (let guard = 0; guard < 62 && cur <= e; guard++) {
+      out.push(cur);
+      cur = shiftIsoDateDays(cur, 1);
+    }
+    return out;
+  };
+
+  const staffByNameNorm = new Map<string, StaffProfile>();
+  for (const s of baseStaffList) {
+    const k = normalizeText(s?.fullName || "").trim();
+    if (k) staffByNameNorm.set(k, s);
+  }
+
+  const regDatesByUserDate = new Map<string, RegDateItem>();
+
+  for (const lr of snapshot.leaveRequests) {
+    if (!lr || lr.year !== year) continue;
+    if (lr.status === "Rejected" || lr.status === "Cancelled") continue;
+    const reqStatus: "approved" | "pending" = lr.status === "Approved" ? "approved" : "pending";
+    const catLabel =
+      lr.leaveCategory === "annual_leave"
+        ? "Phép năm"
+        : lr.leaveCategory === "sick_leave"
+        ? "Nghỉ ốm"
+        : lr.leaveCategory === "maternity"
+        ? "Thai sản"
+        : lr.leaveCategory === "unpaid_leave"
+        ? "Không lương"
+        : lr.leaveCategory === "compensatory_leave"
+        ? "Nghỉ bù"
+        : "Khác";
+    for (const d of lr.dates || []) {
+      const iso = normalizeIsoDateStr(d?.date);
+      if (!iso || !iso.startsWith(`${year}-`)) continue;
+      const month = parseInt(iso.slice(5, 7), 10);
+      const w = Number(d?.weight) || (d?.duration === "full" ? 1 : 0.5);
+      const key = `${lr.userId}|${iso}`;
+      const prev = regDatesByUserDate.get(key);
+      // Prefer approved over pending, higher weight
+      if (!prev || (reqStatus === "approved" && prev.status === "pending") || w > prev.weight) {
+        regDatesByUserDate.set(key, {
+          dateIso: iso,
+          month,
+          weight: Math.min(1, w),
+          symbolHint: lr.symbolCode || "P",
+          category: lr.leaveCategory || "annual_leave",
+          status: reqStatus,
+          reason: lr.reason || catLabel,
+          substituteUserName: lr.substituteUserName || undefined,
+        });
+      }
+    }
+  }
+
+  for (const raw of rawLeaves) {
+    if (!raw) continue;
+    const stNorm = normalizeText(String(raw.status || ""));
+    if (stNorm.includes("tu choi") || stNorm.includes("huy")) continue;
+    const reqStatus: "approved" | "pending" = stNorm.includes("cho") ? "pending" : "approved";
+    const matchedStaffProf =
+      finalStaffMap.get(String(raw.userId || "")) ||
+      staffByNameNorm.get(normalizeText(String(raw.userName || "")).trim());
+    const uid = matchedStaffProf?.userId || String(raw.userId || "").trim();
+    if (!uid) continue;
+
+    const leaveTypeNorm = normalizeText(String(raw.leaveType || ""));
+    const cat =
+      leaveTypeNorm.includes("bu")
+        ? "compensatory_leave"
+        : leaveTypeNorm.includes("khong luong")
+        ? "unpaid_leave"
+        : leaveTypeNorm.includes("thai san")
+        ? "maternity"
+        : leaveTypeNorm.includes("om")
+        ? "sick_leave"
+        : leaveTypeNorm.includes("hoc") || leaveTypeNorm.includes("cong tac")
+        ? "other"
+        : "annual_leave";
+
+    const dates = expandIsoRange(String(raw.startDate || ""), String(raw.endDate || ""));
+    if (dates.length === 0) continue;
+    const perDayWeight =
+      dates.length === 1 && Number(raw.totalDays) > 0 && Number(raw.totalDays) < 1 ? Number(raw.totalDays) : 1;
+
+    for (const iso of dates) {
+      if (!iso.startsWith(`${year}-`)) continue;
+      const month = parseInt(iso.slice(5, 7), 10);
+      const key = `${uid}|${iso}`;
+      if (!regDatesByUserDate.has(key)) {
+        regDatesByUserDate.set(key, {
+          dateIso: iso,
+          month,
+          weight: perDayWeight,
+          symbolHint: cat === "annual_leave" ? (perDayWeight < 1 ? "1/2P" : "P") : String(raw.leaveType || "P"),
+          category: cat,
+          status: reqStatus,
+          reason: String(raw.reason || raw.leaveType || ""),
+          substituteUserName: String(raw.substituteUserName || "").trim() || undefined,
+        });
+      }
+    }
+  }
+
+  const periodStatusMap = new Map(periodStatuses.map((p) => [p.month, p]));
+
+  const employees = finalStaffList.map((staff) => {
+    const bal = balanceByUserId.get(staff.userId);
+    const empCells = snapshot.records.filter((r) => r.year === year && r.userId === staff.userId);
+
+    const openingBalance = roundHalfUpAtt(Number(bal?.openingBalance) || 0);
+    const annualEntitlement = roundHalfUpAtt(
+      bal?.annualEntitlement ?? snapshot.settings.leavePolicy.defaultAnnualEntitlement ?? 12
+    );
+    const seniorityBonus = roundHalfUpAtt(
+      bal?.seniorityBonus ?? computeSeniorityBonusDays(staff.joinDate, year, snapshot.settings)
+    );
+    const approvedAdjustments = roundHalfUpAtt(Number(bal?.approvedAdjustments) || 0);
+    const rawCarry = Number(bal?.eligibleCarryOver) || 0;
+    const eligibleCarryOver = snapshot.settings.leavePolicy.allowCarryOver
+      ? roundHalfUpAtt(
+          Math.min(
+            Math.max(0, rawCarry),
+            Math.max(0, snapshot.settings.leavePolicy.maxCarryOverDays || 0)
+          )
+        )
+      : 0;
+    const totalAvailable = roundHalfUpAtt(
+      openingBalance + annualEntitlement + seniorityBonus + approvedAdjustments + eligibleCarryOver
+    );
+
+    let officialAnnualLeaveUsed = 0;
+    let officialFullDays = 0;
+    let officialHalfDays = 0;
+    let workDaysTotal = 0;
+    let compensatoryLeaveDaysTotal = 0;
+    let unpaidLeaveDaysTotal = 0;
+    let sickLeaveDaysTotal = 0;
+    let maternityDaysTotal = 0;
+    let businessTripDaysTotal = 0;
+    let studyDaysTotal = 0;
+    let holidayDaysTotal = 0;
+
+    const monthlyBreakdown: Array<{
+      month: number;
+      periodStatus: "locked" | "open" | "empty";
+      periodStatusLabel: string;
+      annualLeaveDays: number;
+      fullDays: number;
+      halfDays: number;
+      workDays: number;
+      filledDaysCount: number;
+      source: "attendance_cells" | "manual_override";
+    }> = [];
+
+    const officialLeaveDates: Array<{
+      dateIso: string;
+      dateLabel: string;
+      month: number;
+      symbolCode: string;
+      weight: number;
+      periodStatus: "locked" | "open" | "empty";
+    }> = [];
+
+    for (let m = 1; m <= 12; m++) {
+      const mCells = empCells.filter((c) => c.month === m);
+      const pInfo = periodStatusMap.get(m)!;
+      const mSummary = calculateEmployeeMonthSummary({
+        userId: staff.userId,
+        year,
+        month: m,
+        cells: mCells,
+        allRulesMap,
+        useRuleSnapshot: snapshot.settings.calculationRules.autoUseRuleSnapshotForPastRecords,
+      });
+
+      workDaysTotal = roundHalfUpAtt(workDaysTotal + mSummary.workDays);
+      compensatoryLeaveDaysTotal = roundHalfUpAtt(
+        compensatoryLeaveDaysTotal + mSummary.compensatoryLeaveDays
+      );
+      unpaidLeaveDaysTotal = roundHalfUpAtt(unpaidLeaveDaysTotal + mSummary.unpaidLeaveDays);
+      sickLeaveDaysTotal = roundHalfUpAtt(sickLeaveDaysTotal + mSummary.sickLeaveDays);
+      maternityDaysTotal = roundHalfUpAtt(maternityDaysTotal + mSummary.maternityDays);
+      businessTripDaysTotal = roundHalfUpAtt(businessTripDaysTotal + mSummary.businessTripDays);
+      studyDaysTotal = roundHalfUpAtt(studyDaysTotal + mSummary.studyDays);
+      holidayDaysTotal = roundHalfUpAtt(holidayDaysTotal + mSummary.holidayDays);
+
+      for (const c of mCells) {
+        const wObj = resolveCellWeights(c);
+        const wAnnual = roundHalfUpAtt(Number(wObj?.annualLeaveWeight) || 0);
+        if (wAnnual > 0) {
+          const iso = toIsoDateStr(year, m, c.dayOfMonth);
+          officialLeaveDates.push({
+            dateIso: iso,
+            dateLabel: formatIsoToVN(iso),
+            month: m,
+            symbolCode: c.symbolCode || c.rawSymbol || "P",
+            weight: wAnnual,
+            periodStatus: pInfo.status,
+          });
+        }
+      }
+
+      const manual = bal?.manualMonthlyOverride?.[String(m)];
+      const hasManual = Boolean(manual && (manual.fullDays > 0 || manual.halfDays > 0));
+      const mAnnual = hasManual
+        ? roundHalfUpAtt(manual!.fullDays + manual!.halfDays * 0.5)
+        : mSummary.annualLeaveDays;
+      const mFull = hasManual ? manual!.fullDays : mSummary.fullAnnualLeaveDays;
+      const mHalf = hasManual ? manual!.halfDays : mSummary.halfAnnualLeaveDays;
+
+      officialAnnualLeaveUsed = roundHalfUpAtt(officialAnnualLeaveUsed + mAnnual);
+      officialFullDays += mFull;
+      officialHalfDays += mHalf;
+
+      if (mAnnual > 0 || mCells.length > 0 || hasManual) {
+        monthlyBreakdown.push({
+          month: m,
+          periodStatus: pInfo.status,
+          periodStatusLabel: pInfo.statusLabel,
+          annualLeaveDays: mAnnual,
+          fullDays: mFull,
+          halfDays: mHalf,
+          workDays: mSummary.workDays,
+          filledDaysCount: mSummary.filledDaysCount,
+          source: hasManual ? "manual_override" : "attendance_cells",
+        });
+      }
+    }
+
+    officialLeaveDates.sort((a, b) => a.dateIso.localeCompare(b.dateIso));
+
+    // Reconcile registered leave dates vs official timesheet cells
+    const empRegDates: RegDateItem[] = [];
+    regDatesByUserDate.forEach((val, key) => {
+      if (key.startsWith(`${staff.userId}|`)) empRegDates.push(val);
+    });
+    empRegDates.sort((a, b) => a.dateIso.localeCompare(b.dateIso));
+
+    let approvedRegisteredAnnualDays = 0;
+    let pendingRegisteredAnnualDays = 0;
+    let matchedCount = 0;
+    let registeredButNotTakenCount = 0;
+    let pendingCompilationCount = 0;
+
+    const reconciliationItems: Array<{
+      dateIso: string;
+      dateLabel: string;
+      registeredCategory: string;
+      registeredStatus: "approved" | "pending";
+      registeredWeight: number;
+      timesheetSymbol: string | null;
+      timesheetAnnualLeaveWeight: number;
+      periodStatus: "locked" | "open" | "empty";
+      reconciliationStatus:
+        | "matched_timesheet"
+        | "registered_but_worked_or_different"
+        | "pending_timesheet_entry"
+        | "timesheet_without_registration";
+      note: string;
+    }> = [];
+
+    const officialAnnualSet = new Set(officialLeaveDates.map((d) => d.dateIso));
+    const registeredDateSet = new Set<string>();
+
+    for (const reg of empRegDates) {
+      registeredDateSet.add(reg.dateIso);
+      if (reg.category === "annual_leave") {
+        if (reg.status === "approved") {
+          approvedRegisteredAnnualDays = roundHalfUpAtt(approvedRegisteredAnnualDays + reg.weight);
+        } else {
+          pendingRegisteredAnnualDays = roundHalfUpAtt(pendingRegisteredAnnualDays + reg.weight);
+        }
+      }
+
+      const cell = cellByUserDate.get(`${staff.userId}|${reg.dateIso}`);
+      const pInfo = periodStatusMap.get(reg.month)!;
+      const weights = resolveCellWeights(cell);
+      const cellAnnualW = roundHalfUpAtt(Number(weights?.annualLeaveWeight) || 0);
+      const cellSym = cell ? cell.symbolCode || cell.rawSymbol || null : null;
+
+      if (!cell) {
+        pendingCompilationCount += 1;
+        reconciliationItems.push({
+          dateIso: reg.dateIso,
+          dateLabel: formatIsoToVN(reg.dateIso),
+          registeredCategory: reg.category,
+          registeredStatus: reg.status,
+          registeredWeight: reg.weight,
+          timesheetSymbol: null,
+          timesheetAnnualLeaveWeight: 0,
+          periodStatus: pInfo.status,
+          reconciliationStatus: "pending_timesheet_entry",
+          note: `Đã đăng ký (${reg.status === "approved" ? "Đã duyệt" : "Chờ duyệt"}) nhưng bảng chấm công T${reg.month} chưa chấm ngày này (${pInfo.statusLabel}) — chưa trừ phép thực tế.`,
+        });
+      } else {
+        const matchesNonAnnual =
+          (reg.category === "compensatory_leave" && Number(weights?.compensatoryLeaveWeight) > 0) ||
+          (reg.category === "unpaid_leave" && Number(weights?.unpaidLeaveWeight) > 0) ||
+          (reg.category === "sick_leave" && Number(weights?.sickLeaveWeight) > 0) ||
+          (reg.category === "maternity" && Number(weights?.maternityWeight) > 0) ||
+          (reg.category === "other" &&
+            (Number(weights?.studyWeight) > 0 ||
+              Number(weights?.businessTripWeight) > 0 ||
+              Number(weights?.otherWeight) > 0));
+        const matchesAnnual = reg.category === "annual_leave" && cellAnnualW > 0;
+
+        if (matchesAnnual || matchesNonAnnual) {
+          matchedCount += 1;
+          reconciliationItems.push({
+            dateIso: reg.dateIso,
+            dateLabel: formatIsoToVN(reg.dateIso),
+            registeredCategory: reg.category,
+            registeredStatus: reg.status,
+            registeredWeight: reg.weight,
+            timesheetSymbol: cellSym,
+            timesheetAnnualLeaveWeight: cellAnnualW,
+            periodStatus: pInfo.status,
+            reconciliationStatus: "matched_timesheet",
+            note: `Khớp bảng chấm công (ký hiệu [${cellSym}]).`,
+          });
+        } else {
+          registeredButNotTakenCount += 1;
+          reconciliationItems.push({
+            dateIso: reg.dateIso,
+            dateLabel: formatIsoToVN(reg.dateIso),
+            registeredCategory: reg.category,
+            registeredStatus: reg.status,
+            registeredWeight: reg.weight,
+            timesheetSymbol: cellSym,
+            timesheetAnnualLeaveWeight: cellAnnualW,
+            periodStatus: pInfo.status,
+            reconciliationStatus: "registered_but_worked_or_different",
+            note: `Có đăng ký nghỉ (${reg.status === "approved" ? "Đã duyệt" : "Chờ duyệt"}) nhưng bảng chấm công chính thức ghi [${cellSym}] (không nghỉ phép thực tế ngày này).`,
+          });
+        }
+      }
+    }
+
+    // Timesheet annual leave dates without prior leave registration
+    let timesheetWithoutRegistrationCount = 0;
+    for (const off of officialLeaveDates) {
+      if (!registeredDateSet.has(off.dateIso) && officialAnnualSet.has(off.dateIso)) {
+        timesheetWithoutRegistrationCount += 1;
+        reconciliationItems.push({
+          dateIso: off.dateIso,
+          dateLabel: off.dateLabel,
+          registeredCategory: "none",
+          registeredStatus: "approved",
+          registeredWeight: 0,
+          timesheetSymbol: off.symbolCode,
+          timesheetAnnualLeaveWeight: off.weight,
+          periodStatus: off.periodStatus,
+          reconciliationStatus: "timesheet_without_registration",
+          note: `Bảng chấm công ghi nhận nghỉ phép [${off.symbolCode}] (${off.weight} ngày) dù không có đơn đăng ký nghỉ trước.`,
+        });
+      }
+    }
+
+    reconciliationItems.sort((a, b) => a.dateIso.localeCompare(b.dateIso));
+
+    return {
+      userId: staff.userId,
+      fullName: staff.fullName,
+      title: staff.title || "",
+      unitLabel: formatUniqueUnitLabel([staff.departmentSection, staff.room]),
+      quota: {
+        openingBalance,
+        annualEntitlement,
+        seniorityBonus,
+        approvedAdjustments,
+        eligibleCarryOver,
+        totalAvailable,
+      },
+      officialTimesheet: {
+        annualLeaveUsed: officialAnnualLeaveUsed,
+        fullDays: officialFullDays,
+        halfDays: officialHalfDays,
+        workDays: workDaysTotal,
+        compensatoryLeaveDays: compensatoryLeaveDaysTotal,
+        unpaidLeaveDays: unpaidLeaveDaysTotal,
+        sickLeaveDays: sickLeaveDaysTotal,
+        maternityDays: maternityDaysTotal,
+        businessTripDays: businessTripDaysTotal,
+        studyDays: studyDaysTotal,
+        holidayDays: holidayDaysTotal,
+        compiledMonthsCount: monthlyBreakdown.length,
+        monthlyBreakdown,
+        leaveDates: officialLeaveDates,
+      },
+      remainingByTimesheet: roundHalfUpAtt(totalAvailable - officialAnnualLeaveUsed),
+      registeredLeaveSummary: {
+        approvedAnnualDays: approvedRegisteredAnnualDays,
+        pendingAnnualDays: pendingRegisteredAnnualDays,
+        totalRegisteredDatesCount: empRegDates.length,
+        matchedCount,
+        registeredButNotTakenCount,
+        pendingCompilationCount,
+        timesheetWithoutRegistrationCount,
+      },
+      reconciliationItems,
+    };
+  });
+
+  // Resolve caller identity for personal queries ("của tôi")
+  const asksForSelf = detectAsksForSelf(question);
+  let matchedUserId: string | undefined = actorContext?.userId;
+  let matchMethod = matchedUserId ? "authenticated_session" : "none";
+
+  const usersArr: any[] = Array.isArray(usersList) ? usersList : [];
+  if (!matchedUserId && (actorContext?.telegramSenderId || actorContext?.telegramChatId)) {
+    const senderIdStr = String(actorContext.telegramSenderId || "").trim();
+    const chatIdStr = String(actorContext.telegramChatId || "").trim();
+    const tgUsernameLower = String(actorContext.telegramUsername || "")
+      .trim()
+      .replace(/^@/, "")
+      .toLowerCase();
+    const matchedUser = usersArr.find((u) => {
+      if (!u || u.status === "Inactive") return false;
+      const uTgId = String(u.telegramChatId || "").trim();
+      if (uTgId && senderIdStr && uTgId === senderIdStr) return true;
+      if (uTgId && chatIdStr && actorContext.chatType === "private" && uTgId === chatIdStr) return true;
+      const uTgUsername = String(u.telegramUsername || "")
+        .trim()
+        .replace(/^@/, "")
+        .toLowerCase();
+      if (uTgUsername && tgUsernameLower && uTgUsername === tgUsernameLower) return true;
+      return false;
+    });
+    if (matchedUser?.id) {
+      matchedUserId = String(matchedUser.id);
+      matchMethod = "telegram_id";
+    }
+  }
+
+  let matchedEmployee = matchedUserId
+    ? employees.find((e) => e.userId === matchedUserId)
+    : undefined;
+
+  if (!matchedEmployee && actorContext?.userName) {
+    const actorNameNorm = normalizeText(actorContext.userName).replace(/\s+/g, " ").trim();
+    const genericDefaults = new Set(["can bo cls", "can bo khoa cls", "admin", "administrator"]);
+    if (actorNameNorm && !genericDefaults.has(actorNameNorm) && actorNameNorm.split(" ").length >= 2) {
+      const exactMatches = employees.filter(
+        (e) => normalizeText(e.fullName).replace(/\s+/g, " ").trim() === actorNameNorm
+      );
+      if (exactMatches.length === 1) {
+        matchedEmployee = exactMatches[0];
+        matchedUserId = matchedEmployee.userId;
+        matchMethod = "exact_display_name";
+      }
+    }
+  }
+
+  const askingStaffResolution = {
+    asksForSelf,
+    status: !asksForSelf
+      ? ("not_self_query" as const)
+      : matchedEmployee
+      ? ("matched" as const)
+      : ("unmatched" as const),
+    matchMethod,
+    matchedUserId: matchedEmployee?.userId,
+    matchedStaffName: matchedEmployee?.fullName,
+    callerDisplayName: actorContext?.userName || undefined,
+    telegramSenderId: actorContext?.telegramSenderId || undefined,
+    telegramUsername: actorContext?.telegramUsername || undefined,
+  };
+
+  return {
+    year,
+    totalTrackedStaff: employees.length,
+    totalOfficialRecordsInYear: snapshot.records.filter((r) => r.year === year).length,
+    totalDiscrepanciesRegisteredNotTaken: employees.reduce(
+      (s, e) => s + e.registeredLeaveSummary.registeredButNotTakenCount,
+      0
+    ),
+    periodStatuses,
+    askingStaffResolution,
+    employees,
+  };
+}
+
 async function enrichLiveContextWithPostgres(
   liveContext: any,
-  question: string
+  question: string,
+  actorContext?: AssistantActorContext
 ): Promise<any> {
-  if (!isPostgresConfigured()) return liveContext;
-
   const baseCtx = liveContext ? { ...liveContext } : {};
   const cr = { ...(baseCtx.caseReports || {}) };
   const existingDays: any[] = Array.isArray(cr.recentRecordedDays) ? cr.recentRecordedDays : [];
@@ -449,7 +1114,8 @@ async function enrichLiveContextWithPostgres(
     day: "2-digit",
   }).format(new Date());
   const [nowYStr, nowMStr] = nowVNStr.split("-");
-  const activeYear = Number(cr.activeYear) || parseInt(nowYStr, 10) || new Date().getFullYear();
+  const fallbackYear = Number(cr.activeYear) || parseInt(nowYStr, 10) || new Date().getFullYear();
+  const activeYear = detectQuestionExplicitYear(question, fallbackYear);
   const currentMonth = parseInt(nowMStr, 10) || new Date().getMonth() + 1;
 
   const monthsToLoad = new Set<number>([currentMonth, currentMonth > 1 ? currentMonth - 1 : 12]);
@@ -467,15 +1133,21 @@ async function enrichLiveContextWithPostgres(
     if (mn >= 1 && mn <= 12) monthsToLoad.add(mn);
   }
 
+  let hydratedUsers: any[] = Array.isArray(baseCtx.users) ? baseCtx.users : [];
+  let hydratedRawLeaves: any[] = Array.isArray(baseCtx?.staff?.leaveRequests)
+    ? baseCtx.staff.leaveRequests
+    : [];
+
   try {
-    if (missingFullServices || monthMatches.length > 0 || !liveContext) {
-      const monthResults = await Promise.all(
-        Array.from(monthsToLoad).map(async (mNum) => {
-          const y = mNum > currentMonth && currentMonth === 1 ? activeYear - 1 : activeYear;
-          const items = await loadReportArchiveMonthForServer(y, mNum);
-          return buildDaySummariesFromArchiveItems(items, y, mNum);
-        })
-      );
+    if (isPostgresConfigured()) {
+      if (missingFullServices || monthMatches.length > 0 || !liveContext) {
+        const monthResults = await Promise.all(
+          Array.from(monthsToLoad).map(async (mNum) => {
+            const y = mNum > currentMonth && currentMonth === 1 ? activeYear - 1 : activeYear;
+            const items = await loadReportArchiveMonthForServer(y, mNum);
+            return buildDaySummariesFromArchiveItems(items, y, mNum);
+          })
+        );
 
       const dbDays = monthResults.flat();
       if (dbDays.length > 0) {
@@ -507,19 +1179,23 @@ async function enrichLiveContextWithPostgres(
         baseCtx.caseReports = cr;
       }
     }
+    }
 
-    // If caller sent no liveContext at all OR missed/empty leaveRequests, hydrate from DB buckets
+    // Hydrate buckets when liveContext is absent, leaves are missing, or users/staff need server resolution
     const needsLeaveHydration =
       !liveContext ||
       !Array.isArray(baseCtx?.staff?.leaveRequests) ||
       baseCtx.staff.leaveRequests.length === 0;
+    const needsUserOrStaffHydration =
+      (actorContext?.telegramSenderId || actorContext?.userId) && hydratedUsers.length === 0;
 
-    if (!liveContext || needsLeaveHydration) {
+    if (isPostgresConfigured() && (!liveContext || needsLeaveHydration || needsUserOrStaffHydration)) {
       const bucketNames = !liveContext
         ? [
             "equipment",
             "rooms",
             "departments",
+            "users",
             "staff_profiles",
             "leave_requests",
             "tasks",
@@ -528,10 +1204,22 @@ async function enrichLiveContextWithPostgres(
             "meetings",
             "meeting_items",
           ]
-        : ["staff_profiles", "leave_requests"];
+        : ["users", "staff_profiles", "leave_requests"];
 
       const buckets = await loadCloudBucketsForServer(bucketNames);
       if (Object.keys(buckets).length > 0) {
+        if (Array.isArray(buckets.users) && buckets.users.length > 0) {
+          hydratedUsers = buckets.users.map((u: any) => ({
+            id: u?.id,
+            name: u?.name,
+            email: u?.email,
+            role: u?.role,
+            status: u?.status,
+            telegramChatId: u?.telegramChatId,
+            telegramUsername: u?.telegramUsername,
+          }));
+          baseCtx.users = hydratedUsers;
+        }
         const rawStaffList: any[] = Array.isArray(buckets.staff_profiles)
           ? buckets.staff_profiles
           : baseCtx?.staff?.items || [];
@@ -547,6 +1235,7 @@ async function enrichLiveContextWithPostgres(
         const rawLeaveList: any[] = Array.isArray(buckets.leave_requests)
           ? buckets.leave_requests
           : [];
+        hydratedRawLeaves = rawLeaveList.length > 0 ? rawLeaveList : hydratedRawLeaves;
         const profileMapById = new Map(
           rawStaffList.map((s: any) => [String(s?.userId || ""), s])
         );
@@ -800,6 +1489,23 @@ async function enrichLiveContextWithPostgres(
       // ignore optional attendance store error
     }
 
+    // Hydrate Official Attendance Timesheet & Leave Balance Snapshot and reconcile against Leave Requests
+    try {
+      const officialSnap = await getOfficialAttendanceSnapshotForServer(activeYear);
+      baseCtx.currentDateIso = baseCtx.currentDateIso || nowVNStr;
+      baseCtx.attendanceIntelligence = buildAttendanceIntelligence({
+        year: activeYear,
+        snapshot: officialSnap,
+        staffItems: Array.isArray(baseCtx?.staff?.items) ? baseCtx.staff.items : [],
+        usersList: hydratedUsers,
+        rawLeaves: hydratedRawLeaves,
+        actorContext,
+        question,
+      });
+    } catch (attErr: any) {
+      console.warn("[AssistantEngine] attendanceIntelligence warning:", attErr?.message);
+    }
+
     // Hydrate Weekly Roster Overrides for current month when absent
     try {
       const targetRosterSheet = formatWeeklyRosterSheetName(activeYear, currentMonth);
@@ -1027,6 +1733,20 @@ const GENERIC_CATEGORY_STOPWORDS = new Set([
   "het",
   "tat",
   "nhieu",
+  "cham",
+  "cong",
+  "bang",
+  "dung",
+  "thuc",
+  "quy",
+  "duoc",
+  "muon",
+  "soat",
+  "chinh",
+  "giam",
+  "tang",
+  "nghi",
+  "thieu",
 ]);
 
 function findMatchedServiceTargets(question: string, allDays: any[]): MatchedServiceTarget[] {
@@ -1619,10 +2339,20 @@ function collectNormalizedLeaves(liveContext: any): NormalizedLeaveEntry[] {
 
 function detectQueryIntents(question: string, matchedDays: any[], serviceHistory: any) {
   const q = normalizeText(question);
-  const asksAboutLeave =
-    /\b(dang ky nghi|lich nghi|xin nghi|nghi phep|nghi om|thai san|khong luong|don nghi|duyet nghi|ai nghi|nghi bu|nghi viec|vang mat)\b/.test(
+  const asksAboutAttendance =
+    /\b(cham cong|bang cham cong|bang cong|so phep|phep nam|phep da dung|phep con lai|phep ton|quy phep|nghi thuc te|cong thuc te|ngay cong|tong hop cong|so du phep|ngay phep|khong nghi thuc te|doi chieu phep|doi chieu cham cong|khoa so cong|ky cong)\b/.test(
       q
-    );
+    ) ||
+    (/\bphep\b/.test(q) &&
+      /\b(da dung|con lai|bao nhieu|may ngay|kiem tra|ra soat|tong hop|quy|duyet|con|ton)\b/.test(
+        q
+      )) ||
+    /\b(da dung|con lai|tinh lai|kiem tra).*\bphep\b/.test(q);
+  const asksAboutLeave =
+    /\b(dang ky nghi|lich nghi|xin nghi|nghi om|thai san|khong luong|don nghi|duyet nghi|ai nghi|nghi bu|nghi viec|vang mat)\b/.test(
+      q
+    ) ||
+    (/\bnghi phep\b/.test(q) && !asksAboutAttendance);
   const asksAboutShifts =
     /\b(ai truc|lich truc|ca truc|kip truc|doi ca|phan cong truc|phan ca|truc dem|truc hom|truc tuan)\b/.test(
       q
@@ -1652,6 +2382,7 @@ function detectQueryIntents(question: string, matchedDays: any[], serviceHistory
     /\b(bao cao|giao ban|thang)\b.*\bca\b/.test(q);
 
   const hasSpecificIntent =
+    asksAboutAttendance ||
     asksAboutLeave ||
     asksAboutShifts ||
     asksAboutStaffProfiles ||
@@ -1664,6 +2395,7 @@ function detectQueryIntents(question: string, matchedDays: any[], serviceHistory
     asksAboutCases;
 
   return {
+    asksAboutAttendance,
     asksAboutLeave,
     asksAboutShifts,
     asksAboutStaffProfiles,
@@ -1687,8 +2419,18 @@ function buildSmartQueryAnalysis(
   const timeWindow = parseRequestedTimeWindow(question, todayIso);
   const cr = liveContext?.caseReports || {};
   const allDays: any[] = cr.recentRecordedDays || [];
-  const matchedRequestedDays = question ? findMatchingRecordedDays(question, liveContext) : [];
-  let matchedServiceHistory = question ? buildMatchedServiceHistory(question, allDays) : undefined;
+  const qNormRaw = normalizeText(question);
+  const isPureAttendanceOrLeaveQuery =
+    /\b(cham cong|bang cham cong|bang cong|so phep|phep nam|phep da dung|phep con lai|phep ton|quy phep|nghi phep|dang ky nghi|lich nghi|xin nghi|ai nghi|don nghi|ngay cong|khong nghi thuc te)\b/.test(
+      qNormRaw
+    ) &&
+    !/\b(so ca|so lieu|sieu am|noi soi|x quang|x-quang|dien tim|xet nghiem|msct|mri|bhyt|nhan dan|giao ban)\b/.test(
+      qNormRaw
+    );
+  const matchedRequestedDays =
+    question && !isPureAttendanceOrLeaveQuery ? findMatchingRecordedDays(question, liveContext) : [];
+  let matchedServiceHistory =
+    question && !isPureAttendanceOrLeaveQuery ? buildMatchedServiceHistory(question, allDays) : undefined;
   let intents = detectQueryIntents(question, matchedRequestedDays, matchedServiceHistory);
 
   // If this is a short follow-up like "Còn tuần sau thì sao?" or "Ai đang chờ duyệt?", inherit domain intent from last user turn
@@ -1727,13 +2469,54 @@ function buildSmartQueryAnalysis(
   const leavesInWindowRaw = allLeaves.filter(
     (l) => l.startDate <= timeWindow.endIso && l.endDate >= timeWindow.startIso
   );
-  const leavesInWindow = leavesInWindowRaw.filter((l) => {
+  const leavesInWindowFiltered = leavesInWindowRaw.filter((l) => {
     const stNorm = normalizeText(l.status);
     if (wantsPendingOnly) return stNorm.includes("cho");
     if (wantsApprovedOnly) return stNorm.includes("duyet") && !stNorm.includes("cho");
     if (wantsRejectedOnly) return stNorm.includes("tu choi");
     return true;
   });
+
+  // Attach official timesheet cross-check status onto each leave entry in window
+  const attEmployees: any[] = Array.isArray(liveContext?.attendanceIntelligence?.employees)
+    ? liveContext.attendanceIntelligence.employees
+    : [];
+  const attEmpByName = new Map<string, any>(
+    attEmployees.map((e) => [normalizeText(e.fullName || "").trim(), e])
+  );
+  const leavesInWindow = leavesInWindowFiltered.map((l) => {
+    const empAtt = attEmpByName.get(normalizeText(l.userName).trim());
+    if (!empAtt) return l;
+    const matchedRecItems = (empAtt.reconciliationItems || []).filter(
+      (ri: any) => ri.dateIso >= l.startDate && ri.dateIso <= l.endDate
+    );
+    if (matchedRecItems.length === 0) return l;
+    const workedInstead = matchedRecItems.filter(
+      (ri: any) => ri.reconciliationStatus === "registered_but_worked_or_different"
+    );
+    const matchedAtt = matchedRecItems.filter(
+      (ri: any) => ri.reconciliationStatus === "matched_timesheet"
+    );
+    const pendingAtt = matchedRecItems.filter(
+      (ri: any) => ri.reconciliationStatus === "pending_timesheet_entry"
+    );
+    const summaryNote =
+      workedInstead.length > 0
+        ? `Đăng ký nghỉ nhưng thực tế chấm công: ${workedInstead
+            .map((w: any) => `${w.dateLabel.slice(0, 5)} [${w.timesheetSymbol}]`)
+            .join(", ")}`
+        : matchedAtt.length > 0 && pendingAtt.length === 0
+        ? `Đã khớp bảng chấm công (${matchedAtt.map((m: any) => m.timesheetSymbol).join(", ")})`
+        : pendingAtt.length > 0
+        ? `Chưa chốt ô chấm công thực tế (chỉ mới ở lịch đăng ký kế hoạch)`
+        : undefined;
+    return {
+      ...l,
+      timesheetReconciliationNote: summaryNote,
+      workedInsteadDatesCount: workedInstead.length,
+    };
+  });
+
   const leavesToday = allLeaves.filter(
     (l) => l.startDate <= todayIso && l.endDate >= todayIso && !normalizeText(l.status).includes("tu choi")
   );
@@ -1830,6 +2613,47 @@ function formatLiveContextDigest(
   const allDays: any[] = cr.recentRecordedDays || [];
   const analysis = buildSmartQueryAnalysis(liveContext, question, history);
 
+  const attIntel = liveContext.attendanceIntelligence;
+  const compactAttendanceIntel = attIntel
+    ? (() => {
+        const matchedIds = new Set<string>(
+          (analysis.matchedStaff || []).map((s: any) => String(s?.userId || "")).filter(Boolean)
+        );
+        if (attIntel.askingStaffResolution?.matchedUserId) {
+          matchedIds.add(String(attIntel.askingStaffResolution.matchedUserId));
+        }
+        const rawEmps: any[] = Array.isArray(attIntel.employees) ? attIntel.employees : [];
+        const focusEmps =
+          matchedIds.size > 0
+            ? rawEmps.filter((e) => matchedIds.has(String(e.userId)))
+            : rawEmps.slice(0, 45);
+        return {
+          year: attIntel.year,
+          totalTrackedStaff: attIntel.totalTrackedStaff,
+          totalOfficialRecordsInYear: attIntel.totalOfficialRecordsInYear,
+          totalDiscrepanciesRegisteredNotTaken: attIntel.totalDiscrepanciesRegisteredNotTaken,
+          askingStaffResolution: attIntel.askingStaffResolution,
+          periodStatuses: attIntel.periodStatuses,
+          employees: focusEmps.map((e) => ({
+            userId: e.userId,
+            fullName: e.fullName,
+            title: e.title,
+            unitLabel: e.unitLabel,
+            quota: e.quota,
+            officialTimesheet: e.officialTimesheet,
+            remainingByTimesheet: e.remainingByTimesheet,
+            registeredLeaveSummary: e.registeredLeaveSummary,
+            reconciliationItems:
+              matchedIds.size > 0
+                ? e.reconciliationItems
+                : (e.reconciliationItems || []).filter(
+                    (ri: any) => ri.reconciliationStatus !== "matched_timesheet"
+                  ),
+          })),
+        };
+      })()
+    : undefined;
+
   return JSON.stringify(
     {
       currentDateIso: analysis.todayIso,
@@ -1852,6 +2676,7 @@ function formatLiveContextDigest(
             : undefined,
         matchedServiceHistory: analysis.matchedServiceHistory,
       },
+      attendanceIntelligence: compactAttendanceIntel,
       caseReports: {
         activeYear: cr.activeYear,
         knownYears: cr.knownYears,
@@ -2039,6 +2864,7 @@ export function buildDeterministicAssistantAnswer(
   const matchedDays = analysis.matchedRequestedDays;
   const serviceHistory = analysis.matchedServiceHistory;
   const {
+    asksAboutAttendance,
     asksAboutLeave,
     asksAboutShifts,
     asksAboutStaffProfiles,
@@ -2053,6 +2879,252 @@ export function buildDeterministicAssistantAnswer(
   } = analysis.intents;
 
   const contextualFollowUps: string[] = [];
+
+  if (asksAboutAttendance) {
+    sources.push("Bảng chấm công chính thức & Quỹ phép năm");
+    const att = liveContext.attendanceIntelligence;
+    if (!att) {
+      parts.push(
+        `📋 **Kiểm tra Bảng chấm công & Số phép năm:** Hiện chưa đọc được snapshot dữ liệu bảng chấm công chính thức trên máy chủ. Bạn vui lòng mở mục **Chấm công & Phép năm** trong ứng dụng hoặc thử lại sau ít giây.`
+      );
+    } else {
+      const pStatuses: any[] = Array.isArray(att.periodStatuses) ? att.periodStatuses : [];
+      const lockedMonths = pStatuses.filter((p) => p.status === "locked").map((p) => `T${p.month}`);
+      const openMonths = pStatuses.filter((p) => p.status === "open").map((p) => `T${p.month}`);
+      const periodOverviewLine =
+        `• **Trạng thái kỳ chấm công năm ${att.year}:** ` +
+        (lockedMonths.length > 0 ? `Đã khóa sổ ${lockedMonths.join(", ")}` : "Chưa có tháng khóa sổ") +
+        (openMonths.length > 0 ? ` · Đang mở (đã nhập dữ liệu): ${openMonths.join(", ")}` : "");
+
+      const formatEmployeeAttendanceBlock = (emp: any): string => {
+        const off = emp.officialTimesheet;
+        const reg = emp.registeredLeaveSummary;
+        const quota = emp.quota;
+        const leaveDateLines =
+          Array.isArray(off.leaveDates) && off.leaveDates.length > 0
+            ? off.leaveDates
+                .slice(0, 15)
+                .map(
+                  (d: any) =>
+                    `${d.dateLabel.slice(0, 5)} [${d.symbolCode}${d.weight < 1 ? ` (${d.weight}N)` : ""}]`
+                )
+                .join(", ") + (off.leaveDates.length > 15 ? ` ... (+${off.leaveDates.length - 15} ngày)` : "")
+            : "Chưa ghi nhận ký hiệu nghỉ phép (P, 1/2P...) trong bảng chấm công.";
+
+        const monthDetailLines =
+          Array.isArray(off.monthlyBreakdown) && off.monthlyBreakdown.length > 0
+            ? off.monthlyBreakdown
+                .filter((mb: any) => mb.annualLeaveDays > 0 || mb.source === "manual_override")
+                .map(
+                  (mb: any) =>
+                    `T${mb.month}: **${mb.annualLeaveDays} ngày** (${mb.fullDays}N nguyên, ${mb.halfDays} nửa ngày · ${mb.periodStatusLabel}${mb.source === "manual_override" ? ", chốt tay" : ""})`
+                )
+                .join("; ")
+            : "";
+
+        const discrepancyItems = (emp.reconciliationItems || []).filter(
+          (ri: any) => ri.reconciliationStatus !== "matched_timesheet"
+        );
+        const workedInstead = discrepancyItems.filter(
+          (ri: any) => ri.reconciliationStatus === "registered_but_worked_or_different"
+        );
+        const pendingEntries = discrepancyItems.filter(
+          (ri: any) => ri.reconciliationStatus === "pending_timesheet_entry"
+        );
+        const unregEntries = discrepancyItems.filter(
+          (ri: any) => ri.reconciliationStatus === "timesheet_without_registration"
+        );
+
+        const lines: string[] = [];
+        lines.push(
+          `👤 **${emp.fullName}**${emp.unitLabel ? ` (${emp.unitLabel})` : ""} — **Năm ${att.year}**`
+        );
+        lines.push(
+          `• **Phép đã dùng CHÍNH THỨC trên Bảng chấm công:** **${off.annualLeaveUsed} ngày**` +
+            (off.annualLeaveUsed > 0 ? ` (${off.fullDays} ngày nguyên, ${off.halfDays} nửa ngày)` : "")
+        );
+        if (monthDetailLines) {
+          lines.push(`• **Chi tiết theo tháng:** ${monthDetailLines}`);
+        }
+        lines.push(`• **Ngày chấm phép thực tế:** ${leaveDateLines}`);
+        lines.push(
+          `• **Quỹ phép năm:** **${quota.totalAvailable} ngày** (Định mức ${quota.annualEntitlement}${
+            quota.seniorityBonus > 0 ? ` + Thâm niên ${quota.seniorityBonus}` : ""
+          }${quota.eligibleCarryOver > 0 ? ` + Tồn chuyển ${quota.eligibleCarryOver}` : ""}${
+            quota.approvedAdjustments !== 0 ? ` + Điều chỉnh ${quota.approvedAdjustments}` : ""
+          }) → **Phép còn lại theo bảng công: ${emp.remainingByTimesheet} ngày**`
+        );
+        if (off.workDays > 0 || off.compensatoryLeaveDays > 0 || off.unpaidLeaveDays > 0 || off.sickLeaveDays > 0) {
+          const extras: string[] = [];
+          if (off.workDays > 0) extras.push(`Công đi làm: **${off.workDays}**`);
+          if (off.compensatoryLeaveDays > 0) extras.push(`Nghỉ bù: **${off.compensatoryLeaveDays}N**`);
+          if (off.unpaidLeaveDays > 0) extras.push(`Không lương: **${off.unpaidLeaveDays}N**`);
+          if (off.sickLeaveDays > 0) extras.push(`Nghỉ ốm: **${off.sickLeaveDays}N**`);
+          lines.push(`• **Tổng hợp công khác:** ${extras.join(" · ")}`);
+        }
+
+        lines.push(
+          `• **Đối chiếu Lịch đăng ký nghỉ (kế hoạch/gợi ý cuối tháng):** Đã duyệt đăng ký **${reg.approvedAnnualDays}N**, Chờ duyệt **${reg.pendingAnnualDays}N**`
+        );
+        if (workedInstead.length > 0) {
+          lines.push(
+            `  - ℹ️ **Đăng ký nghỉ nhưng KHÔNG nghỉ thực tế (${workedInstead.length} ngày — không bị trừ phép):** ` +
+              workedInstead
+                .slice(0, 6)
+                .map((w: any) => `${w.dateLabel.slice(0, 5)} (bảng công chấm [${w.timesheetSymbol}])`)
+                .join(", ")
+          );
+        }
+        if (pendingEntries.length > 0) {
+          lines.push(
+            `  - ⏳ **Ngày đã đăng ký nhưng bảng chấm công chưa chốt/nhập (${pendingEntries.length} ngày):** ` +
+              pendingEntries
+                .slice(0, 6)
+                .map((p: any) => `${p.dateLabel.slice(0, 5)} (${p.registeredStatus === "approved" ? "đã duyệt" : "chờ duyệt"})`)
+                .join(", ")
+          );
+        }
+        if (unregEntries.length > 0) {
+          lines.push(
+            `  - 📝 **Chấm phép thực tế chưa có đơn đăng ký trước (${unregEntries.length} ngày):** ` +
+              unregEntries
+                .slice(0, 6)
+                .map((u: any) => `${u.dateLabel.slice(0, 5)} [${u.timesheetSymbol}]`)
+                .join(", ")
+          );
+        }
+        return lines.join("\n");
+      };
+
+      const resSelf = att.askingStaffResolution;
+      const allEmps: any[] = Array.isArray(att.employees) ? att.employees : [];
+      const matchedNameSet = new Set(
+        (analysis.matchedStaff || []).map((s: any) => String(s?.userId || "")).filter(Boolean)
+      );
+      const namedEmps = matchedNameSet.size > 0
+        ? allEmps.filter((e) => matchedNameSet.has(String(e.userId)))
+        : [];
+
+      if (namedEmps.length > 0) {
+        const firstEmp = namedEmps[0];
+        metrics.push({
+          label: "Phép đã dùng (Bảng công)",
+          value: `${firstEmp.officialTimesheet.annualLeaveUsed} ngày`,
+          tone: "blue",
+        });
+        metrics.push({
+          label: "Phép còn lại",
+          value: `${firstEmp.remainingByTimesheet} ngày`,
+          tone: firstEmp.remainingByTimesheet > 0 ? "emerald" : "amber",
+        });
+        parts.push(
+          `📋 **Kiểm tra Phép năm trên Bảng chấm công chính thức (${att.year}):**\n` +
+            `${periodOverviewLine}\n\n` +
+            namedEmps.slice(0, 4).map(formatEmployeeAttendanceBlock).join("\n\n") +
+            `\n\n💡 _Lưu ý nghiệp vụ: Lịch đăng ký nghỉ dùng để xếp lịch làm việc tuần & gợi ý khi tổng hợp cuối tháng; số phép đã dùng thực tế luôn tính theo Bảng chấm công chính thức._`
+        );
+      } else if (resSelf?.asksForSelf) {
+        if (resSelf.status === "matched" && resSelf.matchedUserId) {
+          const selfEmp = allEmps.find((e) => e.userId === resSelf.matchedUserId);
+          if (selfEmp) {
+            metrics.push({
+              label: "Phép đã dùng (Bảng công)",
+              value: `${selfEmp.officialTimesheet.annualLeaveUsed} ngày`,
+              tone: "blue",
+            });
+            metrics.push({
+              label: "Phép còn lại",
+              value: `${selfEmp.remainingByTimesheet} ngày`,
+              tone: selfEmp.remainingByTimesheet > 0 ? "emerald" : "amber",
+            });
+            parts.push(
+              `📋 **Kiểm tra Phép năm trên Bảng chấm công của bạn (${att.year}):**\n` +
+                `${periodOverviewLine}\n\n` +
+                formatEmployeeAttendanceBlock(selfEmp) +
+                `\n\n💡 _Lưu ý: Nếu bạn có ngày đã đăng ký nghỉ trên lịch nhưng thực tế hôm đó vẫn đi làm (bảng công chấm X), ngày đó sẽ không bị trừ vào số phép đã dùng._`
+            );
+          } else {
+            parts.push(
+              `📋 **Kiểm tra Phép năm trên Bảng chấm công (${att.year}):**\n` +
+                `Đã nhận diện tài khoản **${resSelf.matchedStaffName || resSelf.callerDisplayName}**, nhưng chưa thấy dòng dữ liệu của bạn trong danh sách bảng chấm công năm ${att.year}.\n` +
+                `${periodOverviewLine}`
+            );
+          }
+        } else {
+          const senderHint = resSelf.telegramSenderId
+            ? ` (tài khoản Telegram **${resSelf.callerDisplayName || "hiện tại"}**, ID \`${resSelf.telegramSenderId}\`)`
+            : "";
+          parts.push(
+            `📋 **Kiểm tra Phép năm trên Bảng chấm công chính thức (${att.year}):**\n` +
+              `Tôi chưa thể xác định chính xác hồ sơ nhân sự cho yêu cầu **"của tôi"** vì tài khoản hiện tại${senderHint} chưa được liên kết với nhân sự trong hệ thống.\n\n` +
+              `👉 **Bạn có thể làm ngay 1 trong 2 cách:**\n` +
+              `1. Nhắn lại kèm **Họ tên đầy đủ**, ví dụ: _"Kiểm tra số phép đã dùng trong bảng chấm công của Nguyễn Văn A"_.\n` +
+              (resSelf.telegramSenderId
+                ? `2. Nhờ Quản trị viên gắn Telegram ID \`${resSelf.telegramSenderId}\` vào tài khoản của bạn để lần sau hỏi _"của tôi"_ hệ thống tự tra đúng người.\n\n`
+                : "\n") +
+              `${periodOverviewLine}`
+          );
+          actions.push(
+            resSelf.telegramSenderId
+              ? `Gắn Telegram ID ${resSelf.telegramSenderId} vào tài khoản nhân sự trong Quản trị người dùng.`
+              : "Hỏi kèm Họ và tên đầy đủ để tra cứu đúng bảng chấm công cá nhân."
+          );
+        }
+      } else {
+        const usedStaff = allEmps
+          .filter((e) => e.officialTimesheet.annualLeaveUsed > 0 || e.registeredLeaveSummary.registeredButNotTakenCount > 0)
+          .sort((a, b) => b.officialTimesheet.annualLeaveUsed - a.officialTimesheet.annualLeaveUsed);
+        const totalOfficialUsed = roundHalfUpAtt(
+          allEmps.reduce((s, e) => s + Number(e.officialTimesheet.annualLeaveUsed || 0), 0)
+        );
+        metrics.push({
+          label: "Nhân sự theo dõi",
+          value: `${allEmps.length} người`,
+          tone: "blue",
+        });
+        metrics.push({
+          label: "Tổng phép đã dùng",
+          value: `${totalOfficialUsed} ngày`,
+          tone: "emerald",
+        });
+        if (att.totalDiscrepanciesRegisteredNotTaken > 0) {
+          metrics.push({
+            label: "Đăng ký nhưng đi làm",
+            value: `${att.totalDiscrepanciesRegisteredNotTaken} lượt`,
+            tone: "amber",
+          });
+        }
+
+        const listText =
+          usedStaff.length > 0
+            ? usedStaff
+                .slice(0, 18)
+                .map((e) => {
+                  const diffTxt =
+                    e.registeredLeaveSummary.registeredButNotTakenCount > 0
+                      ? ` · ℹ️ ${e.registeredLeaveSummary.registeredButNotTakenCount}N đăng ký nhưng đi làm`
+                      : "";
+                  return `• **${e.fullName}**${e.unitLabel ? ` (${e.unitLabel})` : ""}: đã dùng **${e.officialTimesheet.annualLeaveUsed}N** / ${e.quota.totalAvailable}N → còn **${e.remainingByTimesheet}N**${diffTxt}`;
+                })
+                .join("\n")
+            : "• Chưa ghi nhận nhân sự nào phát sinh ngày nghỉ phép trên bảng chấm công năm này.";
+
+        parts.push(
+          `📋 **Tổng hợp Phép năm theo Bảng chấm công chính thức (${att.year}):**\n` +
+            `${periodOverviewLine}\n` +
+            `• Tổng số nhân sự theo dõi: **${allEmps.length}** · Tổng phép đã nghỉ thực tế: **${totalOfficialUsed} ngày**\n\n` +
+            listText +
+            `\n\n💡 _Ghi chú: Lịch đăng ký nghỉ chỉ là kế hoạch tạo lịch tuần & gợi ý cuối tháng; số liệu trên đây tính hoàn toàn theo Bảng chấm công chính thức._`
+        );
+      }
+
+      contextualFollowUps.push(
+        "Đối chiếu ngày đăng ký nghỉ nhưng thực tế vẫn đi làm trong tháng này?",
+        "Xem bảng chấm công và lịch đăng ký nghỉ tháng hiện tại?",
+        "Những tháng nào trong năm đã khóa sổ bảng chấm công?"
+      );
+    }
+  }
 
   if (asksAboutCases || includeOverview) {
     sources.push("Báo cáo số ca Google Sheet");
@@ -2256,17 +3328,18 @@ export function buildDeterministicAssistantAnswer(
 
     if (leaves.length > 0) {
       if (channel === "telegram") {
-        const lines = leaves.map((l) => {
+        const lines = leaves.map((l: any) => {
           const dateRange =
             l.startDate === l.endDate
               ? formatIsoToVN(l.startDate)
               : `${formatIsoToVN(l.startDate)} → ${formatIsoToVN(l.endDate)}`;
           const unit = l.unitLabel || formatUniqueUnitLabel([l.room, l.departmentSection]);
           const sub = l.substituteUserName ? ` · Thay thế: ${l.substituteUserName}` : "";
-          return `• **${l.userName}**${unit ? ` (${unit})` : ""}: **${l.leaveType}** (${dateRange}, ${l.totalDays} ngày) — **${l.status}**${l.reason ? ` · Lý do: ${l.reason}` : ""}${sub}`;
+          const recon = l.timesheetReconciliationNote ? ` · _(${l.timesheetReconciliationNote})_` : "";
+          return `• **${l.userName}**${unit ? ` (${unit})` : ""}: **${l.leaveType}** (${dateRange}, ${l.totalDays} ngày) — **${l.status}**${l.reason ? ` · Lý do: ${l.reason}` : ""}${sub}${recon}`;
         });
         parts.push(
-          `🗓️ **Lịch đăng ký nghỉ — ${win.label} (${leaves.length} trường hợp):**\n` +
+          `🗓️ **Lịch đăng ký nghỉ (kế hoạch xếp lịch tuần & gợi ý chấm công) — ${win.label} (${leaves.length} trường hợp):**\n` +
             `• Đã phê duyệt: **${stats.approvedCount}** · Chờ duyệt: **${stats.pendingCount}**` +
             (stats.rejectedCount > 0 ? ` · Từ chối: **${stats.rejectedCount}**` : "") +
             `\n` +
@@ -2274,25 +3347,26 @@ export function buildDeterministicAssistantAnswer(
         );
       } else {
         const header =
-          `| Nhân sự | Bộ phận / Phòng | Hình thức nghỉ | Thời gian nghỉ | Số ngày | Trạng thái | Người thay thế |\n` +
-          `| :--- | :--- | :--- | :--- | ---: | :--- | :--- |`;
+          `| Nhân sự | Bộ phận / Phòng | Hình thức nghỉ | Thời gian nghỉ | Số ngày | Trạng thái | Đối chiếu bảng công | Người thay thế |\n` +
+          `| :--- | :--- | :--- | :--- | ---: | :--- | :--- | :--- |`;
         const body = leaves
-          .map((l) => {
+          .map((l: any) => {
             const dateRange =
               l.startDate === l.endDate
                 ? formatIsoToVN(l.startDate)
                 : `${formatIsoToVN(l.startDate)} – ${formatIsoToVN(l.endDate)}`;
             const unit = l.unitLabel || formatUniqueUnitLabel([l.room, l.departmentSection]) || l.userRole || "Khoa CLS";
             const sub = l.substituteUserName || "—";
-            return `| **${l.userName}** | ${unit} | ${l.leaveType}${l.reason ? ` *(${l.reason})*` : ""} | ${dateRange} | ${l.totalDays}N | **${l.status}** | ${sub} |`;
+            const recon = l.timesheetReconciliationNote || "Theo kế hoạch đăng ký";
+            return `| **${l.userName}** | ${unit} | ${l.leaveType}${l.reason ? ` *(${l.reason})*` : ""} | ${dateRange} | ${l.totalDays}N | **${l.status}** | ${recon} | ${sub} |`;
           })
           .join("\n");
 
         parts.push(
-          `🗓️ **Lịch đăng ký nghỉ nhân viên — ${win.label}:**\n` +
-            `Ghi nhận **${leaves.length} lượt nghỉ** (Đã phê duyệt: **${stats.approvedCount}**, Chờ duyệt: **${stats.pendingCount}**` +
+          `🗓️ **Lịch đăng ký nghỉ nhân viên (kế hoạch tuần & gợi ý chấm công cuối tháng) — ${win.label}:**\n` +
+            `Ghi nhận **${leaves.length} lượt đăng ký** (Đã phê duyệt: **${stats.approvedCount}**, Chờ duyệt: **${stats.pendingCount}**` +
             (stats.rejectedCount > 0 ? `, Từ chối: **${stats.rejectedCount}**` : "") +
-            `; riêng hôm nay **${analysis.todayLabel}**: **${stats.onLeaveTodayCount} người** đang trong thời gian nghỉ).\n\n` +
+            `; riêng hôm nay **${analysis.todayLabel}**: **${stats.onLeaveTodayCount} người** có lịch đăng ký nghỉ).\n\n` +
             `${header}\n${body}`
         );
       }
@@ -2697,6 +3771,7 @@ export async function askHospitalAssistant(params: {
   useWebSearch?: boolean;
   userName?: string;
   channel?: "web" | "telegram";
+  actorContext?: AssistantActorContext;
 }): Promise<AssistantChatResult> {
   const {
     question,
@@ -2706,6 +3781,7 @@ export async function askHospitalAssistant(params: {
     useWebSearch,
     userName = "Cán bộ Khoa CLS",
     channel = "web",
+    actorContext,
   } = params;
 
   const normalizedHistory: Array<{ sender: "user" | "assistant"; content: string }> = Array.isArray(history)
@@ -2771,7 +3847,7 @@ export async function askHospitalAssistant(params: {
     };
   }
 
-  const liveContext = await enrichLiveContextWithPostgres(rawLiveContext, question);
+  const liveContext = await enrichLiveContextWithPostgres(rawLiveContext, question, actorContext);
   const ai = getGeminiClient();
 
   if (!ai) {
@@ -2797,7 +3873,7 @@ export async function askHospitalAssistant(params: {
       : liveContext?.assistantMemory?.webSearchEnabled !== false;
 
   const isPureInternalPattern = (textNorm: string) =>
-    /(so ca|so lieu|sieu am|noi soi|x quang|x-quang|dien tim|xet nghiem|sinh hoa|huyet hoc|nuoc tieu|dong mau|vi sinh|msct|mri|thiet bi|may moc|hieu chuan|kiem chuan|bao tri|kiem xa|atbx|lich truc|ai truc|ca truc|doi ca|dang ky nghi|lich nghi|xin nghi|nghi phep|nghi om|thai san|khong luong|don nghi|nhan su|nhan vien|chung chi|cong viec|qua han|tre han|cuoc hop|lich hop|ke hoach tuan|dong bo|google sheet|giao ban|tai lieu|ho so)/.test(
+    /(so ca|so lieu|sieu am|noi soi|x quang|x-quang|dien tim|xet nghiem|sinh hoa|huyet hoc|nuoc tieu|dong mau|vi sinh|msct|mri|thiet bi|may moc|hieu chuan|kiem chuan|bao tri|kiem xa|atbx|lich truc|ai truc|ca truc|doi ca|dang ky nghi|lich nghi|xin nghi|nghi phep|nghi om|thai san|khong luong|don nghi|cham cong|bang cham cong|bang cong|so phep|phep nam|phep da dung|phep con lai|phep ton|quy phep|ngay cong|nghi thuc te|nhan su|nhan vien|chung chi|cong viec|qua han|tre han|cuoc hop|lich hop|ke hoach tuan|dong bo|google sheet|giao ban|tai lieu|ho so)/.test(
       textNorm
     ) &&
     !/(internet|google|bo y te|who|khuyen cao|huong dan moi|tin tuc|thoi tiet|gia |luat |thong tu|nghi dinh|quy chuan quoc gia|nghien cuu|y van|tai sao benh|dieu tri)/.test(
@@ -2854,11 +3930,18 @@ PHONG CÁCH GIAO TIẾP NHÂN TÍNH HÓA & CHUYÊN NGHIỆP:
 - Nếu câu hỏi tiếp nối hội thoại trước (VD: "còn tuần trước thì sao?", "người nào chưa duyệt?"), hãy kế thừa ngữ cảnh từ LỊCH SỬ HỘI THOẠI GẦN ĐÂY.
 
 NGUỒN DỮ LIỆU KẾT HỢP (NỘI BỘ ỨNG DỤNG + INTERNET):
-1. **Dữ liệu nội bộ ứng dụng CLS WorkHub** (ưu tiên tuyệt đối cho mọi câu hỏi về số liệu khoa, ngày/tháng báo cáo, nghỉ phép, nhân sự, lịch trực, máy móc, phòng ban, công việc, lịch họp, lịch sử đồng bộ, tài liệu ISO/SOP):
+1. **Dữ liệu nội bộ ứng dụng CLS WorkHub** (ưu tiên tuyệt đối cho mọi câu hỏi về số liệu khoa, ngày/tháng báo cáo, chấm công, phép năm, nghỉ phép, nhân sự, lịch trực, máy móc, phòng ban, công việc, lịch họp, lịch sử đồng bộ, tài liệu ISO/SOP):
    - TUYỆT ĐỐI KHÔNG tự bịa số liệu nội bộ, tên nhân viên, trạng thái đơn nghỉ, tên máy hoặc ngày không có trong dữ liệu.
-   - Chú ý đặc biệt tới khối \`queryAnalysis\` đã được hệ thống tính toán chuẩn xác theo múi giờ Việt Nam:
+   - **QUY TẮC NGHIỆP VỤ BẮT BUỘC — PHÂN BIỆT LỊCH ĐĂNG KÝ NGHỈ vs. BẢNG CHẤM CÔNG CHÍNH THỨC:**
+     • **Lịch đăng ký nghỉ** (\`staff.leaveRequests\`, \`queryAnalysis.leavesInWindow\`, \`weeklyRoster\`) CHỈ là **kế hoạch đăng ký trước**, đóng vai trò phục vụ **tạo Lịch làm việc tuần** và làm **gợi ý khi tổng hợp bảng chấm công cuối tháng**. Có trường hợp nhân viên đăng ký nghỉ (kể cả đã duyệt) nhưng thực tế **không nghỉ ngày hôm đó** mà vẫn đi làm (\`X\` trên bảng chấm công).
+     • **Bảng chấm công chính thức** (\`attendanceIntelligence.employees[].officialTimesheet\`) mới là **nguồn dữ liệu chuẩn xác** về số ngày phép đã dùng thực tế (\`annualLeaveUsed\`), ngày công đi làm (\`workDays\`), ngày phép còn lại (\`remainingByTimesheet\`), và chi tiết từng ngày/tháng.
+     • Khi người dùng hỏi về **"số phép đã dùng"**, **"phép năm còn lại"**, **"bảng chấm công"**: BẮT BUỘC trả lời theo \`attendanceIntelligence\` trước tiên (nêu rõ số ngày phép đã dùng chính thức trên bảng công, trạng thái kỳ chấm công từng tháng \`Đã khóa sổ\` / \`Đang mở\` / \`Chưa nhập bảng chấm công\`, và đối chiếu các ngày có chênh lệch như *đã đăng ký nghỉ nhưng thực tế đi làm [X]* hoặc *chưa chốt ô chấm công*). TUYỆT ĐỐI KHÔNG lấy tổng đơn đăng ký nghỉ làm số phép đã dùng thực tế, và KHÔNG trả lời lan man sang báo cáo số ca hay thiết bị!
+     • Khi xử lý câu hỏi có **"của tôi" / "của mình"** (\`attendanceIntelligence.askingStaffResolution\`):
+       - Nếu \`status === "matched"\`: tra đúng nhân sự \`matchedStaffName\` (\`matchedUserId\`).
+       - Nếu \`status === "unmatched"\`: KHÔNG được đoán bừa một người khác và KHÔNG trả lời sang báo cáo số ca; hãy lịch sự thông báo tài khoản/Telegram hiện tại (nếu có \`telegramSenderId\`) chưa được liên kết với hồ sơ nhân sự nào, đồng thời hướng dẫn người dùng nhắn kèm **Họ tên đầy đủ** hoặc nhờ quản trị viên gắn Telegram ID vào tài khoản.
+   - Chú ý thêm tới khối \`queryAnalysis\` đã được hệ thống tính toán chuẩn xác theo múi giờ Việt Nam:
      • \`requestedTimeWindow\`: khoảng thời gian chính xác của câu hỏi (VD: "Tuần hiện tại: 16/11/2026 - 22/11/2026").
-     • \`leavesInWindow\` & \`leaveStatsInWindow\` & \`staff.leaveRequests\`: ĐÂY LÀ TOÀN BỘ LỊCH ĐĂNG KÝ NGHỈ (bao gồm cả **Đã phê duyệt**, **Chờ duyệt**, **Từ chối**). Tuyệt đối phân biệt rạch ròi **Lịch nghỉ phép** với **Lịch trực (\`shifts\`)** — khi hỏi lịch đăng ký nghỉ, phải trả lời bằng \`leavesInWindow\` / \`staff.leaveRequests\`, không được nói nhầm sang lịch trực! Khi ghi tên đơn vị/bộ phận của nhân sự, ưu tiên dùng \`unitLabel\` và KHÔNG lặp lại hai lần cùng một tên nếu \`room\` và \`departmentSection\` giống nhau (tránh viết \`Siêu âm · Siêu âm\` hay \`Nội soi - Nội soi\`).
+     • \`leavesInWindow\` & \`leaveStatsInWindow\` & \`staff.leaveRequests\`: ĐÂY LÀ LỊCH ĐĂNG KÝ NGHỈ (bao gồm cả **Đã phê duyệt**, **Chờ duyệt**, **Từ chối**), và đã gắn kèm \`timesheetReconciliationNote\` đối chiếu thực tế chấm công nếu có. Tuyệt đối phân biệt rạch ròi **Lịch đăng ký nghỉ** với **Lịch trực (\`shifts\`)**. Khi ghi tên đơn vị/bộ phận của nhân sự, ưu tiên dùng \`unitLabel\` và KHÔNG lặp lại hai lần cùng một tên nếu \`room\` và \`departmentSection\` giống nhau.
      • \`matchedServiceHistory\`, \`matchedRequestedDays\` & \`recentRecordedDays[].services\`: dùng cho câu hỏi số ca theo kỹ thuật/ngày. Nếu ngày mới nhất chưa ghi nhận kỹ thuật được hỏi (0 ca), hãy nêu rõ và trình bày đầy đủ N ngày gần nhất có dữ liệu thực tế.
 2. **Tri thức & Tra cứu Internet (Google Search)**:
    - ${

@@ -1246,6 +1246,13 @@ class TelegramAssistantManager {
         useWebSearch: this.liveContext?.assistantMemory?.webSearchEnabled !== false,
         userName: senderName,
         channel: "telegram",
+        actorContext: {
+          userName: senderName,
+          telegramSenderId: senderId !== undefined && senderId !== null ? String(senderId) : undefined,
+          telegramUsername: message.from?.username ? String(message.from.username) : undefined,
+          telegramChatId: String(chatId),
+          chatType: String(chatType || "private"),
+        },
       });
 
       if (result.newlyLearnedMemory) {

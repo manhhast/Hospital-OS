@@ -1284,9 +1284,9 @@ export function buildMorningBriefing(
   }
 
   if (filters.includeLeaves !== false || filters.includeLeaveForecast !== false) {
-    lines.push(`👥 **2. QUÂN SỐ, NGHỈ PHÉP & DỰ BÁO NHÂN LỰC**`);
+    lines.push(`👥 **2. QUÂN SỐ, LỊCH ĐĂNG KÝ NGHỈ & DỰ BÁO NHÂN LỰC**`);
     lines.push(
-      `• Quân số hoạt động: **${totalActiveStaff} người** · Dự kiến đi làm: **${expectedWorking}** · Đang nghỉ hôm nay: **${leaveList.length}**${returningToday.length > 0 ? ` · Đi làm lại hôm nay: **${returningToday.length}**` : ""}`
+      `• Quân số hoạt động: **${totalActiveStaff} người** · Dự kiến đi làm: **${expectedWorking}** · Đăng ký nghỉ hôm nay (theo lịch): **${leaveList.length}**${returningToday.length > 0 ? ` · Đi làm lại hôm nay: **${returningToday.length}**` : ""}`
     );
     if (leaveList.length > 0) {
       leaveList.slice(0, 10).forEach((l, idx) => {
@@ -3007,7 +3007,7 @@ export function buildEveningPrepBriefing(
 
   if (filters.includeLeaves !== false) {
     lines.push(
-      `👥 **2. QUÂN SỐ & NGHỈ PHÉP NGÀY MAI (${expectedWorkingTomorrow}/${totalActiveStaff} làm · ${leaveTomorrow.length} nghỉ)**`
+      `👥 **2. QUÂN SỐ & LỊCH ĐĂNG KÝ NGHỈ NGÀY MAI (${expectedWorkingTomorrow}/${totalActiveStaff} làm · ${leaveTomorrow.length} đăng ký nghỉ)**`
     );
     if (leaveTomorrow.length === 0) {
       lines.push(`• ✅ Đầy đủ quân số dự kiến cho ngày ${tomorrowVN}.`);
@@ -4040,7 +4040,7 @@ export async function generateFullBriefingReport(params: {
     lines.push(`  - Chưa ghi nhận lịch trực ngày ${opsDateVN}.`);
   }
 
-  lines.push(`• **Nhân sự nghỉ ngày ${opsDateVN} (${leaveList.length} người):**`);
+  lines.push(`• **Nhân sự đăng ký nghỉ ngày ${opsDateVN} (kế hoạch lịch tuần: ${leaveList.length} người):**`);
   if (leaveList.length > 0) {
     leaveList.forEach((l, idx) => {
       const subText = l.substitute ? ` · Thay ca: ${l.substitute}` : " · ⚠️ Chưa ghi nhận người thay";

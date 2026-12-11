@@ -19,12 +19,14 @@ import {
 import {
   canSessionUpdateGlobalContext,
   consumeFixedWindowRateLimit,
+  isPostgresConfigured,
   isSessionSystemAdmin,
   loadStoredTelegramSettingsFromDb,
   mergeSheetConfigIntoSettingsDbIfMissing,
   registerPostgresSyncRoutes,
   requireAdminAuth,
   requireAppAuth,
+  resolvePgRequestActor,
   resolveTrustedClientIp,
   sanitizePublicServerError,
   saveTelegramConfigToDb,
@@ -444,14 +446,36 @@ app.post("/api/ai/assistant-chat", requireAppAuth, async (req, res) => {
       telegramManager.updateLiveContext(liveContext);
     }
 
+    let resolvedActorUserId: string | undefined = effectiveContext?.currentUser?.id
+      ? String(effectiveContext.currentUser.id)
+      : undefined;
+    let resolvedActorUserName: string = String(userName || effectiveContext?.currentUser?.name || "Cán bộ Khoa CLS");
+    if (isPostgresConfigured()) {
+      try {
+        const pgActor = await resolvePgRequestActor(req);
+        if (pgActor?.actorAccess?.userId) {
+          resolvedActorUserId = pgActor.actorAccess.userId;
+        }
+        if (pgActor?.actorAccess?.userName || pgActor?.session?.name) {
+          resolvedActorUserName = pgActor.actorAccess.userName || pgActor.session.name || resolvedActorUserName;
+        }
+      } catch {
+        // non-blocking fallback if session resolution fails
+      }
+    }
+
     const result = await askHospitalAssistant({
       question: cleanQuestion,
       history: Array.isArray(history) ? history.slice(-20) : [],
       liveContext: effectiveContext,
       learnedMemories: Array.isArray(learnedMemories) ? learnedMemories : undefined,
       useWebSearch: typeof useWebSearch === "boolean" ? useWebSearch : undefined,
-      userName: userName || "Cán bộ Khoa CLS",
+      userName: resolvedActorUserName,
       channel: "web",
+      actorContext: {
+        userId: resolvedActorUserId,
+        userName: resolvedActorUserName,
+      },
     });
 
     res.json({

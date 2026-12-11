@@ -690,6 +690,88 @@ export async function listAttendanceLeaveRequestsForServer(
   return result.rows.map(mapPgLeaveRequestRow);
 }
 
+export interface ServerOfficialAttendanceSnapshot {
+  year: number;
+  symbols: AttendanceSymbolRule[];
+  settings: AttendanceSettingsConfig;
+  periods: AttendancePeriodMeta[];
+  records: AttendanceRecordCell[];
+  balances: AnnualLeaveBalanceRecord[];
+  leaveRequests: AttendanceLeaveRequest[];
+}
+
+export async function getOfficialAttendanceSnapshotForServer(
+  year?: number
+): Promise<ServerOfficialAttendanceSnapshot> {
+  const targetYear =
+    Number.isFinite(year) && Number(year) >= 2000 && Number(year) <= 2100
+      ? Number(year)
+      : new Date().getFullYear();
+  const pool = getSharedPgPool();
+  const settings = await loadAttendanceSettingsInternal(pool);
+
+  if (!pool) {
+    const store = loadFileStore();
+    const periods: AttendancePeriodMeta[] = [];
+    for (let m = 1; m <= 12; m++) {
+      const pKey = `${targetYear}-${String(m).padStart(2, "0")}`;
+      if (store.periods[pKey]) {
+        periods.push(store.periods[pKey]);
+      }
+    }
+    return {
+      year: targetYear,
+      symbols: [...store.symbols].sort((a, b) => a.sortOrder - b.sortOrder),
+      settings,
+      periods,
+      records: Object.values(store.records).filter((r) => r.year === targetYear),
+      balances: Object.values(store.leaveBalances).filter((b) => b.year === targetYear),
+      leaveRequests: Object.values(store.leaveRequests)
+        .filter((lr) => lr.year === targetYear)
+        .sort((a, b) => b.updatedAtMs - a.updatedAtMs),
+    };
+  }
+
+  await ensureAttendancePgSchema(pool);
+  const [symRes, periodsRes, recRes, balRes, reqRes] = await Promise.all([
+    pool.query(`SELECT * FROM his_attendance_symbols ORDER BY sort_order ASC, code ASC`),
+    pool.query(
+      `SELECT * FROM his_attendance_periods WHERE year = $1 ORDER BY month ASC`,
+      [targetYear]
+    ),
+    pool.query(`SELECT * FROM his_attendance_records WHERE year = $1`, [targetYear]),
+    pool.query(`SELECT * FROM his_annual_leave_balances WHERE year = $1`, [targetYear]),
+    pool.query(
+      `SELECT * FROM his_attendance_leave_requests WHERE year = $1 ORDER BY updated_at_ms DESC`,
+      [targetYear]
+    ),
+  ]);
+
+  const periods: AttendancePeriodMeta[] = periodsRes.rows.map((pRow) => ({
+    periodKey: pRow.period_key,
+    year: Number(pRow.year),
+    month: Number(pRow.month),
+    status: pRow.status === "locked" ? "locked" : "open",
+    hospitalName: pRow.hospital_name,
+    departmentTitle: pRow.department_title,
+    signers: pRow.signers || settings.defaultSigners,
+    version: Number(pRow.version) || 1,
+    updatedById: pRow.updated_by_id || undefined,
+    updatedByName: pRow.updated_by_name || undefined,
+    updatedAtMs: Number(pRow.updated_at_ms) || Date.now(),
+  }));
+
+  return {
+    year: targetYear,
+    symbols: symRes.rows.map(mapPgSymbolRow),
+    settings,
+    periods,
+    records: recRes.rows.map(mapPgRecordRow),
+    balances: balRes.rows.map(mapPgBalanceRow),
+    leaveRequests: reqRes.rows.map(mapPgLeaveRequestRow),
+  };
+}
+
 export function registerAttendanceRoutes(app: Express): void {
   // 1. BOOTSTRAP (Symbols + Settings + Period Meta + Month Cells + Year Leave Data)
   app.get("/api/attendance/bootstrap", requireAppAuth, async (req: Request, res: Response) => {
