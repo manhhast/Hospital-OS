@@ -18,6 +18,7 @@ import {
   buildSymbolLookupMap,
   calculateEmployeeMonthSummary,
   computeSeniorityBonusDays,
+  hasValidRuleSnapshotWeights,
   normalizeAttendanceSymbolKey,
   toIsoDateStr,
 } from "../src/utils/attendanceEngine";
@@ -29,12 +30,15 @@ import type { StaffProfile } from "../src/types/hospital";
 export interface AssistantActorContext {
   userId?: string;
   userName?: string;
+  linkedStaffUserId?: string;
   boundFullName?: string;
   boundUserId?: string;
   telegramSenderId?: string;
   telegramUsername?: string;
   telegramChatId?: string;
   chatType?: string;
+  learnedMemories?: LearnedMemoryEntry[];
+  history?: Array<{ sender: "user" | "assistant"; content: string }>;
 }
 
 export interface CallerIdentityResolution {
@@ -42,6 +46,7 @@ export interface CallerIdentityResolution {
   status: "not_self_query" | "matched" | "unmatched";
   matchMethod: string;
   matchedUserId?: string;
+  alternateUserIds?: string[];
   matchedStaffName?: string;
   callerDisplayName?: string;
   boundFullName?: string;
@@ -506,7 +511,54 @@ function detectAsksForSelf(rawQuestion: string): boolean {
   return false;
 }
 
-function resolveCallerIdentity(params: {
+function stripHonorificPrefix(rawName: string): string {
+  const norm = normalizeText(rawName)
+    .replace(/[^\p{L}\p{N}\s.]/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!norm) return "";
+  return norm
+    .replace(
+      /^(?:(?:p?gs\.?\s*ts\.?|ths\.?\s*bs\.?|bs\.?\s*ck\s*(?:ii|i|1|2)?|bs\.?|ths\.?|ts\.?|cn\.?|dd\.?|ktv\.?|ys\.?|ds\.?)\s+)+/i,
+      ""
+    )
+    .replace(/^\.+/, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function extractDeclaredIdentityCandidates(texts: string[]): string[] {
+  const candidates: string[] = [];
+  const seen = new Set<string>();
+  const patterns = [
+    /(?:ten\s*day\s*du\s*cua\s*toi\s*la|ten\s*cua\s*toi\s*la|toi\s*ten\s*la|tai\s*khoan\s*(?:admin|quan\s*tri(?:\s*vien)?)\s*(?:la|ten\s*la|nguoi\s*dung\s*la)|khi\s*dang\s*nhap\s*(?:admin|quan\s*tri)\s*.*?(?:la|nhan\s*dien\s*toi\s*la)|nhan\s*dien\s*toi\s*la|mac\s*dinh\s*toi\s*la|toi\s*la\s*nhan\s*vien|toi\s*la)\s+([^\n,.?!;:\(\)\[\]]{4,60})/gi,
+  ];
+  for (const raw of texts) {
+    const cleanRaw = String(raw || "").trim();
+    if (!cleanRaw) continue;
+    const norm = normalizeText(cleanRaw).replace(/\s+/g, " ");
+    for (const regex of patterns) {
+      regex.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = regex.exec(norm)) !== null) {
+        let extracted = String(m[1] || "")
+          .replace(
+            /\s+(?:trong\s+danh\s+sach|trong\s+bang\s+cham\s+cong|tren\s+he\s+thong|cua\s+khoa|nhe|nha|a|duoc\s+khong|va\s+.*|de\s+.*|khi\s+.*)$/i,
+            ""
+          )
+          .replace(/\s+/g, " ")
+          .trim();
+        if (extracted && extracted.split(" ").length >= 2 && extracted.split(" ").length <= 6 && !seen.has(extracted)) {
+          seen.add(extracted);
+          candidates.push(extracted);
+        }
+      }
+    }
+  }
+  return candidates;
+}
+
+export function resolveCallerIdentity(params: {
   actorContext?: AssistantActorContext;
   staffItems?: any[];
   usersList?: any[];
@@ -518,32 +570,52 @@ function resolveCallerIdentity(params: {
   const usersArr: any[] = Array.isArray(params.usersList) ? params.usersList : [];
   const extraArr = Array.isArray(params.fallbackCandidates) ? params.fallbackCandidates : [];
 
-  // Unified nameable candidates list (deduped by userId or normalized name)
-  const candidatePool: Array<{ userId?: string; fullName: string }> = [];
-  const seenKeys = new Set<string>();
-  const pushCandidate = (userId: string | undefined, fullName: string | undefined) => {
+  // Keep canonical staff/attendance candidates separate from login user accounts (`USR-...`)
+  // so login account IDs always resolve cleanly to their canonical staff profile (`NV-...`).
+  const staffCandidatePool: Array<{ userId?: string; fullName: string }> = [];
+  const seenStaffKeys = new Set<string>();
+  const pushStaffCandidate = (userId: string | undefined, fullName: string | undefined) => {
     const cleanName = String(fullName || "").trim();
     if (!cleanName) return;
     const key = userId ? `id:${userId}` : `nm:${normalizeText(cleanName)}`;
-    if (seenKeys.has(key)) return;
-    seenKeys.add(key);
-    candidatePool.push({ userId, fullName: cleanName });
+    if (seenStaffKeys.has(key)) return;
+    seenStaffKeys.add(key);
+    staffCandidatePool.push({ userId, fullName: cleanName });
   };
-  for (const e of extraArr) pushCandidate(e?.userId ? String(e.userId) : undefined, e?.fullName);
-  for (const s of staffArr) pushCandidate(s?.userId ? String(s.userId) : undefined, s?.fullName);
+  for (const e of extraArr) pushStaffCandidate(e?.userId ? String(e.userId) : undefined, e?.fullName);
+  for (const s of staffArr) pushStaffCandidate(s?.userId ? String(s.userId) : undefined, s?.fullName);
+
+  const userCandidatePool: Array<{ userId?: string; fullName: string }> = [];
+  const seenUserKeys = new Set<string>();
   for (const u of usersArr) {
-    if (u && u.status !== "Inactive") pushCandidate(u?.id ? String(u.id) : undefined, u?.name);
+    if (!u || u.status === "Inactive") continue;
+    const cleanName = String(u.name || "").trim();
+    const uid = u.id ? String(u.id) : undefined;
+    if (!cleanName) continue;
+    const key = uid ? `id:${uid}` : `nm:${normalizeText(cleanName)}`;
+    if (seenUserKeys.has(key)) continue;
+    seenUserKeys.add(key);
+    userCandidatePool.push({ userId: uid, fullName: cleanName });
   }
+
+  const candidatePool: Array<{ userId?: string; fullName: string }> = [
+    ...staffCandidatePool,
+    ...userCandidatePool.filter((u) => !u.userId || !seenStaffKeys.has(`id:${u.userId}`)),
+  ];
 
   const userByIdMap = new Map<string, any>(
     usersArr.filter((u) => u?.id).map((u) => [String(u.id), u])
   );
 
-  const matchByExactOrToken = (rawName: string, allowUnambiguousContains: boolean): { userId?: string; fullName: string } | undefined => {
+  const matchInPool = (
+    pool: Array<{ userId?: string; fullName: string }>,
+    rawName: string,
+    allowUnambiguousContains: boolean
+  ): { userId?: string; fullName: string } | undefined => {
     const targetNorm = normalizeText(rawName).replace(/\s+/g, " ").trim();
     if (!targetNorm || targetNorm.split(" ").length < 2) return undefined;
 
-    const exact = candidatePool.filter(
+    const exact = pool.filter(
       (c) => normalizeText(c.fullName).replace(/\s+/g, " ").trim() === targetNorm
     );
     if (exact.length === 1) return exact[0];
@@ -553,22 +625,53 @@ function resolveCallerIdentity(params: {
     }
 
     const tokenKey = targetNorm.split(" ").filter(Boolean).sort().join(" ");
-    const tokenMatches = candidatePool.filter((c) => {
+    const tokenMatches = pool.filter((c) => {
       const cNorm = normalizeText(c.fullName).replace(/\s+/g, " ").trim();
       return cNorm.split(" ").filter(Boolean).sort().join(" ") === tokenKey;
     });
     if (tokenMatches.length === 1) return tokenMatches[0];
 
+    const targetStripped = stripHonorificPrefix(rawName);
+    if (targetStripped && targetStripped.split(" ").length >= 2) {
+      const strippedMatches = pool.filter(
+        (c) => stripHonorificPrefix(c.fullName) === targetStripped
+      );
+      if (strippedMatches.length === 1) return strippedMatches[0];
+    }
+
     if (allowUnambiguousContains) {
-      const targetTokens = targetNorm.split(" ").filter(Boolean);
-      const containsMatches = candidatePool.filter((c) => {
-        const cTokens = normalizeText(c.fullName).replace(/\s+/g, " ").trim().split(" ").filter(Boolean);
-        return targetTokens.every((t) => cTokens.includes(t));
-      });
-      if (containsMatches.length === 1) return containsMatches[0];
+      const targetTokens = (targetStripped || targetNorm).split(" ").filter(Boolean);
+      if (targetTokens.length >= 2) {
+        const containsMatches = pool.filter((c) => {
+          const cTokens = normalizeText(c.fullName).replace(/\s+/g, " ").trim().split(" ").filter(Boolean);
+          return targetTokens.every((t) => cTokens.includes(t));
+        });
+        if (containsMatches.length === 1) return containsMatches[0];
+      }
     }
     return undefined;
   };
+
+  const matchByExactOrToken = (
+    rawName: string,
+    allowUnambiguousContains: boolean
+  ): { userId?: string; fullName: string } | undefined => {
+    return (
+      matchInPool(staffCandidatePool, rawName, allowUnambiguousContains) ||
+      matchInPool(candidatePool, rawName, allowUnambiguousContains)
+    );
+  };
+
+  const alternateIds = new Set<string>();
+  const genericDefaults = new Set([
+    "can bo cls",
+    "can bo khoa cls",
+    "admin",
+    "administrator",
+    "quan tri vien",
+    "quan tri he thong",
+    "quan tri ung dung",
+  ]);
 
   const asksForSelf = detectAsksForSelf(question);
   let matchedUserId: string | undefined = actorContext?.boundUserId || actorContext?.userId;
@@ -579,20 +682,52 @@ function resolveCallerIdentity(params: {
       : "authenticated_session"
     : "none";
 
-  // 1. Check boundUserId / session userId against candidatePool
-  if (matchedUserId) {
-    const byId = candidatePool.find((c) => c.userId === matchedUserId);
-    if (byId) {
-      matchedName = byId.fullName;
+  // 0. Check explicit linkedStaffUserId on actorContext or stored user account (e.g. USR-ADMIN -> NV-028)
+  const accountObj = matchedUserId ? userByIdMap.get(matchedUserId) : undefined;
+  const explicitLinkedId =
+    String(actorContext?.linkedStaffUserId || accountObj?.linkedStaffUserId || "").trim() || undefined;
+  if (explicitLinkedId) {
+    const linkedStaff = staffCandidatePool.find((c) => c.userId === explicitLinkedId);
+    if (linkedStaff) {
+      if (matchedUserId && matchedUserId !== linkedStaff.userId) {
+        alternateIds.add(matchedUserId);
+      }
+      matchedUserId = linkedStaff.userId;
+      matchedName = linkedStaff.fullName;
+      matchMethod = "linked_staff_profile";
+    }
+  }
+
+  // 1. Check boundUserId / session userId — ALWAYS resolve to canonical staffCandidatePool (`NV-...`) if login ID is `USR-...`
+  if (!matchedName && matchedUserId) {
+    const byStaffId = staffCandidatePool.find((c) => c.userId === matchedUserId);
+    if (byStaffId) {
+      matchedName = byStaffId.fullName;
     } else {
+      alternateIds.add(matchedUserId);
       const uObj = userByIdMap.get(matchedUserId);
-      if (uObj?.name) {
-        const byUserName = matchByExactOrToken(String(uObj.name), false);
-        if (byUserName) {
-          matchedName = byUserName.fullName;
-          matchedUserId = byUserName.userId || matchedUserId;
+      const candidateNames = [uObj?.name, actorContext?.userName]
+        .map((n) => String(n || "").trim())
+        .filter((n) => n && !genericDefaults.has(normalizeText(n).replace(/\s+/g, " ").trim()));
+
+      let resolvedStaff: { userId?: string; fullName: string } | undefined;
+      for (const cname of candidateNames) {
+        resolvedStaff = matchInPool(staffCandidatePool, cname, false);
+        if (resolvedStaff) break;
+      }
+
+      if (resolvedStaff) {
+        matchedName = resolvedStaff.fullName;
+        if (resolvedStaff.userId) {
+          matchedUserId = resolvedStaff.userId;
+        }
+      } else if (candidateNames[0]) {
+        const byPoolName = matchByExactOrToken(candidateNames[0], false);
+        if (byPoolName) {
+          matchedName = byPoolName.fullName;
+          if (byPoolName.userId) matchedUserId = byPoolName.userId;
         } else {
-          matchedName = String(uObj.name);
+          matchedName = candidateNames[0];
         }
       }
     }
@@ -600,7 +735,7 @@ function resolveCallerIdentity(params: {
 
   // 2. Match Telegram ID / username in users table
   if (
-    !matchedUserId &&
+    !matchedName &&
     (actorContext?.telegramSenderId || actorContext?.telegramChatId || actorContext?.telegramUsername)
   ) {
     const senderIdStr = String(actorContext.telegramSenderId || "").trim();
@@ -626,10 +761,18 @@ function resolveCallerIdentity(params: {
       matchedUserId = String(matchedUser.id);
       matchedName = String(matchedUser.name || "");
       matchMethod = "telegram_id";
-      const poolMatch = candidatePool.find((c) => c.userId === matchedUserId) || (matchedName ? matchByExactOrToken(matchedName, false) : undefined);
-      if (poolMatch) {
-        matchedUserId = poolMatch.userId || matchedUserId;
-        matchedName = poolMatch.fullName;
+      const staffMatch =
+        (matchedUser.linkedStaffUserId
+          ? staffCandidatePool.find((c) => c.userId === String(matchedUser.linkedStaffUserId))
+          : undefined) ||
+        staffCandidatePool.find((c) => c.userId === matchedUserId) ||
+        (matchedName ? matchInPool(staffCandidatePool, matchedName, false) : undefined);
+      if (staffMatch) {
+        if (staffMatch.userId && staffMatch.userId !== matchedUserId) {
+          alternateIds.add(matchedUserId);
+          matchedUserId = staffMatch.userId;
+        }
+        matchedName = staffMatch.fullName;
       }
     }
   }
@@ -638,7 +781,10 @@ function resolveCallerIdentity(params: {
   if (!matchedName && actorContext?.boundFullName) {
     const boundMatch = matchByExactOrToken(actorContext.boundFullName, true);
     if (boundMatch) {
-      matchedUserId = boundMatch.userId;
+      if (matchedUserId && boundMatch.userId && matchedUserId !== boundMatch.userId) {
+        alternateIds.add(matchedUserId);
+      }
+      matchedUserId = boundMatch.userId || matchedUserId;
       matchedName = boundMatch.fullName;
       matchMethod = "telegram_bound_name";
     } else {
@@ -650,7 +796,6 @@ function resolveCallerIdentity(params: {
 
   // 4. Fallback strict exact/token display name check (does not allow partial ambiguity like "Nguyễn Hà" -> "Nguyễn Mạnh Hà")
   if (!matchedName && actorContext?.userName) {
-    const genericDefaults = new Set(["can bo cls", "can bo khoa cls", "admin", "administrator"]);
     const actorNorm = normalizeText(actorContext.userName).replace(/\s+/g, " ").trim();
     if (actorNorm && !genericDefaults.has(actorNorm)) {
       const strictMatch = matchByExactOrToken(actorContext.userName, false);
@@ -662,13 +807,69 @@ function resolveCallerIdentity(params: {
     }
   }
 
-  const isMatched = Boolean(matchedUserId || (matchedName && matchMethod !== "telegram_declared_name_unlinked"));
+  // 5. Fallback for generic/Admin accounts via learned memories or explicit self-identification in chat
+  if (!matchedName) {
+    const historyTexts = Array.isArray(actorContext?.history)
+      ? [...actorContext.history]
+          .filter((h) => h?.sender === "user" && h?.content)
+          .reverse()
+          .map((h) => h.content)
+      : [];
+    const memoryTexts = Array.isArray(actorContext?.learnedMemories)
+      ? [...actorContext.learnedMemories].reverse().map((m) => m.content)
+      : [];
+    const declaredCandidates = extractDeclaredIdentityCandidates([
+      question,
+      ...historyTexts,
+      ...memoryTexts,
+    ]);
+    for (const candName of declaredCandidates) {
+      const staffMatch = matchInPool(staffCandidatePool, candName, true);
+      if (staffMatch) {
+        if (matchedUserId && staffMatch.userId && matchedUserId !== staffMatch.userId) {
+          alternateIds.add(matchedUserId);
+        }
+        matchedUserId = staffMatch.userId || matchedUserId;
+        matchedName = staffMatch.fullName;
+        matchMethod = "learned_identity_binding";
+        break;
+      }
+    }
+  }
+
+  // Record any corresponding user-account / staff alias IDs matching the resolved staff name
+  if (matchedName) {
+    const targetStripped = stripHonorificPrefix(matchedName);
+    for (const u of userCandidatePool) {
+      if (u.userId && u.userId !== matchedUserId && stripHonorificPrefix(u.fullName) === targetStripped) {
+        alternateIds.add(u.userId);
+      }
+    }
+  }
+  if (actorContext?.userId && actorContext.userId !== matchedUserId) {
+    const matchedActorStaff = staffCandidatePool.find((c) => c.userId === actorContext.userId);
+    if (!matchedActorStaff && matchedName) {
+      const actorU = userByIdMap.get(String(actorContext.userId));
+      if (
+        actorU?.linkedStaffUserId === matchedUserId ||
+        (actorU?.name && stripHonorificPrefix(String(actorU.name)) === stripHonorificPrefix(matchedName)) ||
+        (actorContext.userName && stripHonorificPrefix(actorContext.userName) === stripHonorificPrefix(matchedName))
+      ) {
+        alternateIds.add(String(actorContext.userId));
+      }
+    }
+  }
+
+  const isMatched = Boolean(
+    matchedName && matchMethod !== "telegram_declared_name_unlinked"
+  );
 
   return {
     asksForSelf,
     status: !asksForSelf ? "not_self_query" : isMatched ? "matched" : "unmatched",
     matchMethod,
-    matchedUserId,
+    matchedUserId: isMatched ? matchedUserId : undefined,
+    alternateUserIds: alternateIds.size > 0 ? Array.from(alternateIds) : undefined,
     matchedStaffName: matchedName,
     callerDisplayName: actorContext?.userName || undefined,
     boundFullName: actorContext?.boundFullName || undefined,
@@ -677,7 +878,7 @@ function resolveCallerIdentity(params: {
   };
 }
 
-function buildAttendanceIntelligence(params: {
+export function buildAttendanceIntelligence(params: {
   year: number;
   snapshot: ServerOfficialAttendanceSnapshot;
   staffItems: any[];
@@ -693,10 +894,44 @@ function buildAttendanceIntelligence(params: {
     if (!cell) return undefined;
     const key = normalizeAttendanceSymbolKey(cell.symbolCode || cell.rawSymbol);
     const liveRule = key ? allRulesMap.get(key) : undefined;
-    if (snapshot.settings.calculationRules.autoUseRuleSnapshotForPastRecords && cell.ruleSnapshot) {
+    if (
+      snapshot.settings.calculationRules.autoUseRuleSnapshotForPastRecords &&
+      hasValidRuleSnapshotWeights(cell.ruleSnapshot, liveRule)
+    ) {
       return cell.ruleSnapshot;
     }
     return liveRule;
+  };
+
+  const baseStaffList: StaffProfile[] = Array.isArray(staffItems) ? staffItems : [];
+  const usersArr: any[] = Array.isArray(usersList) ? usersList : [];
+
+  // Map login user account IDs (`USR-...`) unambiguously to canonical staff profile `userId` (`NV-...`)
+  const canonicalStaffIds = new Set(baseStaffList.map((s) => s?.userId).filter(Boolean));
+  const staffByStrippedName = new Map<string, StaffProfile[]>();
+  for (const s of baseStaffList) {
+    if (!s?.userId || !s?.fullName) continue;
+    const sn = stripHonorificPrefix(s.fullName);
+    if (!sn) continue;
+    const list = staffByStrippedName.get(sn) || [];
+    list.push(s);
+    staffByStrippedName.set(sn, list);
+  }
+  const aliasToCanonicalUserId = new Map<string, string>();
+  for (const u of usersArr) {
+    const uid = u?.id ? String(u.id) : "";
+    if (!uid || canonicalStaffIds.has(uid)) continue;
+    const sn = stripHonorificPrefix(String(u?.name || ""));
+    if (!sn || sn.split(" ").length < 2) continue;
+    const matchedList = staffByStrippedName.get(sn);
+    if (matchedList && matchedList.length === 1 && matchedList[0].userId) {
+      aliasToCanonicalUserId.set(uid, matchedList[0].userId);
+    }
+  }
+  const resolveCanonicalUid = (rawUid?: string | null): string => {
+    const uid = String(rawUid || "").trim();
+    if (!uid) return "";
+    return aliasToCanonicalUserId.get(uid) || uid;
   };
 
   // Period compilation status for months 1..12
@@ -716,7 +951,7 @@ function buildAttendanceIntelligence(params: {
     const month = i + 1;
     const meta = periodMetaByMonth.get(month);
     const cells = recordsByMonth.get(month) || [];
-    const filledEmployees = new Set(cells.map((c) => c.userId)).size;
+    const filledEmployees = new Set(cells.map((c) => resolveCanonicalUid(c.userId))).size;
     const status: "locked" | "open" | "empty" =
       meta?.status === "locked" ? "locked" : cells.length > 0 ? "open" : "empty";
     return {
@@ -736,9 +971,12 @@ function buildAttendanceIntelligence(params: {
   });
 
   // Build visible/meaningful staff list for this year
-  const recordUserIds = new Set(snapshot.records.filter((r) => r.year === year).map((r) => r.userId));
-  const balanceUserIds = new Set(snapshot.balances.filter((b) => b.year === year).map((b) => b.userId));
-  const baseStaffList: StaffProfile[] = Array.isArray(staffItems) ? staffItems : [];
+  const recordUserIds = new Set(
+    snapshot.records.filter((r) => r.year === year).map((r) => resolveCanonicalUid(r.userId)).filter(Boolean)
+  );
+  const balanceUserIds = new Set(
+    snapshot.balances.filter((b) => b.year === year).map((b) => resolveCanonicalUid(b.userId)).filter(Boolean)
+  );
   const visibleMap = new Map<string, StaffProfile>();
   for (let m = 1; m <= 12; m++) {
     for (const s of filterStaffForAttendancePeriod(baseStaffList, year, m)) {
@@ -758,14 +996,14 @@ function buildAttendanceIntelligence(params: {
     ),
     snapshot.settings.staffDisplayOrder
   );
-  const usersArr: any[] = Array.isArray(usersList) ? usersList : [];
   const userByIdMap = new Map<string, any>(
     usersArr.filter((u) => u?.id).map((u) => [String(u.id), u])
   );
   const leaveByUserIdMap = new Map<string, ServerOfficialAttendanceSnapshot["leaveRequests"][number]>();
   for (const lr of snapshot.leaveRequests) {
-    if (lr?.userId && !leaveByUserIdMap.has(lr.userId)) {
-      leaveByUserIdMap.set(lr.userId, lr);
+    const cid = resolveCanonicalUid(lr?.userId);
+    if (cid && !leaveByUserIdMap.has(cid)) {
+      leaveByUserIdMap.set(cid, lr);
     }
   }
 
@@ -799,14 +1037,29 @@ function buildAttendanceIntelligence(params: {
   }
   const finalStaffList = Array.from(finalStaffMap.values());
 
-  const balanceByUserId = new Map(
-    snapshot.balances.filter((b) => b.year === year).map((b) => [b.userId, b])
-  );
+  const balanceByUserId = new Map<string, (typeof snapshot.balances)[number]>();
+  for (const b of snapshot.balances) {
+    if (b.year !== year) continue;
+    const cid = resolveCanonicalUid(b.userId);
+    if (!cid) continue;
+    const existing = balanceByUserId.get(cid);
+    const isDirect = b.userId === cid;
+    const hasManualNew = Boolean(b.manualMonthlyOverride && Object.keys(b.manualMonthlyOverride).length > 0);
+    const hasManualOld = Boolean(existing?.manualMonthlyOverride && Object.keys(existing.manualMonthlyOverride).length > 0);
+    if (!existing || (hasManualNew && !hasManualOld) || (isDirect && existing.userId !== cid && !hasManualOld)) {
+      balanceByUserId.set(cid, b);
+    }
+  }
   const cellByUserDate = new Map<string, AttendanceRecordCell>();
   for (const rec of snapshot.records) {
     if (rec.year !== year) continue;
+    const cid = resolveCanonicalUid(rec.userId);
+    if (!cid) continue;
     const iso = toIsoDateStr(year, rec.month, rec.dayOfMonth);
-    cellByUserDate.set(`${rec.userId}|${iso}`, rec);
+    const existing = cellByUserDate.get(`${cid}|${iso}`);
+    if (!existing || rec.userId === cid) {
+      cellByUserDate.set(`${cid}|${iso}`, rec);
+    }
   }
 
   // Group normalized leave requests (both AttendanceLeaveRequest + legacy leave_requests) by userId / name
@@ -845,6 +1098,7 @@ function buildAttendanceIntelligence(params: {
   for (const lr of snapshot.leaveRequests) {
     if (!lr || lr.year !== year) continue;
     if (lr.status === "Rejected" || lr.status === "Cancelled") continue;
+    const cid = resolveCanonicalUid(lr.userId) || lr.userId;
     const reqStatus: "approved" | "pending" = lr.status === "Approved" ? "approved" : "pending";
     const catLabel =
       lr.leaveCategory === "annual_leave"
@@ -863,7 +1117,7 @@ function buildAttendanceIntelligence(params: {
       if (!iso || !iso.startsWith(`${year}-`)) continue;
       const month = parseInt(iso.slice(5, 7), 10);
       const w = Number(d?.weight) || (d?.duration === "full" ? 1 : 0.5);
-      const key = `${lr.userId}|${iso}`;
+      const key = `${cid}|${iso}`;
       const prev = regDatesByUserDate.get(key);
       // Prefer approved over pending, higher weight
       if (!prev || (reqStatus === "approved" && prev.status === "pending") || w > prev.weight) {
@@ -886,10 +1140,11 @@ function buildAttendanceIntelligence(params: {
     const stNorm = normalizeText(String(raw.status || ""));
     if (stNorm.includes("tu choi") || stNorm.includes("huy")) continue;
     const reqStatus: "approved" | "pending" = stNorm.includes("cho") ? "pending" : "approved";
+    const rawCid = resolveCanonicalUid(raw.userId);
     const matchedStaffProf =
-      finalStaffMap.get(String(raw.userId || "")) ||
+      finalStaffMap.get(rawCid) ||
       staffByNameNorm.get(normalizeText(String(raw.userName || "")).trim());
-    const uid = matchedStaffProf?.userId || String(raw.userId || "").trim();
+    const uid = matchedStaffProf?.userId || rawCid;
     if (!uid) continue;
 
     const leaveTypeNorm = normalizeText(String(raw.leaveType || ""));
@@ -934,7 +1189,9 @@ function buildAttendanceIntelligence(params: {
 
   const employees = finalStaffList.map((staff) => {
     const bal = balanceByUserId.get(staff.userId);
-    const empCells = snapshot.records.filter((r) => r.year === year && r.userId === staff.userId);
+    const empCells = snapshot.records
+      .filter((r) => r.year === year && resolveCanonicalUid(r.userId) === staff.userId)
+      .map((r) => (r.userId === staff.userId ? r : { ...r, userId: staff.userId }));
 
     const openingBalance = roundHalfUpAtt(Number(bal?.openingBalance) || 0);
     const annualEntitlement = roundHalfUpAtt(
@@ -1946,6 +2203,19 @@ async function enrichLiveContextWithPostgres(
           ? baseCtx.staff.items
           : [];
 
+      const effectiveActorForIdentity: AssistantActorContext = {
+        ...actorContext,
+        linkedStaffUserId:
+          actorContext?.linkedStaffUserId ||
+          (baseCtx?.currentUser?.linkedStaffUserId ? String(baseCtx.currentUser.linkedStaffUserId) : undefined),
+        learnedMemories:
+          actorContext?.learnedMemories && actorContext.learnedMemories.length > 0
+            ? actorContext.learnedMemories
+            : Array.isArray(baseCtx?.assistantMemory?.memories)
+            ? baseCtx.assistantMemory.memories
+            : undefined,
+      };
+
       if (snapHasData || !clientHasPrebuiltAtt) {
         baseCtx.attendanceIntelligence = buildAttendanceIntelligence({
           year: activeYear,
@@ -1953,14 +2223,14 @@ async function enrichLiveContextWithPostgres(
           staffItems: resolvedStaffForAtt,
           usersList: hydratedUsers,
           rawLeaves: hydratedRawLeaves,
-          actorContext,
+          actorContext: effectiveActorForIdentity,
           question,
         });
       } else {
         baseCtx.attendanceIntelligence = {
           ...baseCtx.attendanceIntelligence,
           askingStaffResolution: resolveCallerIdentity({
-            actorContext,
+            actorContext: effectiveActorForIdentity,
             staffItems: resolvedStaffForAtt,
             usersList: hydratedUsers,
             fallbackCandidates: baseCtx.attendanceIntelligence.employees.map((e: any) => ({
@@ -1979,7 +2249,18 @@ async function enrichLiveContextWithPostgres(
     baseCtx.callerIdentity =
       baseCtx.attendanceIntelligence?.askingStaffResolution ||
       resolveCallerIdentity({
-        actorContext,
+        actorContext: {
+          ...actorContext,
+          linkedStaffUserId:
+            actorContext?.linkedStaffUserId ||
+            (baseCtx?.currentUser?.linkedStaffUserId ? String(baseCtx.currentUser.linkedStaffUserId) : undefined),
+          learnedMemories:
+            actorContext?.learnedMemories && actorContext.learnedMemories.length > 0
+              ? actorContext.learnedMemories
+              : Array.isArray(baseCtx?.assistantMemory?.memories)
+              ? baseCtx.assistantMemory.memories
+              : undefined,
+        },
         staffItems: hydratedFullStaff.length > 0
           ? hydratedFullStaff
           : Array.isArray(baseCtx?.staff?.items)
@@ -2715,6 +2996,7 @@ function parseRequestedTimeWindow(question: string, todayIso: string): Requested
 
 interface NormalizedLeaveEntry {
   id: string;
+  userId?: string;
   userName: string;
   userRole: string;
   departmentSection: string;
@@ -2766,6 +3048,7 @@ function collectNormalizedLeaves(liveContext: any): NormalizedLeaveEntry[] {
     const room = String(l?.room || prof?.room || "");
     result.push({
       id: String(l?.id || key),
+      userId: l?.userId ? String(l.userId) : prof?.userId ? String(prof.userId) : undefined,
       userName,
       userRole: String(l?.userRole || prof?.title || ""),
       departmentSection,
@@ -3150,11 +3433,24 @@ function buildSmartQueryAnalysis(
       : undefined;
 
   if (focusName || focusUserId) {
-    const focusNameNorm = normalizeText(focusName).trim();
+    const focusIds = new Set<string>(
+      [
+        focusUserId,
+        ...(matchedStaff.length === 1 ? [] : callerIdentity?.alternateUserIds || []),
+      ]
+        .filter(Boolean)
+        .map((id) => String(id))
+    );
+    const focusNameNorm = normalizeText(focusName).replace(/\s+/g, " ").trim();
+    const focusNameStripped = stripHonorificPrefix(focusName);
     const matchesFocusPerson = (candId?: string, candName?: string) => {
-      if (focusUserId && candId && String(candId) === String(focusUserId)) return true;
-      const cn = normalizeText(String(candName || "")).trim();
-      return Boolean(focusNameNorm && cn && (cn === focusNameNorm || cn.includes(focusNameNorm)));
+      if (candId && focusIds.has(String(candId))) return true;
+      const cn = normalizeText(String(candName || "")).replace(/\s+/g, " ").trim();
+      const cs = stripHonorificPrefix(String(candName || ""));
+      return Boolean(
+        (focusNameNorm && cn && (cn === focusNameNorm || cn.includes(focusNameNorm))) ||
+          (focusNameStripped && cs && cs === focusNameStripped)
+      );
     };
     const rosterEntries: any[] = Array.isArray(liveContext?.weeklyRoster?.entries)
       ? liveContext.weeklyRoster.entries
@@ -3168,7 +3464,7 @@ function buildSmartQueryAnalysis(
       targetUserId: focusUserId,
       myStaffProfile: staffItems.find((s) => matchesFocusPerson(s?.userId, s?.fullName)),
       myAttendance: attEmployees.find((e) => matchesFocusPerson(e?.userId, e?.fullName)),
-      myLeaves: allLeaves.filter((l) => matchesFocusPerson(undefined, l.userName)),
+      myLeaves: allLeaves.filter((l) => matchesFocusPerson(l.userId, l.userName)),
       myShifts: allShifts.filter((s) => matchesFocusPerson(s?.assignedUserId, s?.assignedUserName)),
       myWeeklyRoster: rosterEntries.filter((w) => matchesFocusPerson(undefined, w?.employeeName)),
       myTasks: activeTasks.filter(
@@ -3225,7 +3521,7 @@ function buildSmartQueryAnalysis(
   };
 }
 
-function formatLiveContextDigest(
+export function formatLiveContextDigest(
   liveContext: any,
   question = "",
   history: Array<{ sender: "user" | "assistant"; content: string }> = []
@@ -3257,14 +3553,40 @@ function formatLiveContextDigest(
         const matchedIds = new Set<string>(
           (analysis.matchedStaff || []).map((s: any) => String(s?.userId || "")).filter(Boolean)
         );
-        if (attIntel.askingStaffResolution?.matchedUserId) {
-          matchedIds.add(String(attIntel.askingStaffResolution.matchedUserId));
+        const matchedNames = new Set<string>(
+          (analysis.matchedStaff || []).map((s: any) => stripHonorificPrefix(String(s?.fullName || ""))).filter(Boolean)
+        );
+        for (const resObj of [attIntel.askingStaffResolution, analysis.callerIdentity]) {
+          if (resObj?.matchedUserId) matchedIds.add(String(resObj.matchedUserId));
+          if (Array.isArray(resObj?.alternateUserIds)) {
+            for (const aid of resObj.alternateUserIds) {
+              if (aid) matchedIds.add(String(aid));
+            }
+          }
+          if (resObj?.matchedStaffName) {
+            const sn = stripHonorificPrefix(String(resObj.matchedStaffName));
+            if (sn) matchedNames.add(sn);
+          }
         }
+        if (analysis.personalScope?.targetUserId) {
+          matchedIds.add(String(analysis.personalScope.targetUserId));
+        }
+        if (analysis.personalScope?.targetName) {
+          const sn = stripHonorificPrefix(String(analysis.personalScope.targetName));
+          if (sn) matchedNames.add(sn);
+        }
+
         const rawEmps: any[] = Array.isArray(attIntel.employees) ? attIntel.employees : [];
+        const hasFocusFilter = matchedIds.size > 0 || matchedNames.size > 0;
+        const filteredEmps = hasFocusFilter
+          ? rawEmps.filter(
+              (e) =>
+                matchedIds.has(String(e?.userId || "")) ||
+                (e?.fullName && matchedNames.has(stripHonorificPrefix(String(e.fullName))))
+            )
+          : [];
         const focusEmps =
-          matchedIds.size > 0
-            ? rawEmps.filter((e) => matchedIds.has(String(e.userId)))
-            : rawEmps.slice(0, 45);
+          filteredEmps.length > 0 ? filteredEmps : rawEmps.slice(0, 45);
         return {
           year: attIntel.year,
           totalTrackedStaff: attIntel.totalTrackedStaff,
@@ -3283,7 +3605,7 @@ function formatLiveContextDigest(
             remainingByTimesheet: e.remainingByTimesheet,
             registeredLeaveSummary: e.registeredLeaveSummary,
             reconciliationItems:
-              matchedIds.size > 0
+              filteredEmps.length > 0
                 ? e.reconciliationItems
                 : (e.reconciliationItems || []).filter(
                     (ri: any) => ri.reconciliationStatus !== "matched_timesheet"
@@ -3756,12 +4078,20 @@ export function buildDeterministicAssistantAnswer(
 
       const resSelf = att.askingStaffResolution;
       const allEmps: any[] = Array.isArray(att.employees) ? att.employees : [];
-      const matchedNameSet = new Set(
+      const matchedNameIdSet = new Set(
         (analysis.matchedStaff || []).map((s: any) => String(s?.userId || "")).filter(Boolean)
       );
-      const namedEmps = matchedNameSet.size > 0
-        ? allEmps.filter((e) => matchedNameSet.has(String(e.userId)))
-        : [];
+      const matchedNameTextSet = new Set(
+        (analysis.matchedStaff || []).map((s: any) => stripHonorificPrefix(String(s?.fullName || ""))).filter(Boolean)
+      );
+      const namedEmps =
+        matchedNameIdSet.size > 0 || matchedNameTextSet.size > 0
+          ? allEmps.filter(
+              (e) =>
+                matchedNameIdSet.has(String(e?.userId || "")) ||
+                (e?.fullName && matchedNameTextSet.has(stripHonorificPrefix(String(e.fullName))))
+            )
+          : [];
 
       if (namedEmps.length > 0) {
         const firstEmp = namedEmps[0];
@@ -3782,8 +4112,20 @@ export function buildDeterministicAssistantAnswer(
             `\n\n💡 _Lưu ý nghiệp vụ: Lịch đăng ký nghỉ dùng để xếp lịch làm việc tuần & gợi ý khi tổng hợp cuối tháng; số phép đã dùng thực tế luôn tính theo Bảng chấm công chính thức._`
         );
       } else if (resSelf?.asksForSelf) {
-        if (resSelf.status === "matched" && resSelf.matchedUserId) {
-          const selfEmp = allEmps.find((e) => e.userId === resSelf.matchedUserId);
+        const selfCandidateIds = new Set<string>(
+          [resSelf.matchedUserId, ...(Array.isArray(resSelf.alternateUserIds) ? resSelf.alternateUserIds : [])]
+            .filter(Boolean)
+            .map((id) => String(id))
+        );
+        const selfTargetName = stripHonorificPrefix(
+          String(resSelf.matchedStaffName || resSelf.callerDisplayName || "")
+        );
+        if (resSelf.status === "matched" && (selfCandidateIds.size > 0 || selfTargetName)) {
+          const selfEmp =
+            allEmps.find((e) => selfCandidateIds.has(String(e?.userId || ""))) ||
+            (selfTargetName
+              ? allEmps.find((e) => stripHonorificPrefix(String(e?.fullName || "")) === selfTargetName)
+              : undefined);
           if (selfEmp) {
             metrics.push({
               label: "Phép đã dùng (Bảng công)",
@@ -4837,7 +5179,20 @@ export async function askHospitalAssistant(params: {
     };
   }
 
-  const liveContext = await enrichLiveContextWithPostgres(rawLiveContext, question, actorContext);
+  const effectiveMemories: LearnedMemoryEntry[] =
+    Array.isArray(learnedMemories) && learnedMemories.length > 0
+      ? learnedMemories
+      : Array.isArray(rawLiveContext?.assistantMemory?.memories)
+      ? rawLiveContext.assistantMemory.memories
+      : [];
+
+  const enrichedActorContext: AssistantActorContext = {
+    ...(actorContext || {}),
+    learnedMemories: effectiveMemories,
+    history: normalizedHistory,
+  };
+
+  const liveContext = await enrichLiveContextWithPostgres(rawLiveContext, question, enrichedActorContext);
   const ai = getGeminiClient();
 
   if (!ai) {
@@ -4849,13 +5204,6 @@ export async function askHospitalAssistant(params: {
       normalizedHistory
     );
   }
-
-  const effectiveMemories: LearnedMemoryEntry[] =
-    Array.isArray(learnedMemories) && learnedMemories.length > 0
-      ? learnedMemories
-      : Array.isArray(liveContext?.assistantMemory?.memories)
-      ? liveContext.assistantMemory.memories
-      : [];
 
   const webToggleEnabled =
     useWebSearch !== undefined

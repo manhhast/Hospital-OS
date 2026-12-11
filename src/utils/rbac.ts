@@ -426,6 +426,10 @@ export const findMatchedStaffProfile = (
   staffProfiles: StaffProfile[] = []
 ): StaffProfile | undefined => {
   if (!user) return undefined;
+  if (user.linkedStaffUserId) {
+    const byLinked = staffProfiles.find((s) => s.userId === user.linkedStaffUserId);
+    if (byLinked) return byLinked;
+  }
   const byId = user.id ? staffProfiles.find((s) => s.userId === user.id) : undefined;
   if (byId) return byId;
   const nameNorm = normalizeRbacText(user.name);

@@ -77,6 +77,7 @@ export interface LiveHospitalContextSnapshot {
     role: string;
     title?: string;
     department?: string;
+    linkedStaffUserId?: string;
   };
   caseReports: {
     activeYear: number;
@@ -986,7 +987,8 @@ export function buildLiveHospitalContext(): LiveHospitalContextSnapshot {
       name: currentUser.name,
       role: currentUser.role,
       title: currentUser.title,
-      department: currentUser.department
+      department: currentUser.department,
+      linkedStaffUserId: currentUser.linkedStaffUserId
     },
     users: allUsers.slice(0, 120).map(u => ({
       id: u.id,
@@ -996,7 +998,8 @@ export function buildLiveHospitalContext(): LiveHospitalContextSnapshot {
       department: u.department,
       room: u.room,
       status: u.status,
-      telegramChatId: u.telegramChatId
+      telegramChatId: u.telegramChatId,
+      linkedStaffUserId: u.linkedStaffUserId
     })),
     caseReports: {
       activeYear,
@@ -1391,7 +1394,7 @@ export async function syncLiveContextToServer(force = false): Promise<boolean> {
       ann: liveContext.meetings.recentAnnouncements.length,
       disc: liveContext.discussions?.messagesCount || 0,
       int: (liveContext.integrations?.endpoints || []).map(e => `${e.id}:${e.status}`).join(','),
-      usr: liveContext.users?.length || 0,
+      usr: `${liveContext.currentUser?.id || ''}:${liveContext.currentUser?.linkedStaffUserId || ''}:${liveContext.users?.length || 0}`,
       notif: liveContext.auditAndNotifications?.recentNotificationsCount || 0,
       mem: (liveContext.assistantMemory?.memories || []).map(m => m.id).join(','),
       web: liveContext.assistantMemory?.webSearchEnabled !== false,

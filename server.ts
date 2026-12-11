@@ -430,7 +430,7 @@ app.post("/api/telegram/webhook", async (req, res) => {
 // ==========================================
 app.post("/api/ai/assistant-chat", requireAppAuth, async (req, res) => {
   try {
-    const { question, history, liveContext, userId, userName, learnedMemories, useWebSearch } = req.body || {};
+    const { question, history, liveContext, userId, userName, linkedStaffUserId, learnedMemories, useWebSearch } = req.body || {};
     if (!question || !String(question).trim()) {
       return res.status(400).json({ success: false, error: "Vui lòng nhập câu hỏi." });
     }
@@ -453,6 +453,12 @@ app.post("/api/ai/assistant-chat", requireAppAuth, async (req, res) => {
         ? String(effectiveContext.currentUser.id)
         : undefined;
     let resolvedActorUserName: string = String(userName || effectiveContext?.currentUser?.name || "Cán bộ Khoa CLS");
+    let resolvedLinkedStaffUserId: string | undefined =
+      typeof linkedStaffUserId === "string" && linkedStaffUserId.trim()
+        ? linkedStaffUserId.trim()
+        : effectiveContext?.currentUser?.linkedStaffUserId
+        ? String(effectiveContext.currentUser.linkedStaffUserId).trim()
+        : undefined;
     if (isPostgresConfigured()) {
       try {
         const pgActor = await resolvePgRequestActor(req);
@@ -461,6 +467,10 @@ app.post("/api/ai/assistant-chat", requireAppAuth, async (req, res) => {
         }
         if (pgActor?.actorAccess?.userName || pgActor?.session?.name) {
           resolvedActorUserName = pgActor.actorAccess.userName || pgActor.session.name || resolvedActorUserName;
+        }
+        const dbLinked = (pgActor?.matchedDbUser as { linkedStaffUserId?: string } | undefined)?.linkedStaffUserId;
+        if (typeof dbLinked === "string" && dbLinked.trim()) {
+          resolvedLinkedStaffUserId = dbLinked.trim();
         }
       } catch {
         // non-blocking fallback if session resolution fails
@@ -478,6 +488,7 @@ app.post("/api/ai/assistant-chat", requireAppAuth, async (req, res) => {
       actorContext: {
         userId: resolvedActorUserId,
         userName: resolvedActorUserName,
+        linkedStaffUserId: resolvedLinkedStaffUserId,
       },
     });
 

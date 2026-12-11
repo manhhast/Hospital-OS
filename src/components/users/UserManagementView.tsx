@@ -54,6 +54,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({ onShowTo
   const [editManagedDepts, setEditManagedDepts] = useState<string[]>([]);
   const [editManagedRooms, setEditManagedRooms] = useState<string[]>([]);
   const [editOverrides, setEditOverrides] = useState<UserPermissionOverrides>({});
+  const [editLinkedStaffUserId, setEditLinkedStaffUserId] = useState('');
 
   const [newUser, setNewUser] = useState({
     name: '',
@@ -94,6 +95,12 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({ onShowTo
 
   const canConfigureRbac = actorAccess.isSystemAdmin || actorAccess.permissions.canConfigureRBAC;
   const pendingResetRequests = users.filter(u => u.resetRequested);
+
+  const sortedStaffProfiles = useMemo(() => {
+    return [...staffProfiles]
+      .filter(s => s.status !== 'Inactive')
+      .sort((a, b) => a.fullName.localeCompare(b.fullName, 'vi'));
+  }, [staffProfiles]);
 
   const enrichedUsers = useMemo(() => {
     return users.map(u => {
@@ -251,6 +258,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({ onShowTo
       ...(matchedProfile?.permissionOverrides || {}),
       ...(targetUser.permissionOverrides || {}),
     });
+    setEditLinkedStaffUserId(targetUser.linkedStaffUserId || '');
   };
 
   const handleSelectTierInModal = (nextTier: ManagementTier) => {
@@ -347,6 +355,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({ onShowTo
       managedDepartments: editTier === 'section_head' ? editManagedDepts : [],
       managedRooms: editTier === 'room_head' ? editManagedRooms : [],
       permissionOverrides: Object.keys(cleanOverrides).length > 0 ? cleanOverrides : undefined,
+      linkedStaffUserId: editLinkedStaffUserId.trim() || undefined,
     };
 
     storageService.saveUser(updatedUser);
@@ -541,9 +550,15 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({ onShowTo
               </tr>
             </thead>
             <tbody className="divide-y divide-[#DFE7F0] dark:divide-slate-800">
-              {filteredUsers.map(({ user: u, access, overrideCount }) => {
+              {filteredUsers.map(({ user: u, matchedProfile, access, overrideCount }) => {
                 const tierMeta = MANAGEMENT_TIER_META[access.tier];
                 const isTargetLockedForActor = access.isSystemAdmin && !actorAccess.isSystemAdmin;
+                const hasExplicitLinkedStaff = Boolean(
+                  u.linkedStaffUserId &&
+                  matchedProfile &&
+                  matchedProfile.userId === u.linkedStaffUserId &&
+                  normalizeRbacText(matchedProfile.fullName) !== normalizeRbacText(u.name)
+                );
 
                 return (
                   <tr key={u.id} className="hover:bg-[#EAF4FF]/40 dark:hover:bg-slate-800/40">
@@ -561,6 +576,11 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({ onShowTo
                             )}
                           </div>
                           <div className="text-[11px] text-slate-400">{u.email}</div>
+                          {hasExplicitLinkedStaff && matchedProfile && (
+                            <div className="text-[11px] text-[#155A9C] dark:text-blue-400 font-semibold mt-0.5">
+                              Liên kết cá nhân: {matchedProfile.fullName}
+                            </div>
+                          )}
                           {u.resetRequestNote && (
                             <div className="text-[10px] text-amber-600 dark:text-amber-400 italic mt-0.5">
                               "{u.resetRequestNote}"
@@ -774,6 +794,31 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({ onShowTo
                     ))}
                   </select>
                 </div>
+              </div>
+
+              {/* Liên kết hồ sơ nhân sự để nhận diện Trợ lý AI & Chấm công cá nhân */}
+              <div className="p-3.5 bg-[#EAF4FF]/60 dark:bg-blue-950/25 rounded-xl border border-[#1976D2]/25 dark:border-blue-900/60 space-y-2">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <label className="font-bold text-[#155A9C] dark:text-blue-200 text-xs flex items-center gap-1.5">
+                    <Users className="w-3.5 h-3.5" />
+                    <span>Liên kết hồ sơ nhân sự (nhận diện Trợ lý AI &amp; Chấm công cá nhân)</span>
+                  </label>
+                </div>
+                <select
+                  value={editLinkedStaffUserId}
+                  onChange={e => setEditLinkedStaffUserId(e.target.value)}
+                  className="w-full px-2.5 py-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-xs"
+                >
+                  <option value="">-- Tự động theo họ tên / Không liên kết --</option>
+                  {sortedStaffProfiles.map(s => (
+                    <option key={s.userId} value={s.userId}>
+                      {s.fullName} — {s.title}{s.room ? ` (${s.room})` : ''}
+                    </option>
+                  ))}
+                </select>
+                <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                  Giúp tài khoản Quản trị (Admin) giữ nguyên toàn quyền hệ thống nhưng khi hỏi &quot;của tôi&quot; vẫn nhận diện đúng nhân sự này mà không làm thay đổi hồ sơ nhân sự gốc.
+                </p>
               </div>
 
               {/* 3. Phạm vi Bộ phận / Phòng được phép quản lý */}

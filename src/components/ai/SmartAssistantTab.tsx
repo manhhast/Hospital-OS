@@ -24,7 +24,7 @@ import {
   Info
 } from 'lucide-react';
 import { SmartAssistantMessage, TelegramBotStatus } from '../../types/aiEcosystem';
-import type { AssistantMemoryCategory, AssistantMemoryItem } from '../../types/hospital';
+import type { AssistantMemoryCategory, AssistantMemoryItem, StaffProfile, User as AppUser } from '../../types/hospital';
 import { aiService } from '../../services/aiService';
 import { buildLiveHospitalContext, LiveHospitalContextSnapshot } from '../../services/aiContextService';
 import { storageService } from '../../services/storageService';
@@ -157,11 +157,49 @@ export const SmartAssistantTab: React.FC<SmartAssistantTabProps> = ({
   const [teachingMsgId, setTeachingMsgId] = useState<string | null>(null);
   const [correctionText, setCorrectionText] = useState('');
 
+  // Linked staff identity for generic/Admin accounts
+  const [currentUser, setCurrentUser] = useState<AppUser>(() => storageService.getCurrentUser());
+  const [staffList, setStaffList] = useState<StaffProfile[]>(() => storageService.getStaffProfiles());
+
   const messagesEndRef = useRef<HTMLDivElement>(null);
+
+  const activeStaffList = React.useMemo(
+    () =>
+      [...staffList]
+        .filter((s) => s.status !== 'Inactive')
+        .sort((a, b) => a.fullName.localeCompare(b.fullName, 'vi')),
+    [staffList]
+  );
+
+  const linkedStaff = React.useMemo(
+    () =>
+      currentUser.linkedStaffUserId
+        ? staffList.find((s) => s.userId === currentUser.linkedStaffUserId)
+        : undefined,
+    [staffList, currentUser.linkedStaffUserId]
+  );
+
+  const autoNamedStaff = React.useMemo(
+    () =>
+      staffList.find(
+        (s) =>
+          s.userId === currentUser.id ||
+          s.fullName.trim().toLowerCase() === (currentUser.name || '').trim().toLowerCase()
+      ),
+    [staffList, currentUser.id, currentUser.name]
+  );
+
+  const showIdentitySelector =
+    currentUser.role === 'Admin' ||
+    currentUser.id === 'USR-ADMIN' ||
+    Boolean(currentUser.linkedStaffUserId) ||
+    !autoNamedStaff;
 
   const refreshContextAndTelegram = async (showNotice = false) => {
     setIsSyncing(true);
     try {
+      setCurrentUser(storageService.getCurrentUser());
+      setStaffList(storageService.getStaffProfiles());
       const nextCtx = buildLiveHospitalContext();
       setLiveSnapshot(nextCtx);
       setMemories(storageService.getAssistantMemories());
@@ -185,6 +223,8 @@ export const SmartAssistantTab: React.FC<SmartAssistantTabProps> = ({
   useEffect(() => {
     void refreshContextAndTelegram(false);
     const unsub = storageService.subscribe(() => {
+      setCurrentUser(storageService.getCurrentUser());
+      setStaffList(storageService.getStaffProfiles());
       setLiveSnapshot(buildLiveHospitalContext());
       setMemories(storageService.getAssistantMemories());
       setWebSearchEnabled(storageService.getSettings().aiWebSearchEnabled !== false);
@@ -198,6 +238,29 @@ export const SmartAssistantTab: React.FC<SmartAssistantTabProps> = ({
       window.removeEventListener(REPORT_ARCHIVE_UPDATED_EVENT, onArchiveUpdated);
     };
   }, []);
+
+  const handleChangeLinkedStaff = async (nextStaffUserId: string) => {
+    const latestUsers = storageService.getUsers();
+    const baseUser = latestUsers.find((u) => u.id === currentUser.id) || currentUser;
+    const nextVal = nextStaffUserId.trim() || undefined;
+    const updatedUser: AppUser = {
+      ...baseUser,
+      linkedStaffUserId: nextVal
+    };
+    storageService.saveUser(updatedUser);
+    const updatedCurrent = storageService.getCurrentUser();
+    setCurrentUser(updatedCurrent);
+    setLiveSnapshot(buildLiveHospitalContext());
+    await aiService.syncContextNow();
+    const chosen = staffList.find((s) => s.userId === nextVal);
+    onShowToast?.(
+      chosen ? 'Đã liên kết danh tính cá nhân' : 'Đã gỡ liên kết danh tính',
+      chosen
+        ? `Khi bạn hỏi "của tôi" bằng tài khoản ${baseUser.name}, Trợ lý sẽ hiểu bạn là ${chosen.fullName}.`
+        : 'Hệ thống trở về chế độ nhận diện tự động theo tên tài khoản.',
+      'success'
+    );
+  };
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -474,6 +537,36 @@ export const SmartAssistantTab: React.FC<SmartAssistantTabProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Personal Identity Link Bar for Admin / Generic Accounts */}
+      {showIdentitySelector && (
+        <div className="bg-[#F4F7FB] dark:bg-slate-900/90 rounded-xl border border-[#DFE7F0] dark:border-slate-700 px-4 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+          <div className="flex items-center gap-2 min-w-0">
+            <User className="w-4 h-4 text-[#1976D2] shrink-0" />
+            <span className="text-xs font-bold text-[#263445] dark:text-slate-200 shrink-0">
+              Danh tính cá nhân (&quot;của tôi&quot;):
+            </span>
+            <span className="text-xs text-[#718096] dark:text-slate-400 truncate">
+              {linkedStaff
+                ? `${linkedStaff.fullName} (${linkedStaff.title})`
+                : `Tài khoản "${currentUser.name}" chưa gắn nhân sự`}
+            </span>
+          </div>
+          <select
+            aria-label="Chọn danh tính nhân sự liên kết cho câu hỏi cá nhân"
+            value={currentUser.linkedStaffUserId || ''}
+            onChange={(e) => void handleChangeLinkedStaff(e.target.value)}
+            className="px-3 py-1.5 rounded-lg border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-semibold text-[#263445] dark:text-slate-100 outline-none focus:border-[#1976D2] min-w-[240px] cursor-pointer"
+          >
+            <option value="">-- Chưa liên kết (chọn tên của bạn) --</option>
+            {activeStaffList.map((s) => (
+              <option key={s.userId} value={s.userId}>
+                {s.fullName} — {s.title}{s.room ? ` (${s.room})` : ''}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
 
       {/* Collapsible AI Learning & Memory Manager */}
       {showMemoryPanel && (

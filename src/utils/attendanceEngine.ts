@@ -164,6 +164,46 @@ export function resolveAttendanceSymbol(
   return lookupMap.get(key) || null;
 }
 
+const SYMBOL_WEIGHT_KEYS: Array<keyof AttendanceSymbolWeights> = [
+  'workDaysWeight',
+  'fieldScreeningWeight',
+  'prenatalWeight',
+  'childSickWeight',
+  'annualLeaveWeight',
+  'compensatoryLeaveWeight',
+  'holidayWeight',
+  'sickLeaveWeight',
+  'funeralWeddingWeight',
+  'businessTripWeight',
+  'studyWeight',
+  'unpaidLeaveWeight',
+  'maternityWeight',
+  'practiceWeight',
+  'otherWeight',
+];
+
+function hasPositiveSymbolWeight(weights?: Partial<AttendanceSymbolWeights> | null): boolean {
+  if (!weights || typeof weights !== 'object') return false;
+  return SYMBOL_WEIGHT_KEYS.some((k) => {
+    const val = Number((weights as Record<string, unknown>)[k]);
+    return Number.isFinite(val) && val > 0;
+  });
+}
+
+export function hasValidRuleSnapshotWeights(
+  snap?: Partial<AttendanceSymbolWeights> | null,
+  fallbackRule?: Partial<AttendanceSymbolWeights> | null
+): boolean {
+  if (!snap || typeof snap !== 'object') return false;
+  const hasAnyNumericField = SYMBOL_WEIGHT_KEYS.some(
+    (k) => typeof (snap as Record<string, unknown>)[k] === 'number' && Number.isFinite((snap as Record<string, unknown>)[k])
+  );
+  if (!hasAnyNumericField) return false;
+  if (hasPositiveSymbolWeight(snap)) return true;
+  if (fallbackRule && hasPositiveSymbolWeight(fallbackRule)) return false;
+  return true;
+}
+
 export function getDaysInMonth(year: number, month: number): number {
   if (!Number.isFinite(year) || !Number.isFinite(month) || month < 1 || month > 12) {
     return 30;
@@ -308,7 +348,9 @@ export function calculateEmployeeMonthSummary(params: {
 
     const liveRule = allRulesMap.get(codeNorm);
     const weights: AttendanceSymbolWeights | undefined =
-      useRuleSnapshot && cell.ruleSnapshot ? cell.ruleSnapshot : liveRule;
+      useRuleSnapshot && hasValidRuleSnapshotWeights(cell.ruleSnapshot, liveRule)
+        ? cell.ruleSnapshot
+        : liveRule;
 
     if (!weights) continue;
 
@@ -803,7 +845,8 @@ export function calculateEmployeeAnnualLeaveSummary(params: {
     if (!key) continue;
     const liveRule = allRulesMap.get(key);
     const weights =
-      settings.calculationRules.autoUseRuleSnapshotForPastRecords && cell.ruleSnapshot
+      settings.calculationRules.autoUseRuleSnapshotForPastRecords &&
+      hasValidRuleSnapshotWeights(cell.ruleSnapshot, liveRule)
         ? cell.ruleSnapshot
         : liveRule;
     const annualW = Number(weights?.annualLeaveWeight) || 0;

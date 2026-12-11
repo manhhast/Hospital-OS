@@ -61,6 +61,7 @@ export interface User {
   managedDepartments?: string[];
   managedRooms?: string[];
   permissionOverrides?: UserPermissionOverrides;
+  linkedStaffUserId?: string;
 }
 
 export type TaskPriority = 'Thấp' | 'Trung bình' | 'Cao' | 'Khẩn cấp';

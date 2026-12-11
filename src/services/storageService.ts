@@ -2369,82 +2369,84 @@ class HospitalStorageService {
     }
     this.writeBucketRaw(STORAGE_KEYS.USERS, JSON.stringify(users));
 
-    // Bidirectional sync: update matching StaffProfile OR auto-create one for non-Admin accounts
-    try {
-      const profiles = this.getStaffProfiles();
-      const targetNameKey = normalizeLinkText(user.name);
-      const pIdx = profiles.findIndex(
-        p => p.userId === user.id || (targetNameKey && normalizeLinkText(p.fullName) === targetNameKey)
-      );
-      if (pIdx >= 0) {
-        const curStatus = profiles[pIdx].currentStatus;
-        profiles[pIdx] = {
-          ...profiles[pIdx],
-          fullName: user.name || profiles[pIdx].fullName,
-          role: user.role,
-          title: user.title || profiles[pIdx].title,
-          departmentSection: user.department || profiles[pIdx].departmentSection,
-          room: user.room ?? profiles[pIdx].room,
-          email: user.email || profiles[pIdx].email,
-          phone: user.phone || profiles[pIdx].phone,
-          currentStatus:
-            user.status === 'Inactive'
-              ? 'Đã nghỉ việc'
-              : curStatus === 'Đã nghỉ việc' && user.status === 'Active'
-                ? 'Đang làm việc'
-                : curStatus,
-          managementLevel: user.managementLevel,
-          managedDepartments: user.managedDepartments,
-          managedRooms: user.managedRooms,
-          permissionOverrides: user.permissionOverrides,
-        };
-        this.writeBucketRaw(STORAGE_KEYS.STAFF_PROFILES, JSON.stringify(profiles));
-      } else if (user.id !== 'USR-ADMIN' && user.role !== 'Admin') {
-        const todayDisplay = new Date().toLocaleDateString('vi-VN');
-        const newProfile: StaffProfile = {
-          userId: user.id,
-          fullName: user.name,
-          title: user.title || 'Nhân viên',
-          role: user.role,
-          departmentSection: user.department || 'Khoa Cận Lâm Sàng',
-          room: user.room || 'Chưa phân phòng',
-          phone: user.phone || '',
-          email: user.email || `${user.id.toLowerCase()}@hospital.vn`,
-          dob: '',
-          gender: 'Nam',
-          specialty: user.department ? `Chuyên môn ${user.department}` : 'Cận Lâm Sàng',
-          experienceYears: 0,
-          joinDate: todayDisplay,
-          degrees: [],
-          certificates: [],
-          totalShiftsThisMonth: 0,
-          leaveBalanceDays: 12,
-          currentStatus: user.status === 'Inactive' ? 'Đã nghỉ việc' : 'Đang làm việc',
-          statusHistory: [
-            {
-              id: `SH-${Date.now()}`,
-              startDate: todayDisplay,
-              endDate: user.status === 'Inactive' ? 'Đã kết thúc' : 'Hiện tại',
-              status: user.status === 'Inactive' ? 'Đã nghỉ việc' : 'Đang làm việc',
-              departmentSection: user.department || 'Khoa Cận Lâm Sàng',
-              room: user.room || 'Chưa phân phòng',
-              positionOrTitle: user.title || 'Nhân viên',
-              note: 'Đồng bộ tự động từ quản lý tài khoản người dùng',
-              updatedBy: this.currentUser.name,
-              createdAt: todayDisplay,
-            },
-          ],
-          avatar: user.avatar,
-          managementLevel: user.managementLevel,
-          managedDepartments: user.managedDepartments,
-          managedRooms: user.managedRooms,
-          permissionOverrides: user.permissionOverrides,
-        };
-        profiles.unshift(newProfile);
-        this.writeBucketRaw(STORAGE_KEYS.STAFF_PROFILES, JSON.stringify(profiles));
+    // Bidirectional sync: update matching StaffProfile OR auto-create one for non-Admin accounts (never overwrite linked clinical profiles)
+    if (user.id !== 'USR-ADMIN' && user.role !== 'Admin' && !user.linkedStaffUserId) {
+      try {
+        const profiles = this.getStaffProfiles();
+        const targetNameKey = normalizeLinkText(user.name);
+        const pIdx = profiles.findIndex(
+          p => p.userId === user.id || (targetNameKey && normalizeLinkText(p.fullName) === targetNameKey)
+        );
+        if (pIdx >= 0) {
+          const curStatus = profiles[pIdx].currentStatus;
+          profiles[pIdx] = {
+            ...profiles[pIdx],
+            fullName: user.name || profiles[pIdx].fullName,
+            role: user.role,
+            title: user.title || profiles[pIdx].title,
+            departmentSection: user.department || profiles[pIdx].departmentSection,
+            room: user.room ?? profiles[pIdx].room,
+            email: user.email || profiles[pIdx].email,
+            phone: user.phone || profiles[pIdx].phone,
+            currentStatus:
+              user.status === 'Inactive'
+                ? 'Đã nghỉ việc'
+                : curStatus === 'Đã nghỉ việc' && user.status === 'Active'
+                  ? 'Đang làm việc'
+                  : curStatus,
+            managementLevel: user.managementLevel,
+            managedDepartments: user.managedDepartments,
+            managedRooms: user.managedRooms,
+            permissionOverrides: user.permissionOverrides,
+          };
+          this.writeBucketRaw(STORAGE_KEYS.STAFF_PROFILES, JSON.stringify(profiles));
+        } else {
+          const todayDisplay = new Date().toLocaleDateString('vi-VN');
+          const newProfile: StaffProfile = {
+            userId: user.id,
+            fullName: user.name,
+            title: user.title || 'Nhân viên',
+            role: user.role,
+            departmentSection: user.department || 'Khoa Cận Lâm Sàng',
+            room: user.room || 'Chưa phân phòng',
+            phone: user.phone || '',
+            email: user.email || `${user.id.toLowerCase()}@hospital.vn`,
+            dob: '',
+            gender: 'Nam',
+            specialty: user.department ? `Chuyên môn ${user.department}` : 'Cận Lâm Sàng',
+            experienceYears: 0,
+            joinDate: todayDisplay,
+            degrees: [],
+            certificates: [],
+            totalShiftsThisMonth: 0,
+            leaveBalanceDays: 12,
+            currentStatus: user.status === 'Inactive' ? 'Đã nghỉ việc' : 'Đang làm việc',
+            statusHistory: [
+              {
+                id: `SH-${Date.now()}`,
+                startDate: todayDisplay,
+                endDate: user.status === 'Inactive' ? 'Đã kết thúc' : 'Hiện tại',
+                status: user.status === 'Inactive' ? 'Đã nghỉ việc' : 'Đang làm việc',
+                departmentSection: user.department || 'Khoa Cận Lâm Sàng',
+                room: user.room || 'Chưa phân phòng',
+                positionOrTitle: user.title || 'Nhân viên',
+                note: 'Đồng bộ tự động từ quản lý tài khoản người dùng',
+                updatedBy: this.currentUser.name,
+                createdAt: todayDisplay,
+              },
+            ],
+            avatar: user.avatar,
+            managementLevel: user.managementLevel,
+            managedDepartments: user.managedDepartments,
+            managedRooms: user.managedRooms,
+            permissionOverrides: user.permissionOverrides,
+          };
+          profiles.unshift(newProfile);
+          this.writeBucketRaw(STORAGE_KEYS.STAFF_PROFILES, JSON.stringify(profiles));
+        }
+      } catch (e) {
+        // ignore staff profile sync error
       }
-    } catch (e) {
-      // ignore staff profile sync error
     }
 
     if (prevUser && prevUser.name && user.name && prevUser.name.trim() !== user.name.trim()) {

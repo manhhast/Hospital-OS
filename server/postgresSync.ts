@@ -2137,8 +2137,10 @@ export function evaluateBucketRbacPolicy(params: {
       const incomingPlainPass = typeof rawNext.password === "string" ? rawNext.password.trim() : "";
 
       if (!prevUser) {
-        const escErr = getPrivilegeEscalationError(undefined, rawNext);
-        if (escErr) return { allowed: false, status: 403, error: escErr };
+        if (!actorAccess.isSystemAdmin) {
+          const escErr = getPrivilegeEscalationError(undefined, rawNext);
+          if (escErr) return { allowed: false, status: 403, error: escErr };
+        }
         if (!canConfigureRBAC && !canManageStaffTarget(actorAccess, "create", nextUser, rooms)) {
           return {
             allowed: false,
@@ -2163,7 +2165,7 @@ export function evaluateBucketRbacPolicy(params: {
         if (onlySelfSafeChanged && !incomingPlainPass) continue;
       }
 
-      if (isAdminIdentity(prevUser) || isAdminIdentity(nextUser)) {
+      if ((isAdminIdentity(prevUser) || isAdminIdentity(nextUser)) && !actorAccess.isSystemAdmin) {
         return {
           allowed: false,
           status: 403,
@@ -2182,8 +2184,10 @@ export function evaluateBucketRbacPolicy(params: {
             error: `Bạn không có quyền thay đổi phân quyền hoặc mật khẩu tài khoản "${prevUser.name}".`,
           };
         }
-        const escErr = getPrivilegeEscalationError(prevRaw, rawNext);
-        if (escErr) return { allowed: false, status: 403, error: escErr };
+        if (!actorAccess.isSystemAdmin) {
+          const escErr = getPrivilegeEscalationError(prevRaw, rawNext);
+          if (escErr) return { allowed: false, status: 403, error: escErr };
+        }
       }
 
       const otherUserFieldsChanged =
@@ -3140,6 +3144,7 @@ export function registerPostgresSyncRoutes(app: Express): void {
         department: u.department || "Khoa Cận Lâm Sàng",
         title: u.title || u.role,
         avatar: u.avatar || "",
+        linkedStaffUserId: (u as any).linkedStaffUserId || undefined,
       }));
 
       const hasEnvBootstrapPassword = (process.env.INITIAL_ADMIN_PASSWORD || "").trim().length >= 6;
@@ -3473,6 +3478,7 @@ export function registerPostgresSyncRoutes(app: Express): void {
           department: matched.department,
           title: matched.title,
           avatar: matched.avatar,
+          linkedStaffUserId: (matched as any).linkedStaffUserId || undefined,
         },
       });
     } catch (err: any) {
