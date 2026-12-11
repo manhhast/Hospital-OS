@@ -890,14 +890,27 @@ app.post("/api/ai/predictive-maintenance", requireAppAuth, async (req, res) => {
 
     const todayMs = Date.now();
     const mappedList = rawEq.map((eq: any) => {
-      const nextMaintMs = eq.nextMaintenanceDate ? Date.parse(eq.nextMaintenanceDate) : NaN;
-      const calibMs = eq.calibrationExpiry
-        ? Date.parse(eq.calibrationExpiry)
-        : eq.calibrationDate
-        ? Date.parse(eq.calibrationDate)
-        : NaN;
-      const radMs = eq.radiationSurveyExpiry ? Date.parse(eq.radiationSurveyExpiry) : NaN;
-      const permitMs = eq.operatingPermitExpiry ? Date.parse(eq.operatingPermitExpiry) : NaN;
+      const toggles = eq.trackingToggles || {};
+      const nextMaintMs =
+        toggles.maintenance !== false && eq.nextMaintenanceDate
+          ? Date.parse(eq.nextMaintenanceDate)
+          : NaN;
+      const calibMs =
+        toggles.calibration !== false
+          ? eq.calibrationExpiry
+            ? Date.parse(eq.calibrationExpiry)
+            : eq.calibrationDate
+            ? Date.parse(eq.calibrationDate)
+            : NaN
+          : NaN;
+      const radMs =
+        toggles.radiation !== false && eq.radiationSurveyExpiry
+          ? Date.parse(eq.radiationSurveyExpiry)
+          : NaN;
+      const permitMs =
+        toggles.permit !== false && eq.operatingPermitExpiry
+          ? Date.parse(eq.operatingPermitExpiry)
+          : NaN;
 
       const minDueDays = [nextMaintMs, calibMs, radMs, permitMs]
         .filter((t) => !Number.isNaN(t))

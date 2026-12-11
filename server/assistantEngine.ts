@@ -5,6 +5,7 @@ import {
   isPostgresConfigured,
   loadCloudBucketsForServer,
   loadReportArchiveMonthForServer,
+  loadScheduledAlertHistoryFromDb,
 } from "./postgresSync";
 import {
   getOfficialAttendanceSnapshotForServer,
@@ -28,10 +29,24 @@ import type { StaffProfile } from "../src/types/hospital";
 export interface AssistantActorContext {
   userId?: string;
   userName?: string;
+  boundFullName?: string;
+  boundUserId?: string;
   telegramSenderId?: string;
   telegramUsername?: string;
   telegramChatId?: string;
   chatType?: string;
+}
+
+export interface CallerIdentityResolution {
+  asksForSelf: boolean;
+  status: "not_self_query" | "matched" | "unmatched";
+  matchMethod: string;
+  matchedUserId?: string;
+  matchedStaffName?: string;
+  callerDisplayName?: string;
+  boundFullName?: string;
+  telegramSenderId?: string;
+  telegramUsername?: string;
 }
 
 export const VALID_PRIMARY_MODEL = "gemini-4-hydrogen";
@@ -472,7 +487,7 @@ function detectAsksForSelf(rawQuestion: string): boolean {
   if (
     /\bcủa\s+(tôi|mình|em|bản thân)\b/.test(rawLower) ||
     /\b(bản thân tôi|chính tôi|riêng tôi)\b/.test(rawLower) ||
-    /\b(tôi|mình|em)\s+(đã dùng|đã nghỉ|còn lại|còn bao nhiêu|nghỉ mấy|dùng mấy|dùng bao nhiêu)\b/.test(
+    /\b(tôi|mình|em)\s+(đã dùng|đã nghỉ|còn lại|còn bao nhiêu|nghỉ mấy|dùng mấy|dùng bao nhiêu|trực|làm|phụ trách|có lịch|có ca|được phân|tham gia|có chứng chỉ|học)\b/.test(
       rawLower
     )
   ) {
@@ -482,13 +497,184 @@ function detectAsksForSelf(rawQuestion: string): boolean {
   if (
     /\bcua\s+(toi|minh|em)\b/.test(ascii) ||
     /\bban than\b/.test(ascii) ||
-    /\b(toi|minh|em)\s+(da dung|da nghi|con lai|con bao nhieu|nghi may|dung may|dung bao nhieu)\b/.test(
+    /\b(toi|minh|em)\s+(da dung|da nghi|con lai|con bao nhieu|nghi may|dung may|dung bao nhieu|truc|lam|phu trach|co lich|co ca|duoc phan|tham gia|co chung chi|hoc)\b/.test(
       ascii
     )
   ) {
     return true;
   }
   return false;
+}
+
+function resolveCallerIdentity(params: {
+  actorContext?: AssistantActorContext;
+  staffItems?: any[];
+  usersList?: any[];
+  fallbackCandidates?: Array<{ userId?: string; fullName: string }>;
+  question: string;
+}): CallerIdentityResolution {
+  const { actorContext, question } = params;
+  const staffArr: any[] = Array.isArray(params.staffItems) ? params.staffItems : [];
+  const usersArr: any[] = Array.isArray(params.usersList) ? params.usersList : [];
+  const extraArr = Array.isArray(params.fallbackCandidates) ? params.fallbackCandidates : [];
+
+  // Unified nameable candidates list (deduped by userId or normalized name)
+  const candidatePool: Array<{ userId?: string; fullName: string }> = [];
+  const seenKeys = new Set<string>();
+  const pushCandidate = (userId: string | undefined, fullName: string | undefined) => {
+    const cleanName = String(fullName || "").trim();
+    if (!cleanName) return;
+    const key = userId ? `id:${userId}` : `nm:${normalizeText(cleanName)}`;
+    if (seenKeys.has(key)) return;
+    seenKeys.add(key);
+    candidatePool.push({ userId, fullName: cleanName });
+  };
+  for (const e of extraArr) pushCandidate(e?.userId ? String(e.userId) : undefined, e?.fullName);
+  for (const s of staffArr) pushCandidate(s?.userId ? String(s.userId) : undefined, s?.fullName);
+  for (const u of usersArr) {
+    if (u && u.status !== "Inactive") pushCandidate(u?.id ? String(u.id) : undefined, u?.name);
+  }
+
+  const userByIdMap = new Map<string, any>(
+    usersArr.filter((u) => u?.id).map((u) => [String(u.id), u])
+  );
+
+  const matchByExactOrToken = (rawName: string, allowUnambiguousContains: boolean): { userId?: string; fullName: string } | undefined => {
+    const targetNorm = normalizeText(rawName).replace(/\s+/g, " ").trim();
+    if (!targetNorm || targetNorm.split(" ").length < 2) return undefined;
+
+    const exact = candidatePool.filter(
+      (c) => normalizeText(c.fullName).replace(/\s+/g, " ").trim() === targetNorm
+    );
+    if (exact.length === 1) return exact[0];
+    if (exact.length > 1) {
+      const withId = exact.find((c) => Boolean(c.userId));
+      return withId || exact[0];
+    }
+
+    const tokenKey = targetNorm.split(" ").filter(Boolean).sort().join(" ");
+    const tokenMatches = candidatePool.filter((c) => {
+      const cNorm = normalizeText(c.fullName).replace(/\s+/g, " ").trim();
+      return cNorm.split(" ").filter(Boolean).sort().join(" ") === tokenKey;
+    });
+    if (tokenMatches.length === 1) return tokenMatches[0];
+
+    if (allowUnambiguousContains) {
+      const targetTokens = targetNorm.split(" ").filter(Boolean);
+      const containsMatches = candidatePool.filter((c) => {
+        const cTokens = normalizeText(c.fullName).replace(/\s+/g, " ").trim().split(" ").filter(Boolean);
+        return targetTokens.every((t) => cTokens.includes(t));
+      });
+      if (containsMatches.length === 1) return containsMatches[0];
+    }
+    return undefined;
+  };
+
+  const asksForSelf = detectAsksForSelf(question);
+  let matchedUserId: string | undefined = actorContext?.boundUserId || actorContext?.userId;
+  let matchedName: string | undefined;
+  let matchMethod = matchedUserId
+    ? actorContext?.boundUserId
+      ? "telegram_bound_user"
+      : "authenticated_session"
+    : "none";
+
+  // 1. Check boundUserId / session userId against candidatePool
+  if (matchedUserId) {
+    const byId = candidatePool.find((c) => c.userId === matchedUserId);
+    if (byId) {
+      matchedName = byId.fullName;
+    } else {
+      const uObj = userByIdMap.get(matchedUserId);
+      if (uObj?.name) {
+        const byUserName = matchByExactOrToken(String(uObj.name), false);
+        if (byUserName) {
+          matchedName = byUserName.fullName;
+          matchedUserId = byUserName.userId || matchedUserId;
+        } else {
+          matchedName = String(uObj.name);
+        }
+      }
+    }
+  }
+
+  // 2. Match Telegram ID / username in users table
+  if (
+    !matchedUserId &&
+    (actorContext?.telegramSenderId || actorContext?.telegramChatId || actorContext?.telegramUsername)
+  ) {
+    const senderIdStr = String(actorContext.telegramSenderId || "").trim();
+    const chatIdStr = String(actorContext.telegramChatId || "").trim();
+    const tgUsernameLower = String(actorContext.telegramUsername || "")
+      .trim()
+      .replace(/^@/, "")
+      .toLowerCase();
+    const matchedUser = usersArr.find((u) => {
+      if (!u || u.status === "Inactive") return false;
+      const uTgId = String(u.telegramChatId || "").trim().replace(/^@/, "");
+      if (uTgId && senderIdStr && uTgId === senderIdStr) return true;
+      if (uTgId && chatIdStr && actorContext.chatType === "private" && uTgId === chatIdStr) return true;
+      const uTgUsername = String(u.telegramUsername || "")
+        .trim()
+        .replace(/^@/, "")
+        .toLowerCase();
+      if (uTgUsername && tgUsernameLower && uTgUsername === tgUsernameLower) return true;
+      if (uTgId && tgUsernameLower && uTgId.toLowerCase() === tgUsernameLower) return true;
+      return false;
+    });
+    if (matchedUser?.id) {
+      matchedUserId = String(matchedUser.id);
+      matchedName = String(matchedUser.name || "");
+      matchMethod = "telegram_id";
+      const poolMatch = candidatePool.find((c) => c.userId === matchedUserId) || (matchedName ? matchByExactOrToken(matchedName, false) : undefined);
+      if (poolMatch) {
+        matchedUserId = poolMatch.userId || matchedUserId;
+        matchedName = poolMatch.fullName;
+      }
+    }
+  }
+
+  // 3. Match per-sender boundFullName learned via Telegram (/nho or self-introduction)
+  if (!matchedName && actorContext?.boundFullName) {
+    const boundMatch = matchByExactOrToken(actorContext.boundFullName, true);
+    if (boundMatch) {
+      matchedUserId = boundMatch.userId;
+      matchedName = boundMatch.fullName;
+      matchMethod = "telegram_bound_name";
+    } else {
+      // Preserve explicit user-declared name even if profile list hasn't synced yet
+      matchedName = actorContext.boundFullName.trim();
+      matchMethod = "telegram_declared_name_unlinked";
+    }
+  }
+
+  // 4. Fallback strict exact/token display name check (does not allow partial ambiguity like "Nguyễn Hà" -> "Nguyễn Mạnh Hà")
+  if (!matchedName && actorContext?.userName) {
+    const genericDefaults = new Set(["can bo cls", "can bo khoa cls", "admin", "administrator"]);
+    const actorNorm = normalizeText(actorContext.userName).replace(/\s+/g, " ").trim();
+    if (actorNorm && !genericDefaults.has(actorNorm)) {
+      const strictMatch = matchByExactOrToken(actorContext.userName, false);
+      if (strictMatch) {
+        matchedUserId = strictMatch.userId;
+        matchedName = strictMatch.fullName;
+        matchMethod = "exact_display_name";
+      }
+    }
+  }
+
+  const isMatched = Boolean(matchedUserId || (matchedName && matchMethod !== "telegram_declared_name_unlinked"));
+
+  return {
+    asksForSelf,
+    status: !asksForSelf ? "not_self_query" : isMatched ? "matched" : "unmatched",
+    matchMethod,
+    matchedUserId,
+    matchedStaffName: matchedName,
+    callerDisplayName: actorContext?.userName || undefined,
+    boundFullName: actorContext?.boundFullName || undefined,
+    telegramSenderId: actorContext?.telegramSenderId || undefined,
+    telegramUsername: actorContext?.telegramUsername || undefined,
+  };
 }
 
 function buildAttendanceIntelligence(params: {
@@ -804,6 +990,16 @@ function buildAttendanceIntelligence(params: {
       periodStatus: "locked" | "open" | "empty";
     }> = [];
 
+    const nonAnnualDates: Array<{
+      dateIso: string;
+      dateLabel: string;
+      month: number;
+      symbolCode: string;
+      typeLabel: string;
+      weight: number;
+      periodStatus: "locked" | "open" | "empty";
+    }> = [];
+
     for (let m = 1; m <= 12; m++) {
       const mCells = empCells.filter((c) => c.month === m);
       const pInfo = periodStatusMap.get(m)!;
@@ -830,16 +1026,42 @@ function buildAttendanceIntelligence(params: {
       for (const c of mCells) {
         const wObj = resolveCellWeights(c);
         const wAnnual = roundHalfUpAtt(Number(wObj?.annualLeaveWeight) || 0);
+        const sym = c.symbolCode || c.rawSymbol || "P";
         if (wAnnual > 0) {
           const iso = toIsoDateStr(year, m, c.dayOfMonth);
           officialLeaveDates.push({
             dateIso: iso,
             dateLabel: formatIsoToVN(iso),
             month: m,
-            symbolCode: c.symbolCode || c.rawSymbol || "P",
+            symbolCode: sym,
             weight: wAnnual,
             periodStatus: pInfo.status,
           });
+        } else {
+          const nonAnnualTypes: Array<[number, string]> = [
+            [Number(wObj?.compensatoryLeaveWeight) || 0, "Nghỉ bù"],
+            [Number(wObj?.unpaidLeaveWeight) || 0, "Nghỉ không lương"],
+            [Number(wObj?.sickLeaveWeight) || 0, "Nghỉ ốm"],
+            [Number(wObj?.maternityWeight) || 0, "Nghỉ thai sản"],
+            [Number(wObj?.businessTripWeight) || 0, "Công tác"],
+            [Number(wObj?.studyWeight) || 0, "Đi học"],
+            [Number(wObj?.holidayWeight) || 0, "Nghỉ lễ"],
+          ];
+          for (const [wVal, label] of nonAnnualTypes) {
+            if (wVal > 0) {
+              const iso = toIsoDateStr(year, m, c.dayOfMonth);
+              nonAnnualDates.push({
+                dateIso: iso,
+                dateLabel: formatIsoToVN(iso),
+                month: m,
+                symbolCode: sym,
+                typeLabel: label,
+                weight: roundHalfUpAtt(wVal),
+                periodStatus: pInfo.status,
+              });
+              break;
+            }
+          }
         }
       }
 
@@ -1029,6 +1251,7 @@ function buildAttendanceIntelligence(params: {
         compiledMonthsCount: monthlyBreakdown.length,
         monthlyBreakdown,
         leaveDates: officialLeaveDates,
+        nonAnnualDates: nonAnnualDates.slice(0, 40),
       },
       remainingByTimesheet: roundHalfUpAtt(totalAvailable - officialAnnualLeaveUsed),
       registeredLeaveSummary: {
@@ -1044,116 +1267,32 @@ function buildAttendanceIntelligence(params: {
     };
   });
 
-  // Resolve caller identity for personal queries ("của tôi")
-  const asksForSelf = detectAsksForSelf(question);
-  let matchedUserId: string | undefined = actorContext?.userId;
-  let matchMethod = matchedUserId ? "authenticated_session" : "none";
+  // Resolve caller identity across employees, staff profiles, and users (supports boundFullName!)
+  const askingStaffResolution = resolveCallerIdentity({
+    actorContext,
+    staffItems,
+    usersList: usersArr,
+    fallbackCandidates: employees.map((e) => ({ userId: e.userId, fullName: e.fullName })),
+    question,
+  });
 
-  if (
-    !matchedUserId &&
-    (actorContext?.telegramSenderId || actorContext?.telegramChatId || actorContext?.telegramUsername)
-  ) {
-    const senderIdStr = String(actorContext.telegramSenderId || "").trim();
-    const chatIdStr = String(actorContext.telegramChatId || "").trim();
-    const tgUsernameLower = String(actorContext.telegramUsername || "")
-      .trim()
-      .replace(/^@/, "")
-      .toLowerCase();
-    const matchedUser = usersArr.find((u) => {
-      if (!u || u.status === "Inactive") return false;
-      const uTgId = String(u.telegramChatId || "").trim().replace(/^@/, "");
-      if (uTgId && senderIdStr && uTgId === senderIdStr) return true;
-      if (uTgId && chatIdStr && actorContext.chatType === "private" && uTgId === chatIdStr) return true;
-      const uTgUsername = String(u.telegramUsername || "")
-        .trim()
-        .replace(/^@/, "")
-        .toLowerCase();
-      if (uTgUsername && tgUsernameLower && uTgUsername === tgUsernameLower) return true;
-      if (uTgId && tgUsernameLower && uTgId.toLowerCase() === tgUsernameLower) return true;
-      return false;
-    });
-    if (matchedUser?.id) {
-      matchedUserId = String(matchedUser.id);
-      matchMethod = "telegram_id";
-    }
-  }
-
-  let matchedEmployee = matchedUserId
-    ? employees.find((e) => e.userId === matchedUserId)
-    : undefined;
-
-  if (!matchedEmployee && matchedUserId) {
-    const matchedUser = userByIdMap.get(matchedUserId);
-    const matchedUserNameNorm = normalizeText(String(matchedUser?.name || "")).replace(/\s+/g, " ").trim();
-    if (matchedUserNameNorm) {
-      const nameMatches = employees.filter(
-        (e) => normalizeText(e.fullName).replace(/\s+/g, " ").trim() === matchedUserNameNorm
-      );
-      if (nameMatches.length === 1) {
-        matchedEmployee = nameMatches[0];
-        matchedUserId = matchedEmployee.userId;
-      }
-    }
-  }
-
-  if (!matchedEmployee && actorContext?.userName) {
-    const actorNameNorm = normalizeText(actorContext.userName).replace(/\s+/g, " ").trim();
-    const genericDefaults = new Set(["can bo cls", "can bo khoa cls", "admin", "administrator"]);
-    if (actorNameNorm && !genericDefaults.has(actorNameNorm) && actorNameNorm.split(" ").length >= 2) {
-      const exactMatches = employees.filter(
-        (e) => normalizeText(e.fullName).replace(/\s+/g, " ").trim() === actorNameNorm
-      );
-      if (exactMatches.length === 1) {
-        matchedEmployee = exactMatches[0];
-        matchedUserId = matchedEmployee.userId;
-        matchMethod = "exact_display_name";
-      } else {
-        const userExactMatches = usersArr.filter(
-          (u) =>
-            u &&
-            u.status !== "Inactive" &&
-            normalizeText(String(u.name || "")).replace(/\s+/g, " ").trim() === actorNameNorm
-        );
-        if (userExactMatches.length === 1 && userExactMatches[0]?.id) {
-          const empByUser = employees.find((e) => e.userId === String(userExactMatches[0].id));
-          if (empByUser) {
-            matchedEmployee = empByUser;
-            matchedUserId = empByUser.userId;
-            matchMethod = "exact_user_name";
-          }
-        }
-      }
-
-      if (!matchedEmployee) {
-        const actorTokenKey = actorNameNorm.split(" ").filter(Boolean).sort().join(" ");
-        const tokenMatches = employees.filter((e) => {
-          const empNorm = normalizeText(e.fullName).replace(/\s+/g, " ").trim();
-          const empTokenKey = empNorm.split(" ").filter(Boolean).sort().join(" ");
-          return Boolean(empTokenKey && empTokenKey === actorTokenKey);
-        });
-        if (tokenMatches.length === 1) {
-          matchedEmployee = tokenMatches[0];
-          matchedUserId = matchedEmployee.userId;
-          matchMethod = "token_set_display_name";
-        }
-      }
-    }
-  }
-
-  const askingStaffResolution = {
-    asksForSelf,
-    status: !asksForSelf
-      ? ("not_self_query" as const)
-      : matchedEmployee
-      ? ("matched" as const)
-      : ("unmatched" as const),
-    matchMethod,
-    matchedUserId: matchedEmployee?.userId,
-    matchedStaffName: matchedEmployee?.fullName,
-    callerDisplayName: actorContext?.userName || undefined,
-    telegramSenderId: actorContext?.telegramSenderId || undefined,
-    telegramUsername: actorContext?.telegramUsername || undefined,
-  };
+  const symbolGlossary = (snapshot.symbols || [])
+    .filter((s) => s.isActive !== false)
+    .map((s) => ({
+      code: s.code,
+      label: s.description || s.code,
+      category: s.category,
+      workWeight: s.workDaysWeight,
+      annualLeaveWeight: s.annualLeaveWeight,
+      compensatoryLeaveWeight: s.compensatoryLeaveWeight,
+      unpaidLeaveWeight: s.unpaidLeaveWeight,
+      sickLeaveWeight: s.sickLeaveWeight,
+      maternityWeight: s.maternityWeight,
+      holidayWeight: s.holidayWeight,
+      studyWeight: s.studyWeight,
+      businessTripWeight: s.businessTripWeight,
+      description: s.description || "",
+    }));
 
   return {
     year,
@@ -1163,6 +1302,7 @@ function buildAttendanceIntelligence(params: {
       (s, e) => s + e.registeredLeaveSummary.registeredButNotTakenCount,
       0
     ),
+    symbolGlossary,
     periodStatuses,
     askingStaffResolution,
     employees,
@@ -1259,7 +1399,7 @@ async function enrichLiveContextWithPostgres(
     }
     }
 
-    // Hydrate buckets when liveContext is absent, leaves are missing, or users/staff need server resolution (including joinDate/statusHistory)
+    // Hydrate buckets when liveContext is absent or any core/extended module bucket is missing
     const needsLeaveHydration =
       !liveContext ||
       !Array.isArray(baseCtx?.staff?.leaveRequests) ||
@@ -1268,23 +1408,50 @@ async function enrichLiveContextWithPostgres(
       hydratedUsers.length === 0 ||
       hydratedFullStaff.length === 0 ||
       hydratedFullStaff.some((s: any) => s && s.joinDate === undefined);
+    const needsExtendedBuckets =
+      !liveContext ||
+      !baseCtx?.training ||
+      !baseCtx?.integrations ||
+      !baseCtx?.discussions ||
+      !baseCtx?.auditAndNotifications ||
+      !Array.isArray(baseCtx?.meetings?.recentAnnouncements) ||
+      baseCtx.meetings.recentAnnouncements.length === 0;
 
-    if (isPostgresConfigured() && (!liveContext || needsLeaveHydration || needsUserOrStaffHydration)) {
-      const bucketNames = !liveContext
-        ? [
-            "equipment",
-            "rooms",
-            "departments",
-            "users",
-            "staff_profiles",
-            "leave_requests",
-            "tasks",
-            "shifts",
-            "documents",
-            "meetings",
-            "meeting_items",
-          ]
-        : ["users", "staff_profiles", "leave_requests"];
+    if (isPostgresConfigured() && (needsLeaveHydration || needsUserOrStaffHydration || needsExtendedBuckets)) {
+      const bucketNames = Array.from(
+        new Set([
+          ...(!liveContext
+            ? [
+                "equipment",
+                "rooms",
+                "departments",
+                "tasks",
+                "shifts",
+                "documents",
+                "meetings",
+                "meeting_items",
+              ]
+            : []),
+          ...(needsLeaveHydration || needsUserOrStaffHydration
+            ? ["users", "staff_profiles", "leave_requests"]
+            : []),
+          ...(needsExtendedBuckets
+            ? [
+                "announcements",
+                "training_courses",
+                "integration_endpoints",
+                "integration_payloads",
+                "channels",
+                "messages",
+                "notifications",
+                "audit_logs",
+                "sync_history",
+                "work_task_rows",
+                "settings",
+              ]
+            : []),
+        ])
+      );
 
       const buckets = await loadCloudBucketsForServer(bucketNames);
       if (Object.keys(buckets).length > 0) {
@@ -1294,6 +1461,9 @@ async function enrichLiveContextWithPostgres(
             name: u?.name,
             email: u?.email,
             role: u?.role,
+            title: u?.title,
+            department: u?.department,
+            room: u?.room,
             status: u?.status,
             telegramChatId: u?.telegramChatId,
             telegramUsername: u?.telegramUsername,
@@ -1351,15 +1521,15 @@ async function enrichLiveContextWithPostgres(
             };
           });
 
+        const todayMs = Date.parse(`${baseCtx.currentDateIso || nowVNStr}T00:00:00Z`);
+        const calcDaysLeft = (iso?: string): number | null => {
+          const clean = String(iso || "").trim().slice(0, 10);
+          if (!/^\d{4}-\d{2}-\d{2}$/.test(clean) || Number.isNaN(todayMs)) return null;
+          return Math.round((Date.parse(`${clean}T00:00:00Z`) - todayMs) / (24 * 60 * 60 * 1000));
+        };
+
         if (!liveContext) {
           baseCtx.currentDateIso = baseCtx.currentDateIso || nowVNStr;
-          const todayMs = Date.parse(`${baseCtx.currentDateIso}T00:00:00Z`);
-          const calcDaysLeft = (iso?: string): number | null => {
-            const clean = String(iso || "").trim().slice(0, 10);
-            if (!/^\d{4}-\d{2}-\d{2}$/.test(clean) || Number.isNaN(todayMs)) return null;
-            return Math.round((Date.parse(`${clean}T00:00:00Z`) - todayMs) / (24 * 60 * 60 * 1000));
-          };
-
           const eqList: any[] = Array.isArray(buckets.equipment) ? buckets.equipment : [];
           const eqStatusCounts: Record<string, number> = {};
           const eqAlertItems: any[] = [];
@@ -1390,7 +1560,9 @@ async function enrichLiveContextWithPostgres(
                 name: eq.name,
                 room: eq.room,
                 status: st,
+                severity: eq.isLockedOut || st === "Sự cố hỏng hóc" || minDays < 0 ? "CRITICAL" : "WARNING",
                 isLockedOut: Boolean(eq.isLockedOut),
+                reason: eq.lockoutReason || soonestReason || st,
                 alertReason: eq.lockoutReason || soonestReason || st,
                 daysRemaining: minDays < 999 ? minDays : undefined,
                 assignedTechnician: eq.assignedTechnician,
@@ -1400,15 +1572,15 @@ async function enrichLiveContextWithPostgres(
           baseCtx.equipment = {
             totalCount: eqList.length,
             statusCounts: eqStatusCounts,
-            alertItems: eqAlertItems.slice(0, 30),
-            items: eqList.slice(0, 60),
+            alertItems: eqAlertItems.slice(0, 40),
+            items: eqList.slice(0, 120),
           };
 
           baseCtx.rooms = {
             departmentsCount: (buckets.departments || []).length,
             departments: buckets.departments || [],
             roomsCount: (buckets.rooms || []).length,
-            items: (buckets.rooms || []).slice(0, 60),
+            items: (buckets.rooms || []).slice(0, 80),
           };
 
           const expiringCerts: any[] = [];
@@ -1428,12 +1600,12 @@ async function enrichLiveContextWithPostgres(
             }
           }
           baseCtx.staff = {
-            totalCount: activeStaffList.length,
+            totalCount: rawStaffList.length || activeStaffList.length,
             activeCount: activeStaffList.length,
-            items: activeStaffList.slice(0, 100),
+            items: activeStaffList.slice(0, 120),
             leaveRequests: enrichedLeaves.slice(0, 150),
             pendingLeaveRequests: enrichedLeaves.filter((l: any) => l.status === "Chờ duyệt").slice(0, 30),
-            expiringCertificates: expiringCerts.slice(0, 30),
+            expiringCertificates: expiringCerts.slice(0, 50),
           };
 
           const rawTasks: any[] = Array.isArray(buckets.tasks) ? buckets.tasks : [];
@@ -1469,13 +1641,7 @@ async function enrichLiveContextWithPostgres(
             .sort((a: any, b: any) => String(a.date).localeCompare(String(b.date)));
           baseCtx.shifts = {
             todayAndUpcoming: (filteredShifts.length > 0 ? filteredShifts : rawShifts).slice(0, 150),
-            pendingSwapCount: rawShifts.filter((sh: any) => sh?.hasPendingSwap).length,
-          };
-
-          baseCtx.meetings = {
-            items: (buckets.meeting_items || []).slice(0, 20),
-            weeklyPlans: (buckets.meetings || []).slice(0, 20),
-            recentAnnouncements: [],
+            pendingSwapCount: rawShifts.filter((sh: any) => sh?.hasPendingSwap || sh?.swapRequest?.status === "Chờ duyệt").length,
           };
 
           const docsList: any[] = Array.isArray(buckets.documents) ? buckets.documents : [];
@@ -1499,7 +1665,193 @@ async function enrichLiveContextWithPostgres(
                 : enrichedLeaves.filter((l: any) => l.status === "Chờ duyệt").slice(0, 30),
           };
         }
+
+        // Hydrate announcements & meetings even when liveContext existed without announcements
+        const annList: any[] = Array.isArray(buckets.announcements) ? buckets.announcements : [];
+        if (!baseCtx.meetings) {
+          baseCtx.meetings = {
+            items: (buckets.meeting_items || []).slice(0, 20),
+            weeklyPlans: (buckets.meetings || []).slice(0, 20),
+            recentAnnouncements: annList.slice(0, 15).map((a: any) => ({
+              title: a.title,
+              category: a.category,
+              senderName: a.senderName,
+              createdAt: a.createdAt,
+              isUrgent: Boolean(a.isUrgent),
+              content: String(a.content || "").slice(0, 280),
+            })),
+          };
+        } else if ((!baseCtx.meetings.recentAnnouncements || baseCtx.meetings.recentAnnouncements.length === 0) && annList.length > 0) {
+          baseCtx.meetings = {
+            ...baseCtx.meetings,
+            recentAnnouncements: annList.slice(0, 15).map((a: any) => ({
+              title: a.title,
+              category: a.category,
+              senderName: a.senderName,
+              createdAt: a.createdAt,
+              isUrgent: Boolean(a.isUrgent),
+              content: String(a.content || "").slice(0, 280),
+            })),
+          };
+        }
+
+        // Training / CME courses
+        if (!baseCtx.training && Array.isArray(buckets.training_courses)) {
+          const courses: any[] = buckets.training_courses;
+          baseCtx.training = {
+            totalCount: courses.length,
+            upcomingOrOngoingCount: courses.filter((c: any) => c?.status !== "Đã hoàn thành").length,
+            completedCount: courses.filter((c: any) => c?.status === "Đã hoàn thành").length,
+            items: courses.slice(0, 40).map((c: any) => ({
+              id: c.id,
+              title: c.title,
+              category: c.category,
+              trainer: c.trainer,
+              location: c.location,
+              startDate: c.startDate,
+              endDate: c.endDate,
+              creditsOrHours: c.creditsOrHours,
+              targetAudience: c.targetAudience,
+              enrolledCount: Array.isArray(c.enrolledUsers) ? c.enrolledUsers.length : 0,
+              completedCount: Array.isArray(c.completedUserIds) ? c.completedUserIds.length : 0,
+              enrolledUsers: Array.isArray(c.enrolledUsers) ? c.enrolledUsers.slice(0, 20) : [],
+              status: c.status,
+            })),
+          };
+        }
+
+        // Work Task Rows
+        if (!baseCtx.workTaskRows && Array.isArray(buckets.work_task_rows)) {
+          baseCtx.workTaskRows = buckets.work_task_rows.slice(0, 40);
+        }
+
+        // Discussions (Channels & Chat Messages)
+        if (!baseCtx.discussions && (Array.isArray(buckets.channels) || Array.isArray(buckets.messages))) {
+          const chans: any[] = Array.isArray(buckets.channels) ? buckets.channels : [];
+          const msgs: any[] = Array.isArray(buckets.messages)
+            ? buckets.messages.filter((m: any) => !m?.isDeleted)
+            : [];
+          const pinned = msgs.filter((m: any) => m?.isPinned || m?.isUrgent);
+          const rec = msgs.filter((m: any) => !m?.isPinned && !m?.isUrgent).slice(-20);
+          baseCtx.discussions = {
+            channelsCount: chans.length,
+            messagesCount: msgs.length,
+            urgentOrPinnedCount: pinned.length,
+            channels: chans.slice(0, 20).map((ch: any) => ({
+              id: ch.id,
+              name: ch.name,
+              type: ch.type,
+              description: ch.description,
+              memberCount: Array.isArray(ch.members) ? ch.members.length : 0,
+            })),
+            recentMessages: [...pinned.slice(-10), ...rec].map((m: any) => ({
+              channelId: m.channelId,
+              channelName: m.channelName,
+              senderName: m.senderName,
+              senderRole: m.senderRole,
+              timestamp: m.timestamp,
+              isPinned: Boolean(m.isPinned),
+              isUrgent: Boolean(m.isUrgent),
+              content: String(m.content || "").slice(0, 220),
+            })),
+          };
+        }
+
+        // Integrations (HIS / LIS / PACS)
+        if (!baseCtx.integrations && (Array.isArray(buckets.integration_endpoints) || Array.isArray(buckets.integration_payloads))) {
+          const eps: any[] = Array.isArray(buckets.integration_endpoints) ? buckets.integration_endpoints : [];
+          const payloads: any[] = Array.isArray(buckets.integration_payloads) ? buckets.integration_payloads : [];
+          baseCtx.integrations = {
+            endpointsCount: eps.length,
+            connectedCount: eps.filter((e: any) => e?.status === "Connected").length,
+            errorCount: eps.filter((e: any) => e?.status === "Error").length,
+            endpoints: eps.map((e: any) => ({
+              id: e.id,
+              systemName: e.systemName,
+              protocol: e.protocol,
+              endpointUrl: e.endpointUrl,
+              status: e.status,
+              lastSyncAt: e.lastSyncAt,
+              latencyMs: e.latencyMs,
+              totalRequestsToday: e.totalRequestsToday,
+              errorCountToday: e.errorCountToday,
+            })),
+            recentPayloads: payloads.slice(0, 15).map((p: any) => ({
+              system: p.system,
+              eventType: p.eventType,
+              direction: p.direction,
+              timestamp: p.timestamp,
+              status: p.status,
+            })),
+          };
+        }
+
+        // Sync History
+        if (!baseCtx.syncHistory && Array.isArray(buckets.sync_history)) {
+          const shist: any[] = buckets.sync_history;
+          const pendingDisc: any[] = [];
+          for (const e of shist) {
+            if (Array.isArray(e?.discrepancies)) {
+              for (const d of e.discrepancies) {
+                if (!d.resolutionStatus || d.resolutionStatus === "pending") {
+                  pendingDisc.push(d);
+                }
+              }
+            }
+          }
+          baseCtx.syncHistory = {
+            totalEntries: shist.length,
+            pendingDiscrepanciesCount: pendingDisc.length,
+            recentRuns: shist.slice(0, 5),
+            pendingDiscrepancies: pendingDisc.slice(0, 20),
+          };
+        }
+
+        // Notifications, Audit Logs & Scheduled Alert Rules
+        if (!baseCtx.auditAndNotifications) {
+          const notifs: any[] = Array.isArray(buckets.notifications) ? buckets.notifications : [];
+          const audits: any[] = Array.isArray(buckets.audit_logs) ? buckets.audit_logs : [];
+          const settingObj: any = Array.isArray(buckets.settings) ? buckets.settings[0] : undefined;
+          const rawAlertCfg = Array.isArray(settingObj?.scheduledAlertsConfig)
+            ? settingObj.scheduledAlertsConfig
+            : Array.isArray(settingObj?.scheduledAlertsConfig?.rules)
+            ? settingObj.scheduledAlertsConfig.rules
+            : [];
+          const rules = rawAlertCfg.map((r: any) => ({
+            id: r.id,
+            name: r.name,
+            time: r.timeHHmm || `${String(r.hour ?? "00").padStart(2, "0")}:${String(r.minute ?? "00").padStart(2, "0")}`,
+            enabled: Boolean(r.enabled),
+            channel: r.channel,
+          }));
+          baseCtx.auditAndNotifications = {
+            recentNotificationsCount: notifs.length,
+            failedNotificationsCount: notifs.filter((n: any) => n?.status === "Thất bại").length,
+            auditLogsCount: audits.length,
+            recentNotifications: notifs.slice(0, 15),
+            recentAuditLogs: audits.slice(0, 20),
+            scheduledAlertRules: rules,
+          };
+        }
       }
+    }
+
+    // Always hydrate recent Scheduled Alerts execution history (Postgres / in-memory)
+    try {
+      const alertRuns = await loadScheduledAlertHistoryFromDb(20);
+      if (Array.isArray(alertRuns) && alertRuns.length > 0) {
+        baseCtx.scheduledAlertsHistory = alertRuns.slice(0, 15).map((r) => ({
+          ruleId: r.ruleId,
+          ruleName: r.ruleName,
+          targetDateVN: r.targetDateVN,
+          triggeredAt: r.triggeredAt,
+          status: r.status,
+          telegramSent: r.telegramSent,
+          summary: String(r.summary || "").slice(0, 180),
+        }));
+      }
+    } catch {
+      // non-fatal
     }
 
     // Merge unified AttendanceLeaveRequest records from attendanceStore (PostgreSQL / file store)
@@ -1577,26 +1929,71 @@ async function enrichLiveContextWithPostgres(
     try {
       const officialSnap = await getOfficialAttendanceSnapshotForServer(activeYear);
       baseCtx.currentDateIso = baseCtx.currentDateIso || nowVNStr;
-      baseCtx.attendanceIntelligence = buildAttendanceIntelligence({
-        year: activeYear,
-        snapshot: officialSnap,
+      const snapHasData =
+        officialSnap.records.some((r) => r.year === activeYear) ||
+        officialSnap.balances.some((b) => b.year === activeYear) ||
+        officialSnap.periods.some((p) => p.year === activeYear);
+      const clientHasPrebuiltAtt =
+        Boolean(baseCtx.attendanceIntelligence) &&
+        Array.isArray(baseCtx.attendanceIntelligence.employees) &&
+        baseCtx.attendanceIntelligence.employees.length > 0 &&
+        Number(baseCtx.attendanceIntelligence.year) === activeYear;
+
+      const resolvedStaffForAtt =
+        hydratedFullStaff.length > 0
+          ? hydratedFullStaff
+          : Array.isArray(baseCtx?.staff?.items)
+          ? baseCtx.staff.items
+          : [];
+
+      if (snapHasData || !clientHasPrebuiltAtt) {
+        baseCtx.attendanceIntelligence = buildAttendanceIntelligence({
+          year: activeYear,
+          snapshot: officialSnap,
+          staffItems: resolvedStaffForAtt,
+          usersList: hydratedUsers,
+          rawLeaves: hydratedRawLeaves,
+          actorContext,
+          question,
+        });
+      } else {
+        baseCtx.attendanceIntelligence = {
+          ...baseCtx.attendanceIntelligence,
+          askingStaffResolution: resolveCallerIdentity({
+            actorContext,
+            staffItems: resolvedStaffForAtt,
+            usersList: hydratedUsers,
+            fallbackCandidates: baseCtx.attendanceIntelligence.employees.map((e: any) => ({
+              userId: e.userId,
+              fullName: e.fullName,
+            })),
+            question,
+          }),
+        };
+      }
+    } catch (attErr: any) {
+      console.warn("[AssistantEngine] attendanceIntelligence warning:", attErr?.message);
+    }
+
+    // Always attach unified callerIdentity across ALL modules
+    baseCtx.callerIdentity =
+      baseCtx.attendanceIntelligence?.askingStaffResolution ||
+      resolveCallerIdentity({
+        actorContext,
         staffItems: hydratedFullStaff.length > 0
           ? hydratedFullStaff
           : Array.isArray(baseCtx?.staff?.items)
           ? baseCtx.staff.items
           : [],
         usersList: hydratedUsers,
-        rawLeaves: hydratedRawLeaves,
-        actorContext,
         question,
       });
-    } catch (attErr: any) {
-      console.warn("[AssistantEngine] attendanceIntelligence warning:", attErr?.message);
-    }
 
-    // Hydrate Weekly Roster Overrides for current month when absent
+    // Hydrate Weekly Roster Overrides for current/requested month
     try {
-      const targetRosterSheet = formatWeeklyRosterSheetName(activeYear, currentMonth);
+      const explicitMonth = Array.from(monthsToLoad).find((m) => m !== currentMonth);
+      const targetMonthForRoster = monthMatches.length > 0 && explicitMonth ? explicitMonth : currentMonth;
+      const targetRosterSheet = formatWeeklyRosterSheetName(activeYear, targetMonthForRoster);
       const serverOverrides = await listWeeklyRosterOverridesForServer(targetRosterSheet);
       if (serverOverrides.length > 0) {
         const clsOverrides = serverOverrides.filter((ov) =>
@@ -2428,7 +2825,7 @@ function collectNormalizedLeaves(liveContext: any): NormalizedLeaveEntry[] {
 function detectQueryIntents(question: string, matchedDays: any[], serviceHistory: any) {
   const q = normalizeText(question);
   const asksAboutAttendance =
-    /\b(cham cong|bang cham cong|bang cong|so phep|phep nam|phep da dung|phep con lai|phep ton|quy phep|nghi thuc te|cong thuc te|ngay cong|tong hop cong|so du phep|ngay phep|khong nghi thuc te|doi chieu phep|doi chieu cham cong|khoa so cong|ky cong|thong ke phep|tra cuu phep)\b/.test(
+    /\b(cham cong|bang cham cong|bang cong|so phep|phep nam|phep da dung|phep con lai|phep ton|quy phep|nghi thuc te|cong thuc te|ngay cong|tong hop cong|so du phep|ngay phep|khong nghi thuc te|doi chieu phep|doi chieu cham cong|khoa so cong|ky cong|thong ke phep|tra cuu phep|ky hieu cham cong|quy uoc cham cong|giai thich ky hieu)\b/.test(
       q
     ) ||
     (/\bphep\b/.test(q) &&
@@ -2441,25 +2838,41 @@ function detectQueryIntents(question: string, matchedDays: any[], serviceHistory
       q
     ) ||
     (/\bnghi phep\b/.test(q) && !asksAboutAttendance);
+  const asksAboutWeeklyRoster =
+    /\b(lich lam viec tuan|phan cong tuan|lich tuan|bang xep lich tuan|xep lich tuan|xep ca tuan|tuan nay lam gi)\b/.test(
+      q
+    );
   const asksAboutShifts =
     /\b(ai truc|lich truc|ca truc|kip truc|doi ca|phan cong truc|phan ca|truc dem|truc hom|truc tuan)\b/.test(
       q
     );
   const asksAboutStaffProfiles =
-    /\b(nhan su|nhan vien|bac si|ktv|ky thuat vien|dieu duong|chung chi|chung chi hanh nghe|ho so nhan su|danh sach can bo)\b/.test(
+    /\b(nhan su|nhan vien|bac si|ktv|ky thuat vien|dieu duong|chung chi|chung chi hanh nghe|ho so nhan su|danh sach can bo|bang cap|lich su cong tac|dien bien cong tac|thuyen chuyen|ho so cua toi)\b/.test(
       q
     );
+  const asksAboutTraining =
+    /\b(dao tao|cme|lop hoc|khoa hoc|tap huan|chung chi dao tao|tin chi|tiet hoc)\b/.test(q);
   const asksAboutEquipment =
-    /\b(thiet bi|may moc|bao tri|hieu chuan|kiem chuan|su co|hong hoc|khoa an toan|atbx|kiem xa|het han|lockout)\b/.test(
+    /\b(thiet bi|may moc|bao tri|hieu chuan|kiem chuan|su co|hong hoc|khoa an toan|atbx|kiem xa|het han|lockout|bao hanh|hang san xuat|model)\b/.test(
       q
     ) || /\bmay\b(?! (ca|ngay|gio|nguoi|thang|nam|tuan|lan)\b)/.test(q);
-  const asksAboutRooms = /\b(phong|bo phan|cong suat|qua tai)\b/.test(q);
-  const asksAboutTasks = /\b(cong viec|task|dau viec|viec|tre han|qua han|giao viec|hoan thanh)\b/.test(q);
-  const asksAboutMeetings = /\b(cuoc hop|lich hop|ke hoach tuan|giao ban tuan|thong bao)\b/.test(q);
+  const asksAboutRooms =
+    /\b(phong|bo phan|cong suat|qua tai|dat phong|muon phong|lich phong|phan phong|may nhanh|so noi bo)\b/.test(q);
+  const asksAboutTasks = /\b(cong viec|task|dau viec|tre han|qua han|giao viec|hoan thanh|nhiem vu)\b/.test(q) ||
+    (/\bviec\b/.test(q) && !asksAboutWeeklyRoster);
+  const asksAboutMeetings = /\b(cuoc hop|lich hop|ke hoach tuan|giao ban tuan)\b/.test(q);
+  const asksAboutDiscussionsOrAnnouncements =
+    /\b(thong bao|thao luan|tin nhan|kenh chat|bang tin|ghim|chat noi bo|kenh noi bo)\b/.test(q);
   const asksAboutSOP =
     /\b(sop|iso|15189|quy trinh|troponin|stat tat|thoi gian tat|tat khan|tran do|hoa chat|spill kit|westgard|can quang|tai lieu|kho tai lieu|ho so sop)\b/.test(
       q
-    ) || /\bho so\b(?! nhan su\b)/.test(q);
+    ) || /\bho so\b(?! (nhan su|cua toi|cua minh)\b)/.test(q);
+  const asksAboutIntegrations =
+    /\b(tich hop|his|lis|pacs|hl7|fhir|dicom|astm|api ket noi|endpoint|ket noi his|ket noi lis)\b/.test(q);
+  const asksAboutAlertsAndAudit =
+    /\b(nhat ky|audit|log he thong|lich su gui|canh bao tu dong|bao cao tu dong|khung gio gui|telegram bot)\b/.test(
+      q
+    );
   const asksAboutSync = /\b(dong bo|google sheet|sai lech|postgresql|lich su dong bo)\b/.test(q);
   const asksAboutCases =
     matchedDays.length > 0 ||
@@ -2472,26 +2885,36 @@ function detectQueryIntents(question: string, matchedDays: any[], serviceHistory
   const hasSpecificIntent =
     asksAboutAttendance ||
     asksAboutLeave ||
+    asksAboutWeeklyRoster ||
     asksAboutShifts ||
     asksAboutStaffProfiles ||
+    asksAboutTraining ||
     asksAboutEquipment ||
     asksAboutRooms ||
     asksAboutTasks ||
     asksAboutMeetings ||
+    asksAboutDiscussionsOrAnnouncements ||
     asksAboutSOP ||
+    asksAboutIntegrations ||
+    asksAboutAlertsAndAudit ||
     asksAboutSync ||
     asksAboutCases;
 
   return {
     asksAboutAttendance,
     asksAboutLeave,
+    asksAboutWeeklyRoster,
     asksAboutShifts,
     asksAboutStaffProfiles,
+    asksAboutTraining,
     asksAboutEquipment,
     asksAboutRooms,
     asksAboutTasks,
     asksAboutMeetings,
+    asksAboutDiscussionsOrAnnouncements,
     asksAboutSOP,
+    asksAboutIntegrations,
+    asksAboutAlertsAndAudit,
     asksAboutSync,
     asksAboutCases,
     includeOverview: !hasSpecificIntent,
@@ -2509,7 +2932,7 @@ function buildSmartQueryAnalysis(
   const allDays: any[] = cr.recentRecordedDays || [];
   const qNormRaw = normalizeText(question);
   const isPureAttendanceOrLeaveQuery =
-    (/\b(cham cong|bang cham cong|bang cong|so phep|phep nam|phep da dung|phep con lai|phep ton|quy phep|ngay phep|so du phep|cong thuc te|nghi phep|dang ky nghi|lich nghi|xin nghi|ai nghi|don nghi|ngay cong|khong nghi thuc te)\b/.test(
+    (/\b(cham cong|bang cham cong|bang cong|so phep|phep nam|phep da dung|phep con lai|phep ton|quy phep|ngay phep|so du phep|cong thuc te|nghi phep|dang ky nghi|lich nghi|xin nghi|ai nghi|don nghi|ngay cong|khong nghi thuc te|ky hieu cham cong|dao tao|cme|his|lis|pacs|lich lam viec tuan)\b/.test(
       qNormRaw
     ) ||
       (/\bphep\b/.test(qNormRaw) &&
@@ -2552,6 +2975,13 @@ function buildSmartQueryAnalysis(
 
   const allLeaves = collectNormalizedLeaves(liveContext);
   const qNorm = normalizeText(question);
+  const monthsMentioned = Array.from(
+    new Set(
+      Array.from(qNorm.matchAll(/\bthang\s*0?(\d{1,2})\b/g))
+        .map((m) => parseInt(m[1], 10))
+        .filter((mm) => mm >= 1 && mm <= 12)
+    )
+  );
 
   // Filter status if user explicitly asked for pending/approved/rejected
   const wantsPendingOnly = /\b(cho duyet|chua duyet|dang cho)\b/.test(qNorm);
@@ -2637,6 +3067,29 @@ function buildSmartQueryAnalysis(
     return qNorm.includes(fullNorm);
   });
 
+  // Match specific equipment or rooms mentioned in question
+  const equipmentItems: any[] = Array.isArray(liveContext?.equipment?.items)
+    ? liveContext.equipment.items
+    : [];
+  const matchedEquipment = equipmentItems.filter((eq) => {
+    const nameN = normalizeText(eq?.name || "");
+    const codeN = normalizeText(eq?.code || "");
+    return (
+      (codeN && codeN.length >= 3 && qNorm.includes(codeN)) ||
+      (nameN && nameN.length >= 4 && qNorm.includes(nameN))
+    );
+  });
+
+  const roomItems: any[] = Array.isArray(liveContext?.rooms?.items) ? liveContext.rooms.items : [];
+  const matchedRooms = roomItems.filter((r) => {
+    const nameN = normalizeText(r?.name || "");
+    const codeN = normalizeText(r?.code || "");
+    return (
+      (codeN && codeN.length >= 2 && qNorm.includes(codeN)) ||
+      (nameN && nameN.length >= 4 && qNorm.includes(nameN))
+    );
+  });
+
   // Shifts inside requested window
   const allShifts: any[] = Array.isArray(liveContext?.shifts?.todayAndUpcoming)
     ? liveContext.shifts.todayAndUpcoming
@@ -2667,6 +3120,74 @@ function buildSmartQueryAnalysis(
     return dIso && dIso >= timeWindow.startIso && dIso <= timeWindow.endIso;
   });
 
+  // Unified Caller Identity & Personal Scope across all modules
+  const callerIdentity: CallerIdentityResolution | null =
+    liveContext?.callerIdentity || liveContext?.attendanceIntelligence?.askingStaffResolution || null;
+
+  let personalScope: {
+    targetName: string;
+    targetUserId?: string;
+    myStaffProfile?: any;
+    myAttendance?: any;
+    myLeaves: NormalizedLeaveEntry[];
+    myShifts: any[];
+    myWeeklyRoster: any[];
+    myTasks: any[];
+    myTraining: any[];
+  } | undefined;
+
+  const focusName =
+    matchedStaff.length === 1
+      ? String(matchedStaff[0].fullName || "")
+      : callerIdentity?.status === "matched"
+      ? String(callerIdentity.matchedStaffName || callerIdentity.callerDisplayName || "")
+      : "";
+  const focusUserId =
+    matchedStaff.length === 1
+      ? matchedStaff[0].userId
+      : callerIdentity?.status === "matched"
+      ? callerIdentity.matchedUserId
+      : undefined;
+
+  if (focusName || focusUserId) {
+    const focusNameNorm = normalizeText(focusName).trim();
+    const matchesFocusPerson = (candId?: string, candName?: string) => {
+      if (focusUserId && candId && String(candId) === String(focusUserId)) return true;
+      const cn = normalizeText(String(candName || "")).trim();
+      return Boolean(focusNameNorm && cn && (cn === focusNameNorm || cn.includes(focusNameNorm)));
+    };
+    const rosterEntries: any[] = Array.isArray(liveContext?.weeklyRoster?.entries)
+      ? liveContext.weeklyRoster.entries
+      : [];
+    const trainingItems: any[] = Array.isArray(liveContext?.training?.items)
+      ? liveContext.training.items
+      : [];
+
+    personalScope = {
+      targetName: focusName || String(focusUserId || ""),
+      targetUserId: focusUserId,
+      myStaffProfile: staffItems.find((s) => matchesFocusPerson(s?.userId, s?.fullName)),
+      myAttendance: attEmployees.find((e) => matchesFocusPerson(e?.userId, e?.fullName)),
+      myLeaves: allLeaves.filter((l) => matchesFocusPerson(undefined, l.userName)),
+      myShifts: allShifts.filter((s) => matchesFocusPerson(s?.assignedUserId, s?.assignedUserName)),
+      myWeeklyRoster: rosterEntries.filter((w) => matchesFocusPerson(undefined, w?.employeeName)),
+      myTasks: activeTasks.filter(
+        (t) =>
+          matchesFocusPerson(t?.assigneeId, t?.assignee) ||
+          matchesFocusPerson(t?.creatorId, t?.creatorName)
+      ),
+      myTraining: trainingItems.filter((c) =>
+        Array.isArray(c?.enrolledUsers)
+          ? c.enrolledUsers.some((u: any) =>
+              typeof u === "string"
+                ? matchesFocusPerson(u, u)
+                : matchesFocusPerson(u?.userId || u?.id, u?.name || u?.fullName)
+            )
+          : false
+      ),
+    };
+  }
+
   return {
     todayIso,
     todayLabel: formatIsoToVN(todayIso),
@@ -2675,8 +3196,13 @@ function buildSmartQueryAnalysis(
       startLabel: formatIsoToVN(timeWindow.startIso),
       endLabel: formatIsoToVN(timeWindow.endIso),
     },
+    monthsMentioned,
     intents,
+    callerIdentity,
+    personalScope,
     matchedStaff,
+    matchedEquipment: matchedEquipment.slice(0, 10),
+    matchedRooms: matchedRooms.slice(0, 10),
     leaveStatsInWindow: {
       totalInWindow: leavesInWindow.length,
       approvedCount: leavesInWindow.filter((l) => {
@@ -2717,6 +3243,10 @@ function formatLiveContextDigest(
   const mt = liveContext.meetings || {};
   const doc = liveContext.documents || {};
   const sy = liveContext.syncHistory || {};
+  const tr = liveContext.training || {};
+  const disc = liveContext.discussions || {};
+  const integ = liveContext.integrations || {};
+  const audit = liveContext.auditAndNotifications || {};
 
   const allDays: any[] = cr.recentRecordedDays || [];
   const analysis = buildSmartQueryAnalysis(liveContext, question, history);
@@ -2742,6 +3272,7 @@ function formatLiveContextDigest(
           totalDiscrepanciesRegisteredNotTaken: attIntel.totalDiscrepanciesRegisteredNotTaken,
           askingStaffResolution: attIntel.askingStaffResolution,
           periodStatuses: attIntel.periodStatuses,
+          symbolGlossary: attIntel.symbolGlossary,
           employees: focusEmps.map((e) => ({
             userId: e.userId,
             fullName: e.fullName,
@@ -2762,10 +3293,25 @@ function formatLiveContextDigest(
       })()
     : undefined;
 
+  const hasNonAttendanceIntent =
+    analysis.intents.asksAboutCases ||
+    analysis.intents.includeOverview ||
+    analysis.intents.asksAboutShifts ||
+    analysis.intents.asksAboutWeeklyRoster ||
+    analysis.intents.asksAboutStaffProfiles ||
+    analysis.intents.asksAboutTraining ||
+    analysis.intents.asksAboutEquipment ||
+    analysis.intents.asksAboutRooms ||
+    analysis.intents.asksAboutTasks ||
+    analysis.intents.asksAboutMeetings ||
+    analysis.intents.asksAboutDiscussionsOrAnnouncements ||
+    analysis.intents.asksAboutSOP ||
+    analysis.intents.asksAboutIntegrations ||
+    analysis.intents.asksAboutAlertsAndAudit ||
+    analysis.intents.asksAboutSync;
+
   const isAttendanceFocused =
-    analysis.intents.asksAboutAttendance &&
-    !analysis.intents.asksAboutCases &&
-    !analysis.intents.includeOverview;
+    analysis.intents.asksAboutAttendance && !hasNonAttendanceIntent;
 
   return JSON.stringify(
     {
@@ -2773,16 +3319,41 @@ function formatLiveContextDigest(
       currentDateVN: analysis.todayLabel,
       generatedAt: liveContext.generatedAt,
       currentUser: liveContext.currentUser,
+      callerIdentity: analysis.callerIdentity,
+      appModulesOverview: {
+        usersCount: Array.isArray(liveContext.users) ? liveContext.users.length : undefined,
+        caseReportMonthsCount: Array.isArray(cr.monthlyTotals) ? cr.monthlyTotals.length : 0,
+        equipmentCount: eq.totalCount || 0,
+        equipmentAlertsCount: Array.isArray(eq.alertItems) ? eq.alertItems.length : 0,
+        departmentsCount: rm.departmentsCount || 0,
+        roomsCount: rm.roomsCount || 0,
+        staffCount: st.totalCount || 0,
+        activeStaffCount: st.activeCount || 0,
+        trainingCoursesCount: tr.totalCount || 0,
+        tasksCount: tk.totalCount || 0,
+        overdueTasksCount: tk.overdueCount || 0,
+        documentsCount: doc.totalCount || 0,
+        announcementsCount: Array.isArray(mt.recentAnnouncements) ? mt.recentAnnouncements.length : 0,
+        discussionChannelsCount: disc.channelsCount || 0,
+        integrationEndpointsCount: integ.endpointsCount || 0,
+        scheduledAlertRulesCount: Array.isArray(audit.scheduledAlertRules)
+          ? audit.scheduledAlertRules.length
+          : 0,
+      },
       queryAnalysis: {
         requestedTimeWindow: analysis.requestedTimeWindow,
+        monthsMentioned: analysis.monthsMentioned.length > 0 ? analysis.monthsMentioned : undefined,
         detectedIntents: analysis.intents,
         leaveStatsInWindow: analysis.leaveStatsInWindow,
         leavesInWindow: analysis.leavesInWindow,
         leavesToday: analysis.leavesToday,
+        personalScope: analysis.personalScope,
         shiftsInWindow: isAttendanceFocused ? undefined : analysis.shiftsInWindow,
         tasksInWindowOrOverdue: isAttendanceFocused ? undefined : analysis.tasksRelevant,
         meetingsInWindow: isAttendanceFocused ? undefined : analysis.meetingsInWindow,
         matchedStaff: analysis.matchedStaff.length > 0 ? analysis.matchedStaff : undefined,
+        matchedEquipment: analysis.matchedEquipment.length > 0 ? analysis.matchedEquipment : undefined,
+        matchedRooms: analysis.matchedRooms.length > 0 ? analysis.matchedRooms : undefined,
         matchedRequestedDays:
           !isAttendanceFocused && analysis.matchedRequestedDays.length > 0
             ? analysis.matchedRequestedDays.map((d) => compactDayForGeminiPrompt(d, true))
@@ -2836,6 +3407,7 @@ function formatLiveContextDigest(
         pendingLeaveRequests: st.pendingLeaveRequests,
         expiringCertificates: isAttendanceFocused ? undefined : st.expiringCertificates,
       },
+      training: isAttendanceFocused ? undefined : liveContext.training,
       shifts: isAttendanceFocused
         ? undefined
         : {
@@ -2849,14 +3421,21 @@ function formatLiveContextDigest(
             byStatus: tk.byStatus,
             overdueCount: tk.overdueCount,
             activeItems: (tk.activeItems || []).slice(0, 40),
+            workTaskRowsCount: Array.isArray(liveContext.workTaskRows)
+              ? liveContext.workTaskRows.length
+              : 0,
+            workTaskRows: Array.isArray(liveContext.workTaskRows)
+              ? liveContext.workTaskRows.slice(0, 20)
+              : undefined,
           },
       meetingsAndAnnouncements: isAttendanceFocused
         ? undefined
         : {
             items: (mt.items || []).slice(0, 12),
             weeklyPlans: (mt.weeklyPlans || []).slice(0, 12),
-            recentAnnouncements: (mt.recentAnnouncements || []).slice(0, 8),
+            recentAnnouncements: (mt.recentAnnouncements || []).slice(0, 12),
           },
+      discussions: isAttendanceFocused ? undefined : liveContext.discussions,
       documentsAndSOPs: isAttendanceFocused
         ? undefined
         : {
@@ -2864,6 +3443,9 @@ function formatLiveContextDigest(
             expiredCount: doc.expiredCount,
             items: (doc.items || []).slice(0, 35),
           },
+      integrations: isAttendanceFocused ? undefined : liveContext.integrations,
+      auditAndNotifications: isAttendanceFocused ? undefined : liveContext.auditAndNotifications,
+      scheduledAlertsHistory: isAttendanceFocused ? undefined : liveContext.scheduledAlertsHistory,
       weeklyRoster: liveContext.weeklyRoster || undefined,
       syncHistory: isAttendanceFocused ? undefined : sy,
     },
@@ -2996,13 +3578,18 @@ export function buildDeterministicAssistantAnswer(
   const {
     asksAboutAttendance,
     asksAboutLeave,
+    asksAboutWeeklyRoster,
     asksAboutShifts,
     asksAboutStaffProfiles,
+    asksAboutTraining,
     asksAboutEquipment,
     asksAboutRooms,
     asksAboutTasks,
     asksAboutMeetings,
+    asksAboutDiscussionsOrAnnouncements,
     asksAboutSOP,
+    asksAboutIntegrations,
+    asksAboutAlertsAndAudit,
     asksAboutSync,
     asksAboutCases,
     includeOverview,
@@ -3026,28 +3613,55 @@ export function buildDeterministicAssistantAnswer(
         (lockedMonths.length > 0 ? `Đã khóa sổ ${lockedMonths.join(", ")}` : "Chưa có tháng khóa sổ") +
         (openMonths.length > 0 ? ` · Đang mở (đã nhập dữ liệu): ${openMonths.join(", ")}` : "");
 
+      const asksGlossary = /\b(ky hieu|ma cham cong|giai thich.*ky hieu|cach tinh cong)\b/.test(q);
+      if (asksGlossary && Array.isArray(att.symbolGlossary) && att.symbolGlossary.length > 0) {
+        parts.push(
+          `📖 **Bảng quy ước Ký hiệu Chấm công chính thức (${att.symbolGlossary.length} ký hiệu):**\n` +
+            att.symbolGlossary
+              .slice(0, 20)
+              .map(
+                (s: any) =>
+                  `  • **${s.code}** — ${s.label}${s.workWeight > 0 ? ` (Công: ${s.workWeight})` : ""}${s.annualLeaveWeight > 0 ? ` (Trừ phép: ${s.annualLeaveWeight})` : ""}${s.description ? ` · ${s.description}` : ""}`
+              )
+              .join("\n")
+        );
+      }
+
       const formatEmployeeAttendanceBlock = (emp: any): string => {
         const off = emp.officialTimesheet;
         const reg = emp.registeredLeaveSummary;
         const quota = emp.quota;
+        const reqMonths = analysis.monthsMentioned;
+        const filteredLeaveDates =
+          reqMonths.length > 0
+            ? (off.leaveDates || []).filter((d: any) => reqMonths.includes(Number(d.month)))
+            : off.leaveDates || [];
         const leaveDateLines =
-          Array.isArray(off.leaveDates) && off.leaveDates.length > 0
-            ? off.leaveDates
+          Array.isArray(filteredLeaveDates) && filteredLeaveDates.length > 0
+            ? filteredLeaveDates
                 .slice(0, 15)
                 .map(
                   (d: any) =>
                     `${d.dateLabel.slice(0, 5)} [${d.symbolCode}${d.weight < 1 ? ` (${d.weight}N)` : ""}]`
                 )
-                .join(", ") + (off.leaveDates.length > 15 ? ` ... (+${off.leaveDates.length - 15} ngày)` : "")
+                .join(", ") +
+              (filteredLeaveDates.length > 15 ? ` ... (+${filteredLeaveDates.length - 15} ngày)` : "")
+            : reqMonths.length > 0
+            ? `Chưa ghi nhận ký hiệu nghỉ phép trong T${reqMonths.join(", T")}.`
             : "Chưa ghi nhận ký hiệu nghỉ phép (P, 1/2P...) trong bảng chấm công.";
 
         const monthDetailLines =
           Array.isArray(off.monthlyBreakdown) && off.monthlyBreakdown.length > 0
             ? off.monthlyBreakdown
-                .filter((mb: any) => mb.annualLeaveDays > 0 || mb.source === "manual_override")
+                .filter(
+                  (mb: any) =>
+                    reqMonths.length > 0
+                      ? reqMonths.includes(Number(mb.month))
+                      : mb.annualLeaveDays > 0 || mb.source === "manual_override"
+                )
                 .map(
                   (mb: any) =>
-                    `T${mb.month}: **${mb.annualLeaveDays} ngày** (${mb.fullDays}N nguyên, ${mb.halfDays} nửa ngày · ${mb.periodStatusLabel}${mb.source === "manual_override" ? ", chốt tay" : ""})`
+                    `T${mb.month}: Công **${mb.workDays}**, Phép **${mb.annualLeaveDays}N** (${mb.fullDays}N nguyên, ${mb.halfDays} nửa ngày · ${mb.periodStatusLabel}${mb.source === "manual_override" ? ", chốt tay" : ""})`
                 )
                 .join("; ")
             : "";
@@ -3076,7 +3690,7 @@ export function buildDeterministicAssistantAnswer(
         if (monthDetailLines) {
           lines.push(`• **Chi tiết theo tháng:** ${monthDetailLines}`);
         }
-        lines.push(`• **Ngày chấm phép thực tế:** ${leaveDateLines}`);
+        lines.push(`• **Ngày chấm phép thực tế${reqMonths.length > 0 ? ` (T${reqMonths.join(", T")})` : ""}:** ${leaveDateLines}`);
         lines.push(
           `• **Quỹ phép năm:** **${quota.totalAvailable} ngày** (Định mức ${quota.annualEntitlement}${
             quota.seniorityBonus > 0 ? ` + Thâm niên ${quota.seniorityBonus}` : ""
@@ -3091,6 +3705,20 @@ export function buildDeterministicAssistantAnswer(
           if (off.unpaidLeaveDays > 0) extras.push(`Không lương: **${off.unpaidLeaveDays}N**`);
           if (off.sickLeaveDays > 0) extras.push(`Nghỉ ốm: **${off.sickLeaveDays}N**`);
           lines.push(`• **Tổng hợp công khác:** ${extras.join(" · ")}`);
+        }
+        if (Array.isArray(off.nonAnnualDates) && off.nonAnnualDates.length > 0) {
+          const filteredNonAnnual =
+            reqMonths.length > 0
+              ? off.nonAnnualDates.filter((d: any) => reqMonths.includes(Number(d.month)))
+              : off.nonAnnualDates;
+          if (filteredNonAnnual.length > 0) {
+            lines.push(
+              `• **Ngày nghỉ/công tác đặc biệt khác:** ${filteredNonAnnual
+                .slice(0, 10)
+                .map((d: any) => `${d.dateLabel.slice(0, 5)} [${d.symbolCode}: ${d.typeLabel}]`)
+                .join(", ")}`
+            );
+          }
         }
 
         lines.push(
@@ -3187,16 +3815,17 @@ export function buildDeterministicAssistantAnswer(
           parts.push(
             `📋 **Kiểm tra Phép năm trên Bảng chấm công chính thức (${att.year}):**\n` +
               `Tôi chưa thể xác định chính xác hồ sơ nhân sự cho yêu cầu **"của tôi"** vì tài khoản hiện tại${senderHint} chưa được liên kết với nhân sự trong hệ thống.\n\n` +
-              `👉 **Bạn có thể làm ngay 1 trong 2 cách:**\n` +
-              `1. Nhắn lại kèm **Họ tên đầy đủ**, ví dụ: _"Kiểm tra số phép đã dùng trong bảng chấm công của Nguyễn Văn A"_.\n` +
+              `👉 **Bạn có thể tự liên kết ngay trong 5 giây:**\n` +
+              `1. Nhắn ngay: _"/nho tên đầy đủ của tôi là Nguyễn Văn A"_ (thay bằng Họ tên thật của bạn trong Khoa — Bot sẽ lưu vĩnh viễn cho riêng bạn).\n` +
+              `2. Hoặc nhắn lại kèm **Họ tên đầy đủ**: _"Kiểm tra số phép đã dùng trong bảng chấm công của Nguyễn Văn A"_.\n` +
               (resSelf.telegramSenderId
-                ? `2. Nhờ Quản trị viên gắn Telegram ID \`${resSelf.telegramSenderId}\` vào tài khoản của bạn để lần sau hỏi _"của tôi"_ hệ thống tự tra đúng người.\n\n`
+                ? `3. Hoặc nhờ Quản trị viên gắn Telegram ID \`${resSelf.telegramSenderId}\` vào tài khoản người dùng.\n\n`
                 : "\n") +
               `${periodOverviewLine}`
           );
           actions.push(
             resSelf.telegramSenderId
-              ? `Gắn Telegram ID ${resSelf.telegramSenderId} vào tài khoản nhân sự trong Quản trị người dùng.`
+              ? `Nhắn "/nho tên đầy đủ của tôi là [Họ tên]" hoặc gắn Telegram ID ${resSelf.telegramSenderId} vào tài khoản nhân sự.`
               : "Hỏi kèm Họ và tên đầy đủ để tra cứu đúng bảng chấm công cá nhân."
           );
         }
@@ -3254,6 +3883,15 @@ export function buildDeterministicAssistantAnswer(
         "Những tháng nào trong năm đã khóa sổ bảng chấm công?"
       );
     }
+  } else if (analysis.callerIdentity?.asksForSelf && analysis.callerIdentity.status === "unmatched" && analysis.matchedStaff.length === 0) {
+    const senderHint = analysis.callerIdentity.telegramSenderId
+      ? ` (tài khoản Telegram **${analysis.callerIdentity.callerDisplayName || "hiện tại"}**, ID \`${analysis.callerIdentity.telegramSenderId}\`)`
+      : "";
+    parts.push(
+      `🙋 **Chưa xác định được hồ sơ cá nhân cho yêu cầu "của tôi":**\n` +
+        `Tài khoản hiện tại${senderHint} chưa được liên kết với nhân sự nào trong Khoa CLS.\n` +
+        `👉 Hãy nhắn ngay: _"/nho tên đầy đủ của tôi là Nguyễn Văn A"_ (thay bằng Họ tên của bạn) để tôi tự động ghi nhớ và tra cứu chính xác lịch trực, lịch làm việc tuần, phép năm, công việc và khóa đào tạo của riêng bạn.`
+    );
   }
 
   if (asksAboutCases || includeOverview) {
@@ -3577,12 +4215,18 @@ export function buildDeterministicAssistantAnswer(
   }
 
   if ((asksAboutStaffProfiles && !asksAboutLeave && !asksAboutShifts) || analysis.matchedStaff.length > 0) {
-    sources.push("Hồ sơ Nhân sự & Chứng chỉ");
+    sources.push("Hồ sơ Nhân sự, Chứng chỉ & Lịch sử công tác");
     const staffList: any[] = Array.isArray(st.items) ? st.items : [];
     const expCerts: any[] = Array.isArray(st.expiringCertificates) ? st.expiringCertificates : [];
+    const profileTargets =
+      analysis.matchedStaff.length > 0
+        ? analysis.matchedStaff.slice(0, 3)
+        : analysis.callerIdentity?.asksForSelf && analysis.personalScope?.myStaffProfile
+        ? [analysis.personalScope.myStaffProfile]
+        : [];
 
-    if (analysis.matchedStaff.length > 0) {
-      for (const s of analysis.matchedStaff.slice(0, 3)) {
+    if (profileTargets.length > 0) {
+      for (const s of profileTargets) {
         const sNorm = normalizeText(s.fullName);
         const personLeaves = collectNormalizedLeaves(liveContext).filter(
           (l) => normalizeText(l.userName) === sNorm
@@ -3591,16 +4235,41 @@ export function buildDeterministicAssistantAnswer(
           (x: any) => normalizeText(x.assignedUserName || "") === sNorm
         );
         const unitSummary = formatUniqueUnitLabel([s.departmentSection, s.room]);
+        const degText =
+          Array.isArray(s.degrees) && s.degrees.length > 0
+            ? s.degrees.slice(0, 5).map((d: any) => `${d.degreeName || d.name || ""}${d.institution ? ` (${d.institution})` : ""}`).join(", ")
+            : "";
+        const certText =
+          Array.isArray(s.certificates) && s.certificates.length > 0
+            ? s.certificates
+                .slice(0, 5)
+                .map((c: any) => `${c.name || "Chứng chỉ"}${c.expiryDate ? ` (Hạn: ${c.expiryDate})` : ""}`)
+                .join("; ")
+            : "";
+        const histText =
+          Array.isArray(s.statusHistory) && s.statusHistory.length > 0
+            ? s.statusHistory
+                .slice(0, 4)
+                .map(
+                  (h: any) =>
+                    `${h.startDate || "?"} → ${h.endDate || "Hiện tại"}: ${h.status || ""}${h.role ? ` · ${h.role}` : ""}${h.note ? ` (${h.note})` : ""}`
+                )
+                .join("\n    - ")
+            : "";
+
         parts.push(
-          `👤 **Thông tin nhân sự — ${s.fullName}:**\n` +
+          `👤 **Hồ sơ nhân sự — ${s.fullName}:**\n` +
             `  • Chức danh: ${s.title || "—"} | Đơn vị: ${unitSummary || "—"}\n` +
-            `  • Trạng thái: **${s.currentStatus || "Đang công tác"}** | Chuyên môn: ${s.specialty || "—"}\n` +
+            `  • Trạng thái: **${s.currentStatus || "Đang công tác"}** | Chuyên môn: ${s.specialty || "—"}${s.experienceYears ? ` | Kinh nghiệm: ${s.experienceYears} năm` : ""}\n` +
+            (degText ? `  • Bằng cấp: ${degText}\n` : "") +
+            (certText ? `  • Chứng chỉ hành nghề: ${certText}\n` : "") +
+            (histText ? `  • Diễn biến lịch sử công tác:\n    - ${histText}\n` : "") +
             (personLeaves.length > 0
-              ? `  • Lịch nghỉ (${personLeaves.length}): ${personLeaves
+              ? `  • Lịch đăng ký nghỉ (${personLeaves.length}): ${personLeaves
                   .slice(0, 4)
                   .map((l) => `${l.leaveType} (${formatIsoToVN(l.startDate)}–${formatIsoToVN(l.endDate)}: ${l.status})`)
                   .join("; ")}\n`
-              : `  • Lịch nghỉ: Không có đơn nghỉ nào được ghi nhận.\n`) +
+              : `  • Lịch đăng ký nghỉ: Không có đơn nghỉ nào được ghi nhận.\n`) +
             `  • Lịch trực gần đây/sắp tới: ${personShifts.length} ca`
         );
       }
@@ -3639,6 +4308,66 @@ export function buildDeterministicAssistantAnswer(
     }
   }
 
+  if (asksAboutWeeklyRoster) {
+    sources.push("Lịch làm việc tuần");
+    const wr = liveContext.weeklyRoster;
+    const targetEntries =
+      analysis.callerIdentity?.asksForSelf && analysis.personalScope?.myWeeklyRoster?.length
+        ? analysis.personalScope.myWeeklyRoster
+        : Array.isArray(wr?.entries)
+        ? wr.entries
+        : [];
+    if (!wr || targetEntries.length === 0) {
+      parts.push(
+        `📅 **Lịch làm việc tuần (${wr?.sheetName || "Tháng hiện tại"}):** Hiện chưa có điều chỉnh/phân công riêng nào được lưu trên máy chủ cho tiêu chí đang hỏi.`
+      );
+    } else {
+      const formatted = targetEntries
+        .slice(0, 12)
+        .map((e: any) => {
+          const dayEntries = Object.entries(e.days || {})
+            .filter(([, v]) => Boolean(v))
+            .slice(0, 10)
+            .map(([d, v]) => `N${d}: ${v}`)
+            .join(", ");
+          return `  • **${e.employeeName}** (${e.department || "CLS"}): ${dayEntries || e.note || "Theo ca chuẩn"}`;
+        })
+        .join("\n");
+      parts.push(
+        `📅 **Lịch làm việc tuần (${wr.sheetName} — ${targetEntries.length} nhân sự):**\n${formatted}`
+      );
+    }
+  }
+
+  if (asksAboutTraining) {
+    sources.push("Đào tạo & CME");
+    const tr = liveContext.training;
+    const allCourses: any[] = Array.isArray(tr?.items) ? tr.items : [];
+    const targetCourses =
+      analysis.callerIdentity?.asksForSelf && analysis.personalScope?.myTraining?.length
+        ? analysis.personalScope.myTraining
+        : allCourses;
+    if (!tr || targetCourses.length === 0) {
+      parts.push(`🎓 **Đào tạo & CME:** Hiện chưa có khóa đào tạo/CME nào được ghi nhận.`);
+    } else {
+      metrics.push({
+        label: "Khóa đào tạo / CME",
+        value: `${tr.totalCount || targetCourses.length} khóa`,
+        tone: "indigo",
+      });
+      parts.push(
+        `🎓 **Đào tạo & CME (${tr.totalCount || targetCourses.length} khóa — Đang/Sắp diễn ra: ${tr.upcomingOrOngoingCount || 0}):**\n` +
+          targetCourses
+            .slice(0, 8)
+            .map(
+              (c: any) =>
+                `  • **${c.title}** (${c.category || "CME"} · ${c.creditsOrHours || "—"}): ${c.startDate || "?"} → ${c.endDate || "?"} · GV: ${c.trainer || "—"} — **${c.status || ""}** (${c.enrolledCount || 0} học viên)`
+            )
+            .join("\n")
+      );
+    }
+  }
+
   if (asksAboutEquipment || includeOverview) {
     sources.push("Quản lý máy móc & Thiết bị");
     const alerts = eq.alertItems || [];
@@ -3647,7 +4376,25 @@ export function buildDeterministicAssistantAnswer(
       value: `${eq.totalCount || 0} máy`,
       tone: "slate",
     });
-    if (alerts.length > 0) {
+
+    if (asksAboutEquipment && analysis.matchedEquipment.length > 0) {
+      const detailBlocks = analysis.matchedEquipment.slice(0, 4).map((d: any) => {
+        const t = d.trackingToggles || {};
+        const trackList = [
+          t.permit !== false && d.operatingPermitExpiry ? `Giấy phép: ${d.operatingPermitExpiry}` : null,
+          t.calibration !== false && d.calibrationExpiry ? `Kiểm định: ${d.calibrationExpiry}` : null,
+          t.radiation !== false && d.radiationLicenseExpiry ? `Kiểm xạ: ${d.radiationLicenseExpiry}` : null,
+          t.maintenance !== false && d.nextMaintenanceDate ? `Bảo trì kế tiếp: ${d.nextMaintenanceDate}` : null,
+        ].filter(Boolean);
+        return (
+          `  • **${d.name}** (${d.code || "—"}) — Phòng: ${d.room || "—"} | Trạng thái: **${d.status || "—"}**\n` +
+          `    Hãng/Model: ${[d.manufacturer, d.model, d.origin].filter(Boolean).join(" · ") || "—"}` +
+          (d.warrantyExpiry ? ` | Bảo hành: ${d.warrantyExpiry}` : "") +
+          (trackList.length > 0 ? `\n    Theo dõi hiệu lực: ${trackList.join(" · ")}` : "\n    Theo dõi hạn định kỳ: Đang tắt hoặc chưa gắn mốc")
+        );
+      });
+      parts.push(`🔧 **Chi tiết thiết bị tra cứu:**\n${detailBlocks.join("\n")}`);
+    } else if (alerts.length > 0) {
       metrics.push({
         label: "Cảnh báo thiết bị",
         value: `${alerts.length} mục`,
@@ -3663,7 +4410,7 @@ export function buildDeterministicAssistantAnswer(
       actions.push(`Kiểm tra ${alerts.length} cảnh báo bảo trì/kiểm chuẩn thiết bị.`);
     } else {
       parts.push(
-        `🔧 **Thiết bị (${eq.totalCount || 0} máy):** Tất cả các thiết bị hiện ghi nhận trạng thái ổn định, chưa có cảnh báo quá hạn trong 30 ngày.`
+        `🔧 **Thiết bị (${eq.totalCount || 0} máy):** Tất cả các thiết bị hiện ghi nhận trạng thái ổn định (chỉ tính các mục đang bật theo dõi trong Phần 2).`
       );
     }
   }
@@ -3671,32 +4418,65 @@ export function buildDeterministicAssistantAnswer(
   if (asksAboutRooms || includeOverview) {
     sources.push("Cơ cấu Phòng & Bộ phận");
     const roomItems = rm.items || [];
-    const overloaded = roomItems.filter((r: any) => r.status === "Quá tải" || r.utilizationRate >= 100);
-    const maintenanceRooms = roomItems.filter((r: any) => r.status === "Bảo trì" || r.status === "Tạm ngưng");
-    parts.push(
-      `🏥 **Phòng & Bộ phận:** ${rm.departmentsCount || 0} bộ phận, ${rm.roomsCount || 0} phòng trực thuộc.` +
-        (overloaded.length > 0
-          ? `\n  • Phòng quá tải: ${overloaded.map((r: any) => `${r.name} (${r.utilizationRate}%)`).join(", ")}`
-          : "") +
-        (maintenanceRooms.length > 0
-          ? `\n  • Phòng đang bảo trì/tạm ngưng: ${maintenanceRooms.map((r: any) => r.name).join(", ")}`
-          : "")
-    );
+    if (asksAboutRooms && analysis.matchedRooms.length > 0) {
+      parts.push(
+        `🏥 **Chi tiết phòng chuyên môn tra cứu:**\n` +
+          analysis.matchedRooms
+            .slice(0, 5)
+            .map((r: any) => {
+              const resText =
+                Array.isArray(r.reservations) && r.reservations.length > 0
+                  ? ` | Lịch đặt phòng (${r.reservations.length}): ${r.reservations
+                      .slice(0, 3)
+                      .map((rv: any) => `${rv.date || ""} ${rv.startTime || ""}-${rv.endTime || ""} (${rv.purpose || rv.bookedBy || ""})`)
+                      .join("; ")}`
+                  : "";
+              return `  • **${r.name}** (${r.code || "—"}) — ${r.departmentSection || ""} | Phụ trách: ${r.managerInCharge || "—"}${r.phoneExtension ? ` (Ext: ${r.phoneExtension})` : ""} | Trạng thái: **${r.status}** (${r.currentDayCases}/${r.maxCapacityCasesPerDay} ca — ${r.utilizationRate}%)${resText}`;
+            })
+            .join("\n")
+      );
+    } else {
+      const overloaded = roomItems.filter((r: any) => r.status === "Quá tải" || r.utilizationRate >= 100);
+      const maintenanceRooms = roomItems.filter((r: any) => r.status === "Bảo trì" || r.status === "Tạm ngưng");
+      const totalReservations = roomItems.reduce(
+        (s: number, r: any) => s + (Array.isArray(r.reservations) ? r.reservations.length : 0),
+        0
+      );
+      parts.push(
+        `🏥 **Phòng & Bộ phận:** ${rm.departmentsCount || 0} bộ phận, ${rm.roomsCount || 0} phòng trực thuộc` +
+          (totalReservations > 0 ? ` (${totalReservations} lịch đặt/sử dụng phòng).` : ".") +
+          (overloaded.length > 0
+            ? `\n  • Phòng quá tải: ${overloaded.map((r: any) => `${r.name} (${r.utilizationRate}%)`).join(", ")}`
+            : "") +
+          (maintenanceRooms.length > 0
+            ? `\n  • Phòng đang bảo trì/tạm ngưng: ${maintenanceRooms.map((r: any) => r.name).join(", ")}`
+            : "")
+      );
+    }
   }
 
-  if (asksAboutTasks || asksAboutMeetings || includeOverview) {
-    sources.push("Công việc & Cuộc họp");
+  if (asksAboutTasks || asksAboutMeetings || asksAboutDiscussionsOrAnnouncements || includeOverview) {
+    sources.push("Công việc, Cuộc họp & Thông báo");
     const byStatus = tk.byStatus || {};
-    const pendingTasks = (tk.activeItems || []).filter((t: any) => t.status !== "Đã hoàn thành");
+    const usePersonalTasks =
+      asksAboutTasks &&
+      analysis.callerIdentity?.asksForSelf &&
+      analysis.callerIdentity.status === "matched" &&
+      analysis.personalScope;
+    const rawTaskPool = usePersonalTasks ? analysis.personalScope!.myTasks : tk.activeItems || [];
+    const pendingTasks = rawTaskPool.filter((t: any) => t.status !== "Đã hoàn thành");
     if (asksAboutTasks || includeOverview) {
       metrics.push({
-        label: "Công việc cần xử lý",
-        value: `${pendingTasks.length}/${tk.totalCount || 0}`,
+        label: usePersonalTasks ? "Việc của bạn" : "Công việc cần xử lý",
+        value: `${pendingTasks.length}/${usePersonalTasks ? rawTaskPool.length : tk.totalCount || 0}`,
         tone: tk.overdueCount > 0 ? "amber" : "blue",
       });
 
       parts.push(
-        `✅ **Công việc & Điều hành:** Tổng ${tk.totalCount || 0} việc (Chờ xử lý: ${byStatus["Chờ xử lý"] || 0}, Đang làm: ${byStatus["Đang thực hiện"] || 0}, Hoàn thành: ${byStatus["Đã hoàn thành"] || 0}, Quá hạn: ${tk.overdueCount || 0}).` +
+        `✅ **${usePersonalTasks ? `Công việc của ${analysis.personalScope!.targetName}` : "Công việc & Điều hành"}:** ` +
+          (usePersonalTasks
+            ? `Có **${pendingTasks.length}** việc chưa xong (Tổng ${rawTaskPool.length} việc được giao).`
+            : `Tổng ${tk.totalCount || 0} việc (Chờ xử lý: ${byStatus["Chờ xử lý"] || 0}, Đang làm: ${byStatus["Đang thực hiện"] || 0}, Hoàn thành: ${byStatus["Đã hoàn thành"] || 0}, Quá hạn: ${tk.overdueCount || 0}).`) +
           (pendingTasks.length > 0
             ? `\n` +
               pendingTasks
@@ -3705,7 +4485,7 @@ export function buildDeterministicAssistantAnswer(
                 .join("\n")
             : "")
       );
-      if (tk.overdueCount > 0) {
+      if (tk.overdueCount > 0 && !usePersonalTasks) {
         actions.push(`Rà soát ${tk.overdueCount} công việc đã quá hạn.`);
       }
     }
@@ -3728,6 +4508,32 @@ export function buildDeterministicAssistantAnswer(
         );
       } else if (asksAboutMeetings) {
         parts.push(`📅 **Lịch họp & Kế hoạch:** Hiện không có cuộc họp nào được lên lịch trong ${analysis.requestedTimeWindow.label}.`);
+      }
+    }
+
+    if (asksAboutDiscussionsOrAnnouncements || (asksAboutMeetings && (mt.recentAnnouncements || []).length > 0)) {
+      const anns: any[] = Array.isArray(mt.recentAnnouncements) ? mt.recentAnnouncements : [];
+      const disc = liveContext.discussions || {};
+      const msgs: any[] = Array.isArray(disc.recentMessages) ? disc.recentMessages : [];
+      if (anns.length > 0) {
+        parts.push(
+          `📢 **Thông báo nội bộ Khoa (${anns.length} bản tin):**\n` +
+            anns
+              .slice(0, 6)
+              .map((a: any) => `  • ${a.isUrgent ? "[KHẨN] " : ""}**${a.title}** (${a.category || "Chung"} · ${a.senderName || "Ban CNK"})`)
+              .join("\n")
+        );
+      }
+      if (asksAboutDiscussionsOrAnnouncements) {
+        parts.push(
+          `💬 **Kênh thảo luận nội bộ (${disc.channelsCount || 0} kênh, ${disc.messagesCount || 0} tin nhắn):**\n` +
+            (msgs.length > 0
+              ? msgs
+                  .slice(-6)
+                  .map((m: any) => `  • [${m.channelName || "Chung"}] **${m.senderName}**: ${m.content}`)
+                  .join("\n")
+              : "  • Chưa có tin nhắn thảo luận gần đây.")
+        );
       }
     }
   }
@@ -3766,6 +4572,60 @@ export function buildDeterministicAssistantAnswer(
           (docList || "Chưa có tài liệu nào.")
       );
     }
+  }
+
+  if (asksAboutIntegrations) {
+    sources.push("Tích hợp HIS / LIS / PACS");
+    const integ = liveContext.integrations || {};
+    const eps: any[] = Array.isArray(integ.endpoints) ? integ.endpoints : [];
+    metrics.push({
+      label: "Kết nối HIS/LIS/PACS",
+      value: `${integ.connectedCount || 0}/${integ.endpointsCount || eps.length}`,
+      tone: integ.errorCount > 0 ? "rose" : "emerald",
+    });
+    parts.push(
+      `🔌 **Trạng thái Tích hợp HIS / LIS / PACS (${integ.connectedCount || 0}/${integ.endpointsCount || eps.length} đang kết nối, ${integ.errorCount || 0} lỗi):**\n` +
+        (eps.length > 0
+          ? eps
+              .slice(0, 8)
+              .map(
+                (e: any) =>
+                  `  • **${e.systemName}** (${e.protocol || "API"}): **${e.status}** · Latency ${e.latencyMs ?? "—"}ms · Hôm nay: ${e.totalRequestsToday ?? 0} req (${e.errorCountToday ?? 0} lỗi)`
+              )
+              .join("\n")
+          : "  • Chưa cấu hình endpoint kết nối nào.")
+    );
+  }
+
+  if (asksAboutAlertsAndAudit) {
+    sources.push("Cảnh báo tự động & Nhật ký hệ thống");
+    const audit = liveContext.auditAndNotifications || {};
+    const rules: any[] = Array.isArray(audit.scheduledAlertRules) ? audit.scheduledAlertRules : [];
+    const alertRuns: any[] = Array.isArray(liveContext.scheduledAlertsHistory)
+      ? liveContext.scheduledAlertsHistory
+      : [];
+    const logs: any[] = Array.isArray(audit.recentAuditLogs) ? audit.recentAuditLogs : [];
+    parts.push(
+      `🔔 **Cảnh báo tự động & Nhật ký hệ thống:**\n` +
+        (rules.length > 0
+          ? `  • Lịch gửi tự động (${rules.length} khung giờ): ${rules
+              .map((r: any) => `${r.time} (${r.name} — ${r.enabled ? "Bật" : "Tắt"})`)
+              .join("; ")}\n`
+          : "") +
+        (alertRuns.length > 0
+          ? `  • Lần phát báo cáo tự động gần nhất:\n${alertRuns
+              .slice(0, 4)
+              .map((r: any) => `    - ${r.ruleName} (${r.targetDateVN}): **${r.status}**${r.telegramSent ? " · Đã gửi Telegram" : ""}`)
+              .join("\n")}\n`
+          : "") +
+        `  • Nhật ký thao tác gần đây (${audit.auditLogsCount || logs.length} bản ghi):` +
+        (logs.length > 0
+          ? `\n${logs
+              .slice(0, 5)
+              .map((l: any) => `    - ${l.timestamp || ""}: **${l.userName || "Hệ thống"}** — ${l.action || ""} ${l.target || ""}`)
+              .join("\n")}`
+          : " Chưa có nhật ký mới.")
+    );
   }
 
   if (asksAboutSync) {
@@ -4003,7 +4863,7 @@ export async function askHospitalAssistant(params: {
       : liveContext?.assistantMemory?.webSearchEnabled !== false;
 
   const isPureInternalPattern = (textNorm: string) =>
-    /(so ca|so lieu|sieu am|noi soi|x quang|x-quang|dien tim|xet nghiem|sinh hoa|huyet hoc|nuoc tieu|dong mau|vi sinh|msct|mri|thiet bi|may moc|hieu chuan|kiem chuan|bao tri|kiem xa|atbx|lich truc|ai truc|ca truc|doi ca|dang ky nghi|lich nghi|xin nghi|nghi phep|nghi om|thai san|khong luong|don nghi|cham cong|bang cham cong|bang cong|so phep|phep nam|phep da dung|phep con lai|phep ton|quy phep|ngay phep|so du phep|chi tiet phep|cong thuc te|da nghi phep|ngay cong|nghi thuc te|nhan su|nhan vien|chung chi|cong viec|qua han|tre han|cuoc hop|lich hop|ke hoach tuan|dong bo|google sheet|giao ban|tai lieu|ho so)/.test(
+    /(so ca|so lieu|sieu am|noi soi|x quang|x-quang|dien tim|xet nghiem|sinh hoa|huyet hoc|nuoc tieu|dong mau|vi sinh|msct|mri|thiet bi|may moc|hieu chuan|kiem chuan|bao tri|kiem xa|atbx|lich truc|ai truc|ca truc|doi ca|dang ky nghi|lich nghi|xin nghi|nghi phep|nghi om|thai san|khong luong|don nghi|cham cong|bang cham cong|bang cong|so phep|phep nam|phep da dung|phep con lai|phep ton|quy phep|ngay phep|so du phep|chi tiet phep|cong thuc te|da nghi phep|ngay cong|nghi thuc te|ky hieu cham cong|nhan su|nhan vien|chung chi|lich su cong tac|thuyen chuyen|dao tao|cme|khoa hoc|cong viec|qua han|tre han|cuoc hop|lich hop|ke hoach tuan|lich lam viec tuan|xep lich tuan|thong bao|thao luan|tin nhan|kenh chat|his|lis|pacs|hl7|fhir|dicom|tich hop|nhat ky|audit|bao cao tu dong|dat phong|muon phong|dong bo|google sheet|giao ban|tai lieu|ho so)/.test(
       textNorm
     ) &&
     !/(internet|google|bo y te|who|khuyen cao|huong dan moi|tin tuc|thoi tiet|gia |luat |thong tu|nghi dinh|quy chuan quoc gia|nghien cuu|y van|tai sao benh|dieu tri)/.test(
@@ -4059,20 +4919,18 @@ PHONG CÁCH GIAO TIẾP NHÂN TÍNH HÓA & CHUYÊN NGHIỆP:
 - KHÔNG sao chép máy móc nguyên cấu trúc JSON hay đọc liệt kê khô khan; hãy tổng hợp, đối chiếu số liệu, rút ra nhận định hữu ích (ví dụ: ngày này tăng/giảm so với ngày trước ra sao, có bao nhiêu đơn đã phê duyệt / chờ duyệt, ai thay thế, có máy hay đầu việc nào cần lưu ý không).
 - Nếu câu hỏi tiếp nối hội thoại trước (VD: "còn tuần trước thì sao?", "người nào chưa duyệt?"), hãy kế thừa ngữ cảnh từ LỊCH SỬ HỘI THOẠI GẦN ĐÂY.
 
-NGUỒN DỮ LIỆU KẾT HỢP (NỘI BỘ ỨNG DỤNG + INTERNET):
-1. **Dữ liệu nội bộ ứng dụng CLS WorkHub** (ưu tiên tuyệt đối cho mọi câu hỏi về số liệu khoa, ngày/tháng báo cáo, chấm công, phép năm, nghỉ phép, nhân sự, lịch trực, máy móc, phòng ban, công việc, lịch họp, lịch sử đồng bộ, tài liệu ISO/SOP):
+NGUỒN DỮ LIỆU KẾT HỢP (TOÀN BỘ ỨNG DỤNG + INTERNET):
+1. **Dữ liệu nội bộ ứng dụng CLS WorkHub** (bao phủ đầy đủ tất cả phân hệ: Báo cáo số ca, Bảng chấm công & Quỹ phép năm + Ký hiệu chấm công, Lịch đăng ký nghỉ & Lịch làm việc tuần, Lịch trực & Đổi ca, Hồ sơ nhân sự + Bằng cấp/Chứng chỉ/Diễn biến lịch sử công tác, Đào tạo CME, Quản lý thiết bị + Lịch sử bảo trì/Sửa chữa, Phòng ban + Lịch đặt phòng, Công việc + Đầu việc chi tiết, Cuộc họp & Thông báo, Kênh thảo luận, Kho SOP/ISO, Tích hợp HIS/LIS/PACS, Đồng bộ Google Sheet, Cảnh báo tự động & Nhật ký hệ thống):
    - TUYỆT ĐỐI KHÔNG tự bịa số liệu nội bộ, tên nhân viên, trạng thái đơn nghỉ, tên máy hoặc ngày không có trong dữ liệu.
+   - **QUY TẮC NHẬN DIỆN NGƯỜI HỎI ("của tôi" / "của mình") TRÊN MỌI PHÂN HỆ** (\`callerIdentity\` / \`queryAnalysis.personalScope\`):
+     • Nếu \`callerIdentity.status === "matched"\`: sử dụng chính xác \`callerIdentity.matchedStaffName\` (\`matchedUserId\`) và khối \`queryAnalysis.personalScope\` để trả lời cá nhân hóa về bảng chấm công, phép năm, lịch trực, lịch làm việc tuần, công việc, hồ sơ nhân sự hay khóa đào tạo CME của người đó.
+     • Nếu \`callerIdentity.status === "unmatched"\` và câu hỏi mang nghĩa cá nhân ("của tôi" / "của mình"): TUYỆT ĐỐI KHÔNG đoán bừa nhân sự khác; hãy thông báo rõ tài khoản hiện tại chưa được liên kết hồ sơ nhân sự, hướng dẫn nhắn _"/nho tên đầy đủ của tôi là Họ Tên"_ (trên Telegram) hoặc hỏi kèm **Họ tên đầy đủ**.
    - **QUY TẮC NGHIỆP VỤ BẮT BUỘC — PHÂN BIỆT LỊCH ĐĂNG KÝ NGHỈ vs. BẢNG CHẤM CÔNG CHÍNH THỨC:**
      • **Lịch đăng ký nghỉ** (\`staff.leaveRequests\`, \`queryAnalysis.leavesInWindow\`, \`weeklyRoster\`) CHỈ là **kế hoạch đăng ký trước**, đóng vai trò phục vụ **tạo Lịch làm việc tuần** và làm **gợi ý khi tổng hợp bảng chấm công cuối tháng**. Có trường hợp nhân viên đăng ký nghỉ (kể cả đã duyệt) nhưng thực tế **không nghỉ ngày hôm đó** mà vẫn đi làm (\`X\` trên bảng chấm công).
-     • **Bảng chấm công chính thức** (\`attendanceIntelligence.employees[].officialTimesheet\`) mới là **nguồn dữ liệu chuẩn xác** về số ngày phép đã dùng thực tế (\`annualLeaveUsed\`), ngày công đi làm (\`workDays\`), ngày phép còn lại (\`remainingByTimesheet\`), và chi tiết từng ngày/tháng.
-     • Khi người dùng hỏi về **"số phép đã dùng"**, **"phép năm còn lại"**, **"bảng chấm công"**: BẮT BUỘC trả lời theo \`attendanceIntelligence\` trước tiên (nêu rõ số ngày phép đã dùng chính thức trên bảng công, trạng thái kỳ chấm công từng tháng \`Đã khóa sổ\` / \`Đang mở\` / \`Chưa nhập bảng chấm công\`, và đối chiếu các ngày có chênh lệch như *đã đăng ký nghỉ nhưng thực tế đi làm [X]* hoặc *chưa chốt ô chấm công*). TUYỆT ĐỐI KHÔNG lấy tổng đơn đăng ký nghỉ làm số phép đã dùng thực tế, và KHÔNG trả lời lan man sang báo cáo số ca hay thiết bị!
-     • Khi xử lý câu hỏi có **"của tôi" / "của mình"** (\`attendanceIntelligence.askingStaffResolution\`):
-       - Nếu \`status === "matched"\`: tra đúng nhân sự \`matchedStaffName\` (\`matchedUserId\`).
-       - Nếu \`status === "unmatched"\`: KHÔNG được đoán bừa một người khác và KHÔNG trả lời sang báo cáo số ca; hãy lịch sự thông báo tài khoản/Telegram hiện tại (nếu có \`telegramSenderId\`) chưa được liên kết với hồ sơ nhân sự nào, đồng thời hướng dẫn người dùng nhắn kèm **Họ tên đầy đủ** hoặc nhờ quản trị viên gắn Telegram ID vào tài khoản.
-   - Chú ý thêm tới khối \`queryAnalysis\` đã được hệ thống tính toán chuẩn xác theo múi giờ Việt Nam:
-     • \`requestedTimeWindow\`: khoảng thời gian chính xác của câu hỏi (VD: "Tuần hiện tại: 16/11/2026 - 22/11/2026").
-     • \`leavesInWindow\` & \`leaveStatsInWindow\` & \`staff.leaveRequests\`: ĐÂY LÀ LỊCH ĐĂNG KÝ NGHỈ (bao gồm cả **Đã phê duyệt**, **Chờ duyệt**, **Từ chối**), và đã gắn kèm \`timesheetReconciliationNote\` đối chiếu thực tế chấm công nếu có. Tuyệt đối phân biệt rạch ròi **Lịch đăng ký nghỉ** với **Lịch trực (\`shifts\`)**. Khi ghi tên đơn vị/bộ phận của nhân sự, ưu tiên dùng \`unitLabel\` và KHÔNG lặp lại hai lần cùng một tên nếu \`room\` và \`departmentSection\` giống nhau.
-     • \`matchedServiceHistory\`, \`matchedRequestedDays\` & \`recentRecordedDays[].services\`: dùng cho câu hỏi số ca theo kỹ thuật/ngày. Nếu ngày mới nhất chưa ghi nhận kỹ thuật được hỏi (0 ca), hãy nêu rõ và trình bày đầy đủ N ngày gần nhất có dữ liệu thực tế.
+     • **Bảng chấm công chính thức** (\`attendanceIntelligence.employees[].officialTimesheet\`) mới là **nguồn dữ liệu chuẩn xác** về số ngày phép đã dùng thực tế (\`annualLeaveUsed\`), ngày công đi làm (\`workDays\`), ngày phép còn lại (\`remainingByTimesheet\`), chi tiết từng tháng (\`monthlyBreakdown\`), ký hiệu (\`symbolGlossary\`), và nghỉ khác (\`nonAnnualDates\`).
+     • Khi người dùng hỏi về **"số phép đã dùng"**, **"phép năm còn lại"**, **"bảng chấm công"**: BẮT BUỘC trả lời theo \`attendanceIntelligence\` trước tiên (nêu rõ số ngày phép đã dùng chính thức trên bảng công, trạng thái kỳ chấm công từng tháng \`Đã khóa sổ\` / \`Đang mở\` / \`Chưa nhập bảng chấm công\`, và đối chiếu các ngày có chênh lệch).
+   - **QUY TẮC THIẾT BỊ (\`equipment.items[].trackingToggles\`):** Nếu một trường theo dõi trên thiết bị bị tắt (\`trackingToggles.maintenance === false\`, \`calibration === false\`, \`radiation === false\`, hoặc \`permit === false\`), KHÔNG cảnh báo quá hạn hay sắp hết hạn cho trường đã tắt đó.
+   - Chú ý thêm tới khối \`queryAnalysis\` đã được hệ thống tính toán chuẩn xác theo múi giờ Việt Nam (\`requestedTimeWindow\`, \`leavesInWindow\`, \`matchedServiceHistory\`, \`matchedRequestedDays\`, \`matchedEquipment\`, \`matchedRooms\`). Khi ghi tên đơn vị/bộ phận của nhân sự, ưu tiên dùng \`unitLabel\` và KHÔNG lặp lại hai lần cùng một tên nếu \`room\` và \`departmentSection\` giống nhau.
 2. **Tri thức & Tra cứu Internet (Google Search)**:
    - ${
      effectiveWebSearch

@@ -6147,4 +6147,41 @@ export async function resolvePgRequestActor(req: Request) {
   };
 }
 
+export async function loadAppMetaJsonForServer<T = any>(metaKey: string): Promise<T | null> {
+  const cleanKey = String(metaKey || "").trim();
+  const pool = getPool();
+  if (!pool || !cleanKey) return null;
+  try {
+    await ensureSchema(pool);
+    const res = await pool.query<{ meta_value: string }>(
+      `SELECT meta_value FROM app_meta WHERE meta_key = $1 LIMIT 1`,
+      [cleanKey]
+    );
+    const raw = res.rows[0]?.meta_value;
+    if (!raw) return null;
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}
+
+export async function saveAppMetaJsonForServer(metaKey: string, value: unknown): Promise<void> {
+  const cleanKey = String(metaKey || "").trim();
+  const pool = getPool();
+  if (!pool || !cleanKey) return;
+  try {
+    await ensureSchema(pool);
+    await pool.query(
+      `INSERT INTO app_meta (meta_key, meta_value, updated_at)
+       VALUES ($1, $2, NOW())
+       ON CONFLICT (meta_key)
+       DO UPDATE SET meta_value = EXCLUDED.meta_value, updated_at = NOW()`,
+      [cleanKey, JSON.stringify(value)]
+    );
+  } catch (err: any) {
+    console.error("[PostgresSync] saveAppMetaJsonForServer error:", err?.message);
+  }
+}
+
+
 

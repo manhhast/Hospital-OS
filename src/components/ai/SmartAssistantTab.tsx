@@ -47,24 +47,38 @@ const buildWelcomeMessage = (
     ? `Ngày ghi nhận gần nhất là **${latest.dateLabel}** với **${latest.totalCases.toLocaleString('vi-VN')} ca** (BHYT: ${latest.bhytCases}, Nhân dân: ${latest.nhanDanCases}).`
     : `Hiện bộ nhớ chưa có ngày nào có số ca dương trong năm ${ctx.caseReports.activeYear}.`;
 
+  const totalModulesSummary = [
+    `${ctx.caseReports.monthlyTotals.length} tháng báo cáo`,
+    `${ctx.equipment.totalCount} thiết bị`,
+    `${ctx.rooms.roomsCount} phòng`,
+    `${ctx.staff.totalCount} nhân sự`,
+    `${ctx.tasks.totalCount} công việc`,
+    `${ctx.documents.totalCount} SOP/ISO`,
+    ctx.training?.totalCount ? `${ctx.training.totalCount} khóa CME` : null,
+    ctx.integrations?.endpointsCount ? `${ctx.integrations.endpointsCount} kết nối HIS/LIS` : null
+  ]
+    .filter(Boolean)
+    .join(', ');
+
   return {
     id: 'welcome-1',
     sender: 'assistant',
     timestamp: new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' }),
     content:
       `Xin chào **${ctx.currentUser.name || 'bạn'}**! Tôi là **Trợ Lý Chuyên Môn & Điều Hành Khoa Cận Lâm Sàng**.\n\n` +
-      `Tôi đang kết nối đồng thời **2 nguồn tri thức**:\n` +
-      `• **Dữ liệu thực tế trong ứng dụng**: ${ctx.caseReports.monthlyTotals.length} tháng báo cáo, ${ctx.equipment.totalCount} thiết bị, ${ctx.rooms.roomsCount} phòng, ${ctx.staff.totalCount} nhân sự, ${ctx.tasks.totalCount} công việc và ${ctx.documents.totalCount} tài liệu SOP/ISO. ${latestText}\n` +
-      `• **Tra cứu Internet trực tiếp (${webEnabled ? 'Đang bật' : 'Đang tắt'}) & Bộ nhớ học hỏi (${memoriesCount} mục)**: sẵn sàng giải đáp bất kỳ câu hỏi chuyên môn y khoa, văn bản Bộ Y tế, thời sự hoặc kiến thức tổng hợp nào, đồng thời ghi nhớ các quy ước riêng bạn dặn.\n\n` +
-      `Bạn muốn tôi kiểm tra số liệu ngày nào, tra cứu thông tin gì hay ghi nhớ quy ước mới cho khoa?`,
+      `Tôi đang đọc hiểu đồng thời **toàn bộ ứng dụng CLS WorkHub & Internet**:\n` +
+      `• **Dữ liệu thực tế toàn khoa**: ${totalModulesSummary}. ${latestText}\n` +
+      `• **Hỗ trợ cá nhân hóa ("của tôi") & phân biệt nghiệp vụ chuẩn**: Tự phân biệt *Lịch đăng ký nghỉ* (kế hoạch) với *Bảng chấm công chính thức*, tra cứu lịch trực, lịch làm việc tuần, đào tạo CME, hồ sơ công tác, đặt phòng, kênh thảo luận và cảnh báo thiết bị theo cấu hình theo dõi.\n` +
+      `• **Tra cứu Internet trực tiếp (${webEnabled ? 'Đang bật' : 'Đang tắt'}) & Bộ nhớ học hỏi (${memoriesCount} mục)**: Sẵn sàng giải đáp chuyên môn y khoa, văn bản Bộ Y tế và ghi nhớ các quy ước riêng bạn dặn.\n\n` +
+      `Bạn muốn tôi kiểm tra bảng chấm công, số ca, lịch tuần, thiết bị hay tra cứu thông tin gì hôm nay?`,
     dataSourcesUsed: [
       'Dữ liệu trực tiếp toàn ứng dụng',
       ...(webEnabled ? ['Tra cứu Internet (Google Search)'] : [])
     ],
     suggestedFollowUps: [
+      'Tổng hợp số ngày phép của tôi trên bảng chấm công năm nay?',
       'Báo cáo chi tiết số liệu ngày gần nhất và so sánh với tháng này?',
-      'Thiết bị nào đang cảnh báo hoặc sắp đến hạn bảo trì / kiểm chuẩn?',
-      'So sánh tiêu chuẩn TAT Troponin khẩn hiện nay theo khuyến cáo Bộ Y tế & ISO 15189?'
+      'Thiết bị nào đang cảnh báo hoặc sắp đến hạn bảo trì / kiểm chuẩn?'
     ]
   };
 };
@@ -264,28 +278,28 @@ export const SmartAssistantTab: React.FC<SmartAssistantTabProps> = ({
 
   const quickPrompts = [
     {
-      label: 'Lịch nghỉ nhân viên tuần này',
-      query: 'Kiểm tra lịch đăng ký nghỉ của nhân viên tuần hiện tại'
+      label: 'Phép năm & Chấm công của tôi',
+      query: 'Tổng hợp số ngày phép đã nghỉ của tôi trên bảng chấm công chính thức và đối chiếu với lịch đăng ký nghỉ?'
     },
     {
       label: 'Số ca gần nhất & Tổng kết tháng',
       query: 'Tổng hợp chi tiết số ca ngày gần nhất và lũy kế các tháng năm nay theo từng bộ phận?'
     },
     {
-      label: 'Siêu âm tổng quát 3 ngày gần nhất',
-      query: 'Kiểm tra số liệu siêu âm tổng quát 3 ngày gần nhất'
+      label: 'Lịch nghỉ & Lịch làm việc tuần',
+      query: 'Kiểm tra lịch đăng ký nghỉ tuần hiện tại và lịch làm việc tuần mới nhất của khoa'
     },
     {
       label: 'Cảnh báo máy móc & Hiệu chuẩn',
       query: 'Danh sách thiết bị đang gặp sự cố hoặc sắp đến hạn bảo trì, kiểm chuẩn, kiểm xạ?'
     },
     {
-      label: 'Lịch trực hôm nay & Công việc gấp',
-      query: 'Hôm nay có ai trực và những công việc nào đang chờ xử lý hoặc quá hạn?'
+      label: 'Lịch trực, Công việc & Đào tạo CME',
+      query: 'Hôm nay ai trực, những công việc nào quá hạn và các khóa đào tạo CME sắp tới?'
     },
     {
-      label: 'Chuẩn TAT & Khuyến cáo Bộ Y tế',
-      query: 'So sánh thời gian trả kết quả Troponin khẩn và nội kiểm IQC của khoa với hướng dẫn mới nhất từ Bộ Y tế và ISO 15189?'
+      label: 'HIS/LIS, Thông báo & Chuẩn ISO',
+      query: 'Kiểm tra trạng thái kết nối HIS/LIS/PACS, thông báo mới nhất của khoa và chuẩn TAT ISO 15189?'
     }
   ];
 

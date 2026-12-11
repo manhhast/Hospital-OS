@@ -121,18 +121,51 @@ export interface LiveHospitalContextSnapshot {
       name: string;
       category: string;
       model: string;
+      manufacturer?: string;
+      originCountry?: string;
+      yearOfManufacture?: number;
+      supplier?: string;
+      purchaseDate?: string;
+      purchasePrice?: number;
+      warrantyExpiry?: string;
+      maintenanceIntervalMonths?: number;
       room: string;
       status: string;
       assignedTechnician: string;
       managerInCharge?: string;
       lastMaintenanceDate: string;
       nextMaintenanceDate: string;
+      operatingPermitNumber?: string;
+      calibrationNumber?: string;
+      radiationLicenseNumber?: string;
       calibrationExpiry?: string;
       radiationSurveyExpiry?: string;
       operatingPermitExpiry?: string;
+      trackingToggles?: {
+        permit?: boolean;
+        calibration?: boolean;
+        radiation?: boolean;
+        maintenance?: boolean;
+      };
       isLockedOut?: boolean;
       lockoutReason?: string;
       unresolvedRepairs: number;
+      maintenanceCount?: number;
+      repairCount?: number;
+      recentMaintenance?: Array<{
+        date: string;
+        type: string;
+        performedBy: string;
+        result: string;
+        nextDueDate?: string;
+      }>;
+      recentRepairs?: Array<{
+        reportedAt: string;
+        issueDescription: string;
+        status: string;
+        technician?: string;
+        cost?: number;
+      }>;
     }>;
   };
   rooms: {
@@ -148,6 +181,18 @@ export interface LiveHospitalContextSnapshot {
       managerInCharge: string;
       deputyManager?: string;
       primaryEquipment: string;
+      phoneExtension?: string;
+      description?: string;
+      mappedReportCategories?: string[];
+      upcomingReservationsCount?: number;
+      reservations?: Array<{
+        date: string;
+        startTime: string;
+        endTime: string;
+        purpose: string;
+        doctorInCharge: string;
+        status: string;
+      }>;
       currentDayCases: number;
       maxCapacityCasesPerDay: number;
       utilizationRate: number;
@@ -166,6 +211,16 @@ export interface LiveHospitalContextSnapshot {
       departmentSection: string;
       room?: string;
       specialty: string;
+      educationLevel?: string;
+      experienceYears?: number;
+      degrees?: string[];
+      certificates?: Array<{
+        name: string;
+        code?: string;
+        issuedDate?: string;
+        expiryDate?: string;
+        status: string;
+      }>;
       phone?: string;
       joinDate?: string;
       currentStatus?: string;
@@ -173,6 +228,10 @@ export interface LiveHospitalContextSnapshot {
         status: string;
         startDate: string;
         endDate?: string;
+        departmentSection?: string;
+        room?: string;
+        positionOrTitle?: string;
+        note?: string;
       }>;
     }>;
     leaveRequests?: Array<{
@@ -315,6 +374,116 @@ export interface LiveHospitalContextSnapshot {
       department?: string;
       note?: string;
       days: Record<string, string>;
+    }>;
+  };
+  users?: Array<{
+    id: string;
+    name: string;
+    role: string;
+    title?: string;
+    department: string;
+    room?: string;
+    status: string;
+    telegramChatId?: string;
+  }>;
+  training?: {
+    totalCount: number;
+    upcomingOrOngoingCount: number;
+    completedCount: number;
+    items: Array<{
+      id: string;
+      title: string;
+      category: string;
+      trainer: string;
+      location: string;
+      startDate: string;
+      endDate: string;
+      creditsOrHours: string;
+      targetAudience: string;
+      enrolledCount: number;
+      completedCount: number;
+      enrolledUsers: string[];
+      status: string;
+    }>;
+  };
+  workTaskRows?: Array<{
+    id: string;
+    name: string;
+    workType: string;
+    room?: string;
+    machine?: string;
+    defaultTime?: string;
+  }>;
+  discussions?: {
+    channelsCount: number;
+    messagesCount: number;
+    urgentOrPinnedCount: number;
+    channels: Array<{
+      id: string;
+      name: string;
+      type: string;
+      description: string;
+      memberCount: number;
+    }>;
+    recentMessages: Array<{
+      channelId?: string;
+      channelName?: string;
+      senderName: string;
+      senderRole?: string;
+      timestamp: string;
+      isPinned?: boolean;
+      isUrgent?: boolean;
+      content: string;
+    }>;
+  };
+  integrations?: {
+    endpointsCount: number;
+    connectedCount: number;
+    errorCount: number;
+    endpoints: Array<{
+      id: string;
+      systemName: string;
+      protocol: string;
+      endpointUrl: string;
+      status: string;
+      lastSyncAt: string;
+      latencyMs: number;
+      totalRequestsToday: number;
+      errorCountToday: number;
+    }>;
+    recentPayloads: Array<{
+      system: string;
+      eventType: string;
+      direction: string;
+      timestamp: string;
+      status: string;
+    }>;
+  };
+  auditAndNotifications?: {
+    recentNotificationsCount: number;
+    failedNotificationsCount: number;
+    auditLogsCount: number;
+    recentNotifications: Array<{
+      recipient: string;
+      title: string;
+      channel: string;
+      status: string;
+      sentAt: string;
+      errorMessage?: string;
+    }>;
+    recentAuditLogs: Array<{
+      timestamp: string;
+      userName: string;
+      action: string;
+      module: string;
+      details: string;
+    }>;
+    scheduledAlertRules?: Array<{
+      id: string;
+      name: string;
+      time: string;
+      enabled: boolean;
+      channel: string;
     }>;
   };
   assistantMemory?: {
@@ -598,10 +767,14 @@ export function buildLiveHospitalContext(): LiveHospitalContextSnapshot {
       }
     };
 
-    checkDateAlert(eq.nextMaintenanceDate, 'Bảo trì định kỳ');
-    checkDateAlert(eq.calibrationExpiry, 'Hiệu chuẩn ISO');
-    checkDateAlert(eq.radiationSurveyExpiry, 'Kiểm xạ ATBX');
-    checkDateAlert(eq.operatingPermitExpiry, 'Giấy phép vận hành');
+    const toggles = eq.trackingToggles || {};
+    if (toggles.maintenance !== false) checkDateAlert(eq.nextMaintenanceDate, 'Bảo trì định kỳ');
+    if (toggles.calibration !== false) checkDateAlert(eq.calibrationExpiry, 'Hiệu chuẩn ISO');
+    if (toggles.radiation !== false) checkDateAlert(eq.radiationSurveyExpiry, 'Kiểm xạ ATBX');
+    if (toggles.permit !== false) checkDateAlert(eq.operatingPermitExpiry, 'Giấy phép vận hành');
+
+    const maintHist = Array.isArray(eq.maintenanceHistory) ? eq.maintenanceHistory : [];
+    const repHist = Array.isArray(eq.repairHistory) ? eq.repairHistory : [];
 
     return {
       id: eq.id,
@@ -609,18 +782,46 @@ export function buildLiveHospitalContext(): LiveHospitalContextSnapshot {
       name: eq.name,
       category: eq.category,
       model: eq.model,
+      manufacturer: eq.manufacturer,
+      originCountry: eq.originCountry,
+      yearOfManufacture: eq.yearOfManufacture,
+      supplier: eq.supplier,
+      purchaseDate: eq.purchaseDate,
+      purchasePrice: eq.purchasePrice,
+      warrantyExpiry: eq.warrantyExpiry,
+      maintenanceIntervalMonths: eq.maintenanceIntervalMonths,
       room: eq.room,
       status: eq.status,
       assignedTechnician: eq.assignedTechnician,
       managerInCharge: eq.managerInCharge,
       lastMaintenanceDate: eq.lastMaintenanceDate,
       nextMaintenanceDate: eq.nextMaintenanceDate,
+      operatingPermitNumber: eq.operatingPermitNumber,
+      calibrationNumber: eq.calibrationNumber,
+      radiationLicenseNumber: eq.radiationLicenseNumber,
       calibrationExpiry: eq.calibrationExpiry,
       radiationSurveyExpiry: eq.radiationSurveyExpiry,
       operatingPermitExpiry: eq.operatingPermitExpiry,
+      trackingToggles: eq.trackingToggles,
       isLockedOut: eq.isLockedOut,
       lockoutReason: eq.lockoutReason,
-      unresolvedRepairs
+      unresolvedRepairs,
+      maintenanceCount: maintHist.length,
+      repairCount: repHist.length,
+      recentMaintenance: maintHist.slice(-3).map(m => ({
+        date: m.date,
+        type: m.type,
+        performedBy: m.performedBy,
+        result: m.result,
+        nextDueDate: m.nextDueDate
+      })),
+      recentRepairs: repHist.slice(-4).map(r => ({
+        reportedAt: r.reportedAt,
+        issueDescription: (r.issueDescription || '').slice(0, 140),
+        status: r.status,
+        technician: r.technician,
+        cost: r.cost
+      }))
     };
   });
 
@@ -754,6 +955,29 @@ export function buildLiveHospitalContext(): LiveHospitalContextSnapshot {
     });
   });
 
+  // 10. Users (non-sensitive directory), Training/CME, WorkTaskRows, Channels/Messages, Integrations, Notifications & Audit
+  const allUsers = storageService.getUsers();
+  const trainingCourses = storageService.getTrainingCourses();
+  const workTaskRows = storageService.getWorkTaskRows();
+  const channels = storageService.getChannels();
+  const allMessages = storageService.getChatMessages().filter(m => !m.isDeleted);
+  const pinnedOrUrgentMsgs = allMessages.filter(m => m.isPinned || m.isUrgent);
+  const recentNonPinnedMsgs = allMessages.filter(m => !m.isPinned && !m.isUrgent).slice(-20);
+  const combinedChatMsgs = [...pinnedOrUrgentMsgs.slice(-10), ...recentNonPinnedMsgs];
+  const integrationEndpoints = storageService.getIntegrationEndpoints();
+  const integrationPayloads = storageService.getIntegrationPayloads();
+  const notifications = storageService.getNotifications();
+  const auditLogs = storageService.getAuditLogs();
+  const scheduledAlertRules = Array.isArray(settings.scheduledAlertsConfig)
+    ? settings.scheduledAlertsConfig.map(r => ({
+        id: r.id,
+        name: r.name,
+        time: r.timeHHmm,
+        enabled: Boolean(r.enabled),
+        channel: r.channel
+      }))
+    : [];
+
   return {
     generatedAt: new Date().toISOString(),
     currentDateIso: todayIso,
@@ -764,6 +988,16 @@ export function buildLiveHospitalContext(): LiveHospitalContextSnapshot {
       title: currentUser.title,
       department: currentUser.department
     },
+    users: allUsers.slice(0, 120).map(u => ({
+      id: u.id,
+      name: u.name,
+      role: u.role,
+      title: u.title,
+      department: u.department,
+      room: u.room,
+      status: u.status,
+      telegramChatId: u.telegramChatId
+    })),
     caseReports: {
       activeYear,
       knownYears,
@@ -780,8 +1014,8 @@ export function buildLiveHospitalContext(): LiveHospitalContextSnapshot {
     equipment: {
       totalCount: equipmentItems.length,
       statusCounts: eqStatusCounts,
-      alertItems: eqAlerts.slice(0, 25),
-      items: equipmentItems.slice(0, 60)
+      alertItems: eqAlerts.slice(0, 40),
+      items: equipmentItems.slice(0, 120)
     },
     rooms: {
       departmentsCount: departments.length,
@@ -791,8 +1025,9 @@ export function buildLiveHospitalContext(): LiveHospitalContextSnapshot {
         managerName: d.managerName
       })),
       roomsCount: rooms.length,
-      items: rooms.slice(0, 60).map(r => {
+      items: rooms.slice(0, 80).map(r => {
         const liveM = roomLiveMetrics.get(r.id);
+        const upcomingRes = (r.reservations || []).filter(res => res.status !== 'Hủy');
         return {
           code: r.code,
           name: r.name,
@@ -802,6 +1037,18 @@ export function buildLiveHospitalContext(): LiveHospitalContextSnapshot {
           managerInCharge: r.managerInCharge || '',
           deputyManager: r.deputyManager || '',
           primaryEquipment: r.primaryEquipment || '',
+          phoneExtension: r.phoneExtension,
+          description: r.description ? r.description.slice(0, 140) : undefined,
+          mappedReportCategories: r.mappedReportCategories,
+          upcomingReservationsCount: upcomingRes.length,
+          reservations: upcomingRes.slice(0, 8).map(res => ({
+            date: res.date,
+            startTime: res.startTime,
+            endTime: res.endTime,
+            purpose: res.purpose,
+            doctorInCharge: res.doctorInCharge,
+            status: res.status
+          })),
           currentDayCases: liveM ? liveM.liveDayCases : r.currentDayCases,
           maxCapacityCasesPerDay: r.maxCapacityCasesPerDay,
           utilizationRate: liveM ? liveM.liveUtilizationRate : r.utilizationRate,
@@ -821,6 +1068,18 @@ export function buildLiveHospitalContext(): LiveHospitalContextSnapshot {
         departmentSection: s.departmentSection,
         room: s.room,
         specialty: s.specialty,
+        educationLevel: s.educationLevel,
+        experienceYears: s.experienceYears,
+        degrees: Array.isArray(s.degrees) ? s.degrees.slice(0, 6) : undefined,
+        certificates: Array.isArray(s.certificates)
+          ? s.certificates.slice(0, 8).map(c => ({
+              name: c.name,
+              code: c.code,
+              issuedDate: c.issuedDate,
+              expiryDate: c.expiryDate,
+              status: c.status
+            }))
+          : undefined,
         phone: s.phone,
         joinDate: s.joinDate,
         currentStatus: s.currentStatus,
@@ -829,6 +1088,10 @@ export function buildLiveHospitalContext(): LiveHospitalContextSnapshot {
               status: h.status,
               startDate: h.startDate,
               endDate: h.endDate,
+              departmentSection: h.departmentSection,
+              room: h.room,
+              positionOrTitle: h.positionOrTitle,
+              note: h.note
             }))
           : undefined
       })),
@@ -866,7 +1129,7 @@ export function buildLiveHospitalContext(): LiveHospitalContextSnapshot {
           reason: l.reason,
           status: l.status
         })),
-      expiringCertificates: expiringCertificates.slice(0, 25)
+      expiringCertificates: expiringCertificates.slice(0, 50)
     },
     shifts: {
       todayAndUpcoming: upcomingShifts.map(s => ({
@@ -891,7 +1154,7 @@ export function buildLiveHospitalContext(): LiveHospitalContextSnapshot {
       activeItems: activeTaskItems
     },
     meetings: {
-      items: meetingItems.slice(0, 15).map(m => ({
+      items: meetingItems.slice(0, 20).map(m => ({
         title: m.title,
         category: m.category,
         date: m.date,
@@ -901,7 +1164,7 @@ export function buildLiveHospitalContext(): LiveHospitalContextSnapshot {
         status: m.status,
         summary: m.minutes?.summary
       })),
-      weeklyPlans: weeklyMeetings.slice(0, 15).map(w => ({
+      weeklyPlans: weeklyMeetings.slice(0, 20).map(w => ({
         title: w.title,
         date: w.date,
         dayOfWeek: w.dayOfWeek,
@@ -910,7 +1173,7 @@ export function buildLiveHospitalContext(): LiveHospitalContextSnapshot {
         chairperson: w.chairperson,
         status: w.status
       })),
-      recentAnnouncements: announcements.slice(0, 10).map(a => ({
+      recentAnnouncements: announcements.slice(0, 15).map(a => ({
         title: a.title,
         category: a.category,
         senderName: a.senderName,
@@ -960,6 +1223,100 @@ export function buildLiveHospitalContext(): LiveHospitalContextSnapshot {
           note: ov.note,
           days: ov.days || {}
         }))
+    },
+    training: {
+      totalCount: trainingCourses.length,
+      upcomingOrOngoingCount: trainingCourses.filter(c => c.status !== 'Đã hoàn thành').length,
+      completedCount: trainingCourses.filter(c => c.status === 'Đã hoàn thành').length,
+      items: trainingCourses.slice(0, 40).map(c => ({
+        id: c.id,
+        title: c.title,
+        category: c.category,
+        trainer: c.trainer,
+        location: c.location,
+        startDate: c.startDate,
+        endDate: c.endDate,
+        creditsOrHours: c.creditsOrHours,
+        targetAudience: c.targetAudience,
+        enrolledCount: (c.enrolledUsers || []).length,
+        completedCount: (c.completedUserIds || []).length,
+        enrolledUsers: (c.enrolledUsers || []).slice(0, 20),
+        status: c.status
+      }))
+    },
+    workTaskRows: workTaskRows.slice(0, 40).map(r => ({
+      id: r.id,
+      name: r.name,
+      workType: r.workType,
+      room: r.room,
+      machine: r.machine,
+      defaultTime: r.defaultTime
+    })),
+    discussions: {
+      channelsCount: channels.length,
+      messagesCount: allMessages.length,
+      urgentOrPinnedCount: pinnedOrUrgentMsgs.length,
+      channels: channels.slice(0, 20).map(ch => ({
+        id: ch.id,
+        name: ch.name,
+        type: ch.type,
+        description: ch.description,
+        memberCount: (ch.members || []).length
+      })),
+      recentMessages: combinedChatMsgs.map(m => ({
+        channelId: m.channelId,
+        channelName: m.channelName,
+        senderName: m.senderName,
+        senderRole: m.senderRole,
+        timestamp: m.timestamp,
+        isPinned: m.isPinned,
+        isUrgent: m.isUrgent,
+        content: (m.content || '').slice(0, 220)
+      }))
+    },
+    integrations: {
+      endpointsCount: integrationEndpoints.length,
+      connectedCount: integrationEndpoints.filter(e => e.status === 'Connected').length,
+      errorCount: integrationEndpoints.filter(e => e.status === 'Error').length,
+      endpoints: integrationEndpoints.map(e => ({
+        id: e.id,
+        systemName: e.systemName,
+        protocol: e.protocol,
+        endpointUrl: e.endpointUrl,
+        status: e.status,
+        lastSyncAt: e.lastSyncAt,
+        latencyMs: e.latencyMs,
+        totalRequestsToday: e.totalRequestsToday,
+        errorCountToday: e.errorCountToday
+      })),
+      recentPayloads: integrationPayloads.slice(0, 15).map(p => ({
+        system: p.system,
+        eventType: p.eventType,
+        direction: p.direction,
+        timestamp: p.timestamp,
+        status: p.status
+      }))
+    },
+    auditAndNotifications: {
+      recentNotificationsCount: notifications.length,
+      failedNotificationsCount: notifications.filter(n => n.status === 'Thất bại').length,
+      auditLogsCount: auditLogs.length,
+      recentNotifications: notifications.slice(0, 15).map(n => ({
+        recipient: n.recipient,
+        title: n.title,
+        channel: n.channel,
+        status: n.status,
+        sentAt: n.sentAt,
+        errorMessage: n.errorMessage
+      })),
+      recentAuditLogs: auditLogs.slice(0, 20).map(a => ({
+        timestamp: a.timestamp,
+        userName: a.userName,
+        action: a.action,
+        module: a.module,
+        details: (a.newData || a.oldData || '').slice(0, 160)
+      })),
+      scheduledAlertRules
     },
     assistantMemory: {
       webSearchEnabled: storageService.getSettings().aiWebSearchEnabled !== false,
@@ -1030,6 +1387,12 @@ export async function syncLiveContextToServer(force = false): Promise<boolean> {
       sh: liveContext.shifts.todayAndUpcoming.length,
       doc: liveContext.documents.totalCount,
       sy: liveContext.syncHistory.pendingDiscrepanciesCount,
+      tr: liveContext.training?.totalCount || 0,
+      ann: liveContext.meetings.recentAnnouncements.length,
+      disc: liveContext.discussions?.messagesCount || 0,
+      int: (liveContext.integrations?.endpoints || []).map(e => `${e.id}:${e.status}`).join(','),
+      usr: liveContext.users?.length || 0,
+      notif: liveContext.auditAndNotifications?.recentNotificationsCount || 0,
       mem: (liveContext.assistantMemory?.memories || []).map(m => m.id).join(','),
       web: liveContext.assistantMemory?.webSearchEnabled !== false,
       gs: `${settings.reportSheetYear || ''}:${settings.googleSheetUrl || ''}:${settings.reportGoogleSheetId || ''}:${Object.entries(settings.reportGoogleSheetsByYear || {}).map(([y, c]) => `${y}=${c?.sheetId || c?.url || ''}`).join(',')}`,
