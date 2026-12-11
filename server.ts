@@ -430,7 +430,7 @@ app.post("/api/telegram/webhook", async (req, res) => {
 // ==========================================
 app.post("/api/ai/assistant-chat", requireAppAuth, async (req, res) => {
   try {
-    const { question, history, liveContext, userName, learnedMemories, useWebSearch } = req.body || {};
+    const { question, history, liveContext, userId, userName, learnedMemories, useWebSearch } = req.body || {};
     if (!question || !String(question).trim()) {
       return res.status(400).json({ success: false, error: "Vui lòng nhập câu hỏi." });
     }
@@ -446,9 +446,12 @@ app.post("/api/ai/assistant-chat", requireAppAuth, async (req, res) => {
       telegramManager.updateLiveContext(liveContext);
     }
 
-    let resolvedActorUserId: string | undefined = effectiveContext?.currentUser?.id
-      ? String(effectiveContext.currentUser.id)
-      : undefined;
+    let resolvedActorUserId: string | undefined =
+      typeof userId === "string" && userId.trim()
+        ? userId.trim()
+        : effectiveContext?.currentUser?.id
+        ? String(effectiveContext.currentUser.id)
+        : undefined;
     let resolvedActorUserName: string = String(userName || effectiveContext?.currentUser?.name || "Cán bộ Khoa CLS");
     if (isPostgresConfigured()) {
       try {

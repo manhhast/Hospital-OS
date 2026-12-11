@@ -51,6 +51,7 @@ export const aiService = {
         liveContext,
         learnedMemories,
         useWebSearch,
+        userId: currentUser?.id,
         userName: currentUser?.name || 'Cán bộ Khoa CLS'
       })
     });

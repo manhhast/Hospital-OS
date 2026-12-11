@@ -572,13 +572,44 @@ function buildAttendanceIntelligence(params: {
     ),
     snapshot.settings.staffDisplayOrder
   );
-  // Ensure anyone who already has records/balances in this year is never hidden by excludedStaffIds
+  const usersArr: any[] = Array.isArray(usersList) ? usersList : [];
+  const userByIdMap = new Map<string, any>(
+    usersArr.filter((u) => u?.id).map((u) => [String(u.id), u])
+  );
+  const leaveByUserIdMap = new Map<string, ServerOfficialAttendanceSnapshot["leaveRequests"][number]>();
+  for (const lr of snapshot.leaveRequests) {
+    if (lr?.userId && !leaveByUserIdMap.has(lr.userId)) {
+      leaveByUserIdMap.set(lr.userId, lr);
+    }
+  }
+
+  // Ensure anyone who already has records/balances in this year is never hidden by excludedStaffIds or missing staff_profiles
   const finalStaffMap = new Map<string, StaffProfile>();
   for (const s of orderedStaff) finalStaffMap.set(s.userId, s);
   for (const s of baseStaffList) {
     if (s?.userId && !finalStaffMap.has(s.userId) && (recordUserIds.has(s.userId) || balanceUserIds.has(s.userId))) {
       finalStaffMap.set(s.userId, s);
     }
+  }
+  for (const uid of new Set([...recordUserIds, ...balanceUserIds])) {
+    if (!uid || finalStaffMap.has(uid)) continue;
+    const uMatch = userByIdMap.get(uid);
+    const lrMatch = leaveByUserIdMap.get(uid);
+    finalStaffMap.set(uid, {
+      userId: uid,
+      fullName: String(uMatch?.name || lrMatch?.userName || uid),
+      title: String(uMatch?.title || ""),
+      role: String(uMatch?.role || "Staff"),
+      departmentSection: String(uMatch?.department || lrMatch?.department || "Khoa CLS"),
+      room: String(lrMatch?.room || ""),
+      specialty: "",
+      experienceYears: 0,
+      degrees: [],
+      certificates: [],
+      totalShiftsThisMonth: 0,
+      leaveBalanceDays: 0,
+      currentStatus: "Đang làm việc",
+    });
   }
   const finalStaffList = Array.from(finalStaffMap.values());
 
@@ -1018,8 +1049,10 @@ function buildAttendanceIntelligence(params: {
   let matchedUserId: string | undefined = actorContext?.userId;
   let matchMethod = matchedUserId ? "authenticated_session" : "none";
 
-  const usersArr: any[] = Array.isArray(usersList) ? usersList : [];
-  if (!matchedUserId && (actorContext?.telegramSenderId || actorContext?.telegramChatId)) {
+  if (
+    !matchedUserId &&
+    (actorContext?.telegramSenderId || actorContext?.telegramChatId || actorContext?.telegramUsername)
+  ) {
     const senderIdStr = String(actorContext.telegramSenderId || "").trim();
     const chatIdStr = String(actorContext.telegramChatId || "").trim();
     const tgUsernameLower = String(actorContext.telegramUsername || "")
@@ -1028,7 +1061,7 @@ function buildAttendanceIntelligence(params: {
       .toLowerCase();
     const matchedUser = usersArr.find((u) => {
       if (!u || u.status === "Inactive") return false;
-      const uTgId = String(u.telegramChatId || "").trim();
+      const uTgId = String(u.telegramChatId || "").trim().replace(/^@/, "");
       if (uTgId && senderIdStr && uTgId === senderIdStr) return true;
       if (uTgId && chatIdStr && actorContext.chatType === "private" && uTgId === chatIdStr) return true;
       const uTgUsername = String(u.telegramUsername || "")
@@ -1036,6 +1069,7 @@ function buildAttendanceIntelligence(params: {
         .replace(/^@/, "")
         .toLowerCase();
       if (uTgUsername && tgUsernameLower && uTgUsername === tgUsernameLower) return true;
+      if (uTgId && tgUsernameLower && uTgId.toLowerCase() === tgUsernameLower) return true;
       return false;
     });
     if (matchedUser?.id) {
@@ -1048,6 +1082,20 @@ function buildAttendanceIntelligence(params: {
     ? employees.find((e) => e.userId === matchedUserId)
     : undefined;
 
+  if (!matchedEmployee && matchedUserId) {
+    const matchedUser = userByIdMap.get(matchedUserId);
+    const matchedUserNameNorm = normalizeText(String(matchedUser?.name || "")).replace(/\s+/g, " ").trim();
+    if (matchedUserNameNorm) {
+      const nameMatches = employees.filter(
+        (e) => normalizeText(e.fullName).replace(/\s+/g, " ").trim() === matchedUserNameNorm
+      );
+      if (nameMatches.length === 1) {
+        matchedEmployee = nameMatches[0];
+        matchedUserId = matchedEmployee.userId;
+      }
+    }
+  }
+
   if (!matchedEmployee && actorContext?.userName) {
     const actorNameNorm = normalizeText(actorContext.userName).replace(/\s+/g, " ").trim();
     const genericDefaults = new Set(["can bo cls", "can bo khoa cls", "admin", "administrator"]);
@@ -1059,6 +1107,35 @@ function buildAttendanceIntelligence(params: {
         matchedEmployee = exactMatches[0];
         matchedUserId = matchedEmployee.userId;
         matchMethod = "exact_display_name";
+      } else {
+        const userExactMatches = usersArr.filter(
+          (u) =>
+            u &&
+            u.status !== "Inactive" &&
+            normalizeText(String(u.name || "")).replace(/\s+/g, " ").trim() === actorNameNorm
+        );
+        if (userExactMatches.length === 1 && userExactMatches[0]?.id) {
+          const empByUser = employees.find((e) => e.userId === String(userExactMatches[0].id));
+          if (empByUser) {
+            matchedEmployee = empByUser;
+            matchedUserId = empByUser.userId;
+            matchMethod = "exact_user_name";
+          }
+        }
+      }
+
+      if (!matchedEmployee) {
+        const actorTokenKey = actorNameNorm.split(" ").filter(Boolean).sort().join(" ");
+        const tokenMatches = employees.filter((e) => {
+          const empNorm = normalizeText(e.fullName).replace(/\s+/g, " ").trim();
+          const empTokenKey = empNorm.split(" ").filter(Boolean).sort().join(" ");
+          return Boolean(empTokenKey && empTokenKey === actorTokenKey);
+        });
+        if (tokenMatches.length === 1) {
+          matchedEmployee = tokenMatches[0];
+          matchedUserId = matchedEmployee.userId;
+          matchMethod = "token_set_display_name";
+        }
       }
     }
   }
@@ -1134,6 +1211,7 @@ async function enrichLiveContextWithPostgres(
   }
 
   let hydratedUsers: any[] = Array.isArray(baseCtx.users) ? baseCtx.users : [];
+  let hydratedFullStaff: any[] = Array.isArray(baseCtx?.staff?.items) ? baseCtx.staff.items : [];
   let hydratedRawLeaves: any[] = Array.isArray(baseCtx?.staff?.leaveRequests)
     ? baseCtx.staff.leaveRequests
     : [];
@@ -1181,13 +1259,15 @@ async function enrichLiveContextWithPostgres(
     }
     }
 
-    // Hydrate buckets when liveContext is absent, leaves are missing, or users/staff need server resolution
+    // Hydrate buckets when liveContext is absent, leaves are missing, or users/staff need server resolution (including joinDate/statusHistory)
     const needsLeaveHydration =
       !liveContext ||
       !Array.isArray(baseCtx?.staff?.leaveRequests) ||
       baseCtx.staff.leaveRequests.length === 0;
     const needsUserOrStaffHydration =
-      (actorContext?.telegramSenderId || actorContext?.userId) && hydratedUsers.length === 0;
+      hydratedUsers.length === 0 ||
+      hydratedFullStaff.length === 0 ||
+      hydratedFullStaff.some((s: any) => s && s.joinDate === undefined);
 
     if (isPostgresConfigured() && (!liveContext || needsLeaveHydration || needsUserOrStaffHydration)) {
       const bucketNames = !liveContext
@@ -1220,9 +1300,13 @@ async function enrichLiveContextWithPostgres(
           }));
           baseCtx.users = hydratedUsers;
         }
-        const rawStaffList: any[] = Array.isArray(buckets.staff_profiles)
-          ? buckets.staff_profiles
-          : baseCtx?.staff?.items || [];
+        const rawStaffList: any[] =
+          Array.isArray(buckets.staff_profiles) && buckets.staff_profiles.length > 0
+            ? buckets.staff_profiles
+            : hydratedFullStaff;
+        if (Array.isArray(buckets.staff_profiles) && buckets.staff_profiles.length > 0) {
+          hydratedFullStaff = buckets.staff_profiles;
+        }
         const isStaffInactive = (s: any): boolean => {
           const st = normalizeText(String(s?.currentStatus || ""));
           return st.includes("nghi viec") || st.includes("nghi huu") || st.includes("chuyen cong tac");
@@ -1496,7 +1580,11 @@ async function enrichLiveContextWithPostgres(
       baseCtx.attendanceIntelligence = buildAttendanceIntelligence({
         year: activeYear,
         snapshot: officialSnap,
-        staffItems: Array.isArray(baseCtx?.staff?.items) ? baseCtx.staff.items : [],
+        staffItems: hydratedFullStaff.length > 0
+          ? hydratedFullStaff
+          : Array.isArray(baseCtx?.staff?.items)
+          ? baseCtx.staff.items
+          : [],
         usersList: hydratedUsers,
         rawLeaves: hydratedRawLeaves,
         actorContext,
@@ -2340,14 +2428,14 @@ function collectNormalizedLeaves(liveContext: any): NormalizedLeaveEntry[] {
 function detectQueryIntents(question: string, matchedDays: any[], serviceHistory: any) {
   const q = normalizeText(question);
   const asksAboutAttendance =
-    /\b(cham cong|bang cham cong|bang cong|so phep|phep nam|phep da dung|phep con lai|phep ton|quy phep|nghi thuc te|cong thuc te|ngay cong|tong hop cong|so du phep|ngay phep|khong nghi thuc te|doi chieu phep|doi chieu cham cong|khoa so cong|ky cong)\b/.test(
+    /\b(cham cong|bang cham cong|bang cong|so phep|phep nam|phep da dung|phep con lai|phep ton|quy phep|nghi thuc te|cong thuc te|ngay cong|tong hop cong|so du phep|ngay phep|khong nghi thuc te|doi chieu phep|doi chieu cham cong|khoa so cong|ky cong|thong ke phep|tra cuu phep)\b/.test(
       q
     ) ||
     (/\bphep\b/.test(q) &&
-      /\b(da dung|con lai|bao nhieu|may ngay|kiem tra|ra soat|tong hop|quy|duyet|con|ton)\b/.test(
+      /\b(da dung|da nghi|con lai|bao nhieu|may ngay|kiem tra|ra soat|tong hop|quy|duyet|con|ton|thuc te|chi tiet|cua toi|cua minh)\b/.test(
         q
       )) ||
-    /\b(da dung|con lai|tinh lai|kiem tra).*\bphep\b/.test(q);
+    /\b(da dung|da nghi|con lai|tinh lai|kiem tra).*\bphep\b/.test(q);
   const asksAboutLeave =
     /\b(dang ky nghi|lich nghi|xin nghi|nghi om|thai san|khong luong|don nghi|duyet nghi|ai nghi|nghi bu|nghi viec|vang mat)\b/.test(
       q
@@ -2421,9 +2509,13 @@ function buildSmartQueryAnalysis(
   const allDays: any[] = cr.recentRecordedDays || [];
   const qNormRaw = normalizeText(question);
   const isPureAttendanceOrLeaveQuery =
-    /\b(cham cong|bang cham cong|bang cong|so phep|phep nam|phep da dung|phep con lai|phep ton|quy phep|nghi phep|dang ky nghi|lich nghi|xin nghi|ai nghi|don nghi|ngay cong|khong nghi thuc te)\b/.test(
+    (/\b(cham cong|bang cham cong|bang cong|so phep|phep nam|phep da dung|phep con lai|phep ton|quy phep|ngay phep|so du phep|cong thuc te|nghi phep|dang ky nghi|lich nghi|xin nghi|ai nghi|don nghi|ngay cong|khong nghi thuc te)\b/.test(
       qNormRaw
-    ) &&
+    ) ||
+      (/\bphep\b/.test(qNormRaw) &&
+        /\b(da dung|da nghi|con lai|bao nhieu|may ngay|kiem tra|ra soat|tong hop|quy|cua toi|cua minh|chi tiet)\b/.test(
+          qNormRaw
+        ))) &&
     !/\b(so ca|so lieu|sieu am|noi soi|x quang|x-quang|dien tim|xet nghiem|msct|mri|bhyt|nhan dan|giao ban)\b/.test(
       qNormRaw
     );
@@ -2521,9 +2613,25 @@ function buildSmartQueryAnalysis(
     (l) => l.startDate <= todayIso && l.endDate >= todayIso && !normalizeText(l.status).includes("tu choi")
   );
 
-  // Match specific staff names mentioned in question
+  // Match specific staff names mentioned in question (search both staff.items and attendanceIntelligence.employees)
   const staffItems: any[] = Array.isArray(liveContext?.staff?.items) ? liveContext.staff.items : [];
-  const matchedStaff = staffItems.filter((s) => {
+  const staffSearchPool = new Map<string, any>();
+  for (const s of staffItems) {
+    const k = String(s?.userId || normalizeText(s?.fullName || ""));
+    if (k && !staffSearchPool.has(k)) staffSearchPool.set(k, s);
+  }
+  for (const ae of attEmployees) {
+    const k = String(ae?.userId || normalizeText(ae?.fullName || ""));
+    if (k && !staffSearchPool.has(k)) {
+      staffSearchPool.set(k, {
+        userId: ae.userId,
+        fullName: ae.fullName,
+        title: ae.title,
+        departmentSection: ae.unitLabel,
+      });
+    }
+  }
+  const matchedStaff = Array.from(staffSearchPool.values()).filter((s) => {
     const fullNorm = normalizeText(s?.fullName || "");
     if (!fullNorm || fullNorm.length < 4) return false;
     return qNorm.includes(fullNorm);
@@ -2654,6 +2762,11 @@ function formatLiveContextDigest(
       })()
     : undefined;
 
+  const isAttendanceFocused =
+    analysis.intents.asksAboutAttendance &&
+    !analysis.intents.asksAboutCases &&
+    !analysis.intents.includeOverview;
+
   return JSON.stringify(
     {
       currentDateIso: analysis.todayIso,
@@ -2666,76 +2779,93 @@ function formatLiveContextDigest(
         leaveStatsInWindow: analysis.leaveStatsInWindow,
         leavesInWindow: analysis.leavesInWindow,
         leavesToday: analysis.leavesToday,
-        shiftsInWindow: analysis.shiftsInWindow,
-        tasksInWindowOrOverdue: analysis.tasksRelevant,
-        meetingsInWindow: analysis.meetingsInWindow,
+        shiftsInWindow: isAttendanceFocused ? undefined : analysis.shiftsInWindow,
+        tasksInWindowOrOverdue: isAttendanceFocused ? undefined : analysis.tasksRelevant,
+        meetingsInWindow: isAttendanceFocused ? undefined : analysis.meetingsInWindow,
         matchedStaff: analysis.matchedStaff.length > 0 ? analysis.matchedStaff : undefined,
         matchedRequestedDays:
-          analysis.matchedRequestedDays.length > 0
+          !isAttendanceFocused && analysis.matchedRequestedDays.length > 0
             ? analysis.matchedRequestedDays.map((d) => compactDayForGeminiPrompt(d, true))
             : undefined,
-        matchedServiceHistory: analysis.matchedServiceHistory,
+        matchedServiceHistory: isAttendanceFocused ? undefined : analysis.matchedServiceHistory,
       },
       attendanceIntelligence: compactAttendanceIntel,
-      caseReports: {
-        activeYear: cr.activeYear,
-        knownYears: cr.knownYears,
-        yearlyTotals: cr.yearlyTotals,
-        monthlyTotals: cr.monthlyTotals,
-        latestRecordedDay: cr.latestRecordedDay
-          ? compactDayForGeminiPrompt(cr.latestRecordedDay, true)
-          : null,
-        previousRecordedDay: cr.previousRecordedDay
-          ? compactDayForGeminiPrompt(cr.previousRecordedDay, true)
-          : null,
-        recentRecordedDays: allDays
-          .slice(0, 25)
-          .map((d, idx) => compactDayForGeminiPrompt(d, idx < 7)),
-        topServicesActiveYear: (cr.topServicesActiveYear || []).slice(0, 15),
-        weekdayAverages: cr.weekdayAverages,
-      },
-      equipment: {
-        totalCount: eq.totalCount,
-        statusCounts: eq.statusCounts,
-        alertItems: eq.alertItems,
-        items: (eq.items || []).slice(0, 45),
-      },
-      rooms: {
-        departmentsCount: rm.departmentsCount,
-        departments: rm.departments,
-        roomsCount: rm.roomsCount,
-        items: (rm.items || []).slice(0, 45),
-      },
+      caseReports: isAttendanceFocused
+        ? {
+            activeYear: cr.activeYear,
+            latestRecordedDate: cr.latestRecordedDay?.dateLabel || null,
+          }
+        : {
+            activeYear: cr.activeYear,
+            knownYears: cr.knownYears,
+            yearlyTotals: cr.yearlyTotals,
+            monthlyTotals: cr.monthlyTotals,
+            latestRecordedDay: cr.latestRecordedDay
+              ? compactDayForGeminiPrompt(cr.latestRecordedDay, true)
+              : null,
+            previousRecordedDay: cr.previousRecordedDay
+              ? compactDayForGeminiPrompt(cr.previousRecordedDay, true)
+              : null,
+            recentRecordedDays: allDays
+              .slice(0, 25)
+              .map((d, idx) => compactDayForGeminiPrompt(d, idx < 7)),
+            topServicesActiveYear: (cr.topServicesActiveYear || []).slice(0, 15),
+            weekdayAverages: cr.weekdayAverages,
+          },
+      equipment: isAttendanceFocused
+        ? { totalCount: eq.totalCount }
+        : {
+            totalCount: eq.totalCount,
+            statusCounts: eq.statusCounts,
+            alertItems: eq.alertItems,
+            items: (eq.items || []).slice(0, 45),
+          },
+      rooms: isAttendanceFocused
+        ? { departmentsCount: rm.departmentsCount, roomsCount: rm.roomsCount }
+        : {
+            departmentsCount: rm.departmentsCount,
+            departments: rm.departments,
+            roomsCount: rm.roomsCount,
+            items: (rm.items || []).slice(0, 45),
+          },
       staff: {
         totalCount: st.totalCount,
         activeCount: st.activeCount,
         items: (st.items || []).slice(0, 80),
         leaveRequests: analysis.allRecentLeaves,
         pendingLeaveRequests: st.pendingLeaveRequests,
-        expiringCertificates: st.expiringCertificates,
+        expiringCertificates: isAttendanceFocused ? undefined : st.expiringCertificates,
       },
-      shifts: {
-        pendingSwapCount: sh.pendingSwapCount,
-        todayAndUpcoming: (sh.todayAndUpcoming || []).slice(0, 60),
-      },
-      tasks: {
-        totalCount: tk.totalCount,
-        byStatus: tk.byStatus,
-        overdueCount: tk.overdueCount,
-        activeItems: (tk.activeItems || []).slice(0, 40),
-      },
-      meetingsAndAnnouncements: {
-        items: (mt.items || []).slice(0, 12),
-        weeklyPlans: (mt.weeklyPlans || []).slice(0, 12),
-        recentAnnouncements: (mt.recentAnnouncements || []).slice(0, 8),
-      },
-      documentsAndSOPs: {
-        totalCount: doc.totalCount,
-        expiredCount: doc.expiredCount,
-        items: (doc.items || []).slice(0, 35),
-      },
+      shifts: isAttendanceFocused
+        ? undefined
+        : {
+            pendingSwapCount: sh.pendingSwapCount,
+            todayAndUpcoming: (sh.todayAndUpcoming || []).slice(0, 60),
+          },
+      tasks: isAttendanceFocused
+        ? undefined
+        : {
+            totalCount: tk.totalCount,
+            byStatus: tk.byStatus,
+            overdueCount: tk.overdueCount,
+            activeItems: (tk.activeItems || []).slice(0, 40),
+          },
+      meetingsAndAnnouncements: isAttendanceFocused
+        ? undefined
+        : {
+            items: (mt.items || []).slice(0, 12),
+            weeklyPlans: (mt.weeklyPlans || []).slice(0, 12),
+            recentAnnouncements: (mt.recentAnnouncements || []).slice(0, 8),
+          },
+      documentsAndSOPs: isAttendanceFocused
+        ? undefined
+        : {
+            totalCount: doc.totalCount,
+            expiredCount: doc.expiredCount,
+            items: (doc.items || []).slice(0, 35),
+          },
       weeklyRoster: liveContext.weeklyRoster || undefined,
-      syncHistory: sy,
+      syncHistory: isAttendanceFocused ? undefined : sy,
     },
     null,
     0
@@ -3873,7 +4003,7 @@ export async function askHospitalAssistant(params: {
       : liveContext?.assistantMemory?.webSearchEnabled !== false;
 
   const isPureInternalPattern = (textNorm: string) =>
-    /(so ca|so lieu|sieu am|noi soi|x quang|x-quang|dien tim|xet nghiem|sinh hoa|huyet hoc|nuoc tieu|dong mau|vi sinh|msct|mri|thiet bi|may moc|hieu chuan|kiem chuan|bao tri|kiem xa|atbx|lich truc|ai truc|ca truc|doi ca|dang ky nghi|lich nghi|xin nghi|nghi phep|nghi om|thai san|khong luong|don nghi|cham cong|bang cham cong|bang cong|so phep|phep nam|phep da dung|phep con lai|phep ton|quy phep|ngay cong|nghi thuc te|nhan su|nhan vien|chung chi|cong viec|qua han|tre han|cuoc hop|lich hop|ke hoach tuan|dong bo|google sheet|giao ban|tai lieu|ho so)/.test(
+    /(so ca|so lieu|sieu am|noi soi|x quang|x-quang|dien tim|xet nghiem|sinh hoa|huyet hoc|nuoc tieu|dong mau|vi sinh|msct|mri|thiet bi|may moc|hieu chuan|kiem chuan|bao tri|kiem xa|atbx|lich truc|ai truc|ca truc|doi ca|dang ky nghi|lich nghi|xin nghi|nghi phep|nghi om|thai san|khong luong|don nghi|cham cong|bang cham cong|bang cong|so phep|phep nam|phep da dung|phep con lai|phep ton|quy phep|ngay phep|so du phep|chi tiet phep|cong thuc te|da nghi phep|ngay cong|nghi thuc te|nhan su|nhan vien|chung chi|cong viec|qua han|tre han|cuoc hop|lich hop|ke hoach tuan|dong bo|google sheet|giao ban|tai lieu|ho so)/.test(
       textNorm
     ) &&
     !/(internet|google|bo y te|who|khuyen cao|huong dan moi|tin tuc|thoi tiet|gia |luat |thong tu|nghi dinh|quy chuan quoc gia|nghien cuu|y van|tai sao benh|dieu tri)/.test(

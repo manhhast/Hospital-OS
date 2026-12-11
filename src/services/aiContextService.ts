@@ -72,6 +72,7 @@ export interface LiveHospitalContextSnapshot {
   generatedAt: string;
   currentDateIso: string;
   currentUser: {
+    id?: string;
     name: string;
     role: string;
     title?: string;
@@ -166,7 +167,13 @@ export interface LiveHospitalContextSnapshot {
       room?: string;
       specialty: string;
       phone?: string;
+      joinDate?: string;
       currentStatus?: string;
+      statusHistory?: Array<{
+        status: string;
+        startDate: string;
+        endDate?: string;
+      }>;
     }>;
     leaveRequests?: Array<{
       id: string;
@@ -751,6 +758,7 @@ export function buildLiveHospitalContext(): LiveHospitalContextSnapshot {
     generatedAt: new Date().toISOString(),
     currentDateIso: todayIso,
     currentUser: {
+      id: currentUser.id,
       name: currentUser.name,
       role: currentUser.role,
       title: currentUser.title,
@@ -806,7 +814,7 @@ export function buildLiveHospitalContext(): LiveHospitalContextSnapshot {
     staff: {
       totalCount: staffProfiles.length,
       activeCount: activeStaffProfiles.length,
-      items: staffProfiles.slice(0, 100).map(s => ({
+      items: staffProfiles.slice(0, 120).map(s => ({
         userId: s.userId,
         fullName: s.fullName,
         title: s.title,
@@ -814,7 +822,15 @@ export function buildLiveHospitalContext(): LiveHospitalContextSnapshot {
         room: s.room,
         specialty: s.specialty,
         phone: s.phone,
-        currentStatus: s.currentStatus
+        joinDate: s.joinDate,
+        currentStatus: s.currentStatus,
+        statusHistory: Array.isArray(s.statusHistory)
+          ? s.statusHistory.map(h => ({
+              status: h.status,
+              startDate: h.startDate,
+              endDate: h.endDate,
+            }))
+          : undefined
       })),
       leaveRequests: leaveRequests.slice(0, 150).map(l => {
         const matchedProfile =
