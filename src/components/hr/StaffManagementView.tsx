@@ -360,6 +360,7 @@ export const StaffManagementView: React.FC = () => {
     degrees: [] as string[],
     joinDate: formatDateVN(new Date()),
     experienceYears: 3,
+    occupationalLeaveDays: 0,
     currentStatus: 'Đang làm việc' as EmploymentStatus,
     statusStartDate: getTodayISODateVN(),
     statusEndDate: '',
@@ -1116,6 +1117,7 @@ export const StaffManagementView: React.FC = () => {
       degrees: [],
       joinDate: formatDateVN(new Date()),
       experienceYears: 3,
+      occupationalLeaveDays: 0,
       currentStatus: 'Đang làm việc',
       statusStartDate: getTodayISODateVN(),
       statusEndDate: '',
@@ -1580,12 +1582,23 @@ export const StaffManagementView: React.FC = () => {
       educationLevel: newStaffForm.educationLevel || undefined,
       experienceYears: normalizedJoinDate ? calculateYearsOfService(normalizedJoinDate, newStaffForm.experienceYears) : newStaffForm.experienceYears,
       joinDate: normalizedJoinDate,
+      occupationalLeaveDays: Math.max(0, Number(newStaffForm.occupationalLeaveDays) || 0),
       degrees: normalizedNewDegrees.length > 0
         ? normalizedNewDegrees
         : [newStaffForm.title.includes('Bác sĩ') ? 'Bác sĩ Đa khoa' : 'Cử nhân Kỹ thuật Y học'],
       certificates: certs,
       totalShiftsThisMonth: 0,
-      leaveBalanceDays: 12,
+      leaveBalanceDays:
+        12 +
+        Math.max(0, Number(newStaffForm.occupationalLeaveDays) || 0) +
+        Math.floor(
+          Math.max(
+            0,
+            normalizedJoinDate
+              ? calculateYearsOfService(normalizedJoinDate, newStaffForm.experienceYears)
+              : newStaffForm.experienceYears
+          ) / 5
+        ),
       currentStatus: newStaffForm.currentStatus,
       statusHistory: [initialHistory]
     };
@@ -1682,6 +1695,7 @@ export const StaffManagementView: React.FC = () => {
       role: safeRole,
       degrees: cleanedDegrees,
       joinDate: normalizeFlexibleDateVN(editingStaff.joinDate),
+      occupationalLeaveDays: Math.max(0, Number(editingStaff.occupationalLeaveDays) || 0),
       statusHistory: nextStatusHistory
     };
     storageService.saveStaffProfile(staffToSave);
@@ -3772,6 +3786,49 @@ export const StaffManagementView: React.FC = () => {
                     </div>
                   </div>
                 </div>
+
+                {/* Phép cộng thêm do đặc điểm nghề nghiệp & định mức dự kiến */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 pt-2">
+                  <div>
+                    <div className="h-5 flex items-center justify-between mb-1">
+                      <label className="font-semibold text-slate-700 dark:text-slate-300">
+                        Phép Cộng Đặc Điểm Nghề Nghiệp:
+                      </label>
+                      <span className="text-[10px] text-slate-400 dark:text-slate-500">VD: +2, +4 ngày</span>
+                    </div>
+                    <div className="relative">
+                      <input
+                        type="number"
+                        min={0}
+                        step={0.5}
+                        value={editingStaff.occupationalLeaveDays ?? 0}
+                        onChange={e =>
+                          setEditingStaff({
+                            ...editingStaff,
+                            occupationalLeaveDays: Math.max(0, Number(e.target.value) || 0)
+                          })
+                        }
+                        className="w-full h-10 pl-3 pr-12 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl outline-none focus:ring-2 focus:ring-indigo-500 font-bold text-slate-900 dark:text-white shadow-2xs"
+                      />
+                      <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-xs font-semibold text-slate-400 dark:text-slate-500 pointer-events-none">
+                        ngày
+                      </span>
+                    </div>
+                  </div>
+                  <div className="flex flex-col justify-end">
+                    <div className="h-10 px-3 rounded-xl bg-sky-50 dark:bg-sky-950/35 border border-sky-200 dark:border-sky-800/70 flex items-center justify-between text-xs">
+                      <span className="text-slate-600 dark:text-slate-300">
+                        Định mức (12 + NN + TN):
+                      </span>
+                      <strong className="text-[#155A9C] dark:text-sky-300 tabular-nums">
+                        {12 +
+                          Math.max(0, Number(editingStaff.occupationalLeaveDays) || 0) +
+                          Math.floor(Math.max(0, Number(editingStaff.experienceYears) || 0) / 5)}{' '}
+                        ngày/năm
+                      </strong>
+                    </div>
+                  </div>
+                </div>
               </div>
 
               {/* SECTION 4: Phân quyền & Trạng thái hoạt động (Cân đối 50/50) */}
@@ -4733,7 +4790,7 @@ export const StaffManagementView: React.FC = () => {
                         {selectedDetailStaff.experienceYears} năm
                       </p>
                       <span className="text-[10px] text-slate-500">
-                        Từ {selectedDetailStaff.joinDate ? formatDateVN(selectedDetailStaff.joinDate) : '---'}
+                        Từ {selectedDetailStaff.joinDate ? formatDateVN(selectedDetailStaff.joinDate) : '---'} · +{Math.floor(Math.max(0, Number(selectedDetailStaff.experienceYears) || 0) / 5)} phép
                       </span>
                     </div>
 
@@ -4746,11 +4803,16 @@ export const StaffManagementView: React.FC = () => {
                     </div>
 
                     <div className="bg-slate-50 dark:bg-slate-800/60 p-3 rounded-2xl border border-slate-200/80 dark:border-slate-700/80">
-                      <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">Phép năm còn</span>
+                      <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">Phép năm (Gốc + ĐT + TN)</span>
                       <p className="text-base font-extrabold text-emerald-600 dark:text-emerald-400 mt-0.5">
-                        {selectedDetailStaff.leaveBalanceDays} ngày
+                        {12 +
+                          Math.max(0, Number(selectedDetailStaff.occupationalLeaveDays) || 0) +
+                          Math.floor(Math.max(0, Number(selectedDetailStaff.experienceYears) || 0) / 5)}{' '}
+                        ngày/năm
                       </p>
-                      <span className="text-[10px] text-slate-500">Chưa sử dụng</span>
+                      <span className="text-[10px] text-slate-500">
+                        Gốc 12 + NN {Number(selectedDetailStaff.occupationalLeaveDays) || 0} + TN {Math.floor(Math.max(0, Number(selectedDetailStaff.experienceYears) || 0) / 5)}
+                      </span>
                     </div>
 
                     <div className="bg-slate-50 dark:bg-slate-800/60 p-3 rounded-2xl border border-slate-200/80 dark:border-slate-700/80">
@@ -6555,6 +6617,27 @@ export const StaffManagementView: React.FC = () => {
                     value={newStaffForm.certCode}
                     onChange={e => setNewStaffForm({ ...newStaffForm, certCode: e.target.value })}
                     className="w-full p-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl outline-none focus:ring-2 focus:ring-indigo-500 font-mono text-slate-800 dark:text-white"
+                  />
+                </div>
+
+                {/* Phép cộng đặc điểm nghề nghiệp */}
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Phép Cộng Đặc Điểm Nghề Nghiệp (ngày/năm)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    step={0.5}
+                    placeholder="VD: 0, 2, 4"
+                    value={newStaffForm.occupationalLeaveDays}
+                    onChange={e =>
+                      setNewStaffForm({
+                        ...newStaffForm,
+                        occupationalLeaveDays: Math.max(0, Number(e.target.value) || 0)
+                      })
+                    }
+                    className="w-full p-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl outline-none focus:ring-2 focus:ring-indigo-500 font-bold text-slate-800 dark:text-white"
                   />
                 </div>
               </div>

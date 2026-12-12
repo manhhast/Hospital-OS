@@ -346,7 +346,9 @@ export interface LeaveBalanceExcelRow {
   year: number;
   openingBalance: number;
   annualEntitlement: number;
+  occupationalBonus: number;
   seniorityBonus: number;
+  seniorityMode: 'auto' | 'manual';
   approvedAdjustments: number;
   eligibleCarryOver: number;
   note?: string;
@@ -436,9 +438,30 @@ export async function parseAnnualLeaveBalancesExcelFile(params: {
       pick(rawRow, ['con phep dau ky', 'dau ky', 'opening', 'so du dau ky']) ?? 0
     );
     const annualEntitlement = Number(
-      pick(rawRow, ['phep nam tieu chuan', 'tieu chuan', 'duoc huong', 'entitlement']) ?? 12
+      pick(rawRow, ['phep goc', 'phep nam tieu chuan', 'tieu chuan', 'duoc huong', 'entitlement']) ?? 12
     );
-    const seniorityBonus = Number(pick(rawRow, ['tham nien', 'seniority']) ?? 0);
+    const rawOcc = pick(rawRow, [
+      'dac diem nghe nghiep',
+      'dac thu nghe nghiep',
+      'nghe nghiep',
+      'occupational',
+    ]);
+    const occupationalBonus =
+      rawOcc !== undefined && rawOcc !== ''
+        ? Math.max(0, Number(rawOcc))
+        : Math.max(0, Number(match.staff.occupationalLeaveDays) || 0);
+    const rawSeniority = pick(rawRow, ['phep tham nien', 'tham nien', 'seniority']);
+    const rawSeniorityStr = String(rawSeniority ?? '').trim().toLowerCase();
+    const isAutoSeniorityCell =
+      rawSeniority === undefined ||
+      rawSeniorityStr === '' ||
+      rawSeniorityStr.includes('tu dong') ||
+      rawSeniorityStr.includes('tự động') ||
+      rawSeniorityStr === 'auto';
+    const seniorityBonus = isAutoSeniorityCell
+      ? Math.floor(Math.max(0, Number(match.staff.experienceYears) || 0) / 5)
+      : Number(rawSeniority);
+    const seniorityMode: 'auto' | 'manual' = isAutoSeniorityCell ? 'auto' : 'manual';
     const approvedAdjustments = Number(pick(rawRow, ['dieu chinh', 'adjustments']) ?? 0);
     const eligibleCarryOver = Number(
       pick(rawRow, ['chuyen sang', 'ket chuyen', 'carry']) ?? 0
@@ -446,7 +469,7 @@ export async function parseAnnualLeaveBalancesExcelFile(params: {
     const note = String(pick(rawRow, ['ghi chu', 'note']) || '').trim();
 
     if (
-      [openingBalance, annualEntitlement, seniorityBonus, approvedAdjustments, eligibleCarryOver].some(
+      [openingBalance, annualEntitlement, occupationalBonus, seniorityBonus, approvedAdjustments, eligibleCarryOver].some(
         (n) => !Number.isFinite(n)
       )
     ) {
@@ -466,7 +489,9 @@ export async function parseAnnualLeaveBalancesExcelFile(params: {
       year: yearVal,
       openingBalance,
       annualEntitlement,
+      occupationalBonus,
       seniorityBonus,
+      seniorityMode,
       approvedAdjustments,
       eligibleCarryOver,
       note: note || undefined,
@@ -518,8 +543,10 @@ export async function downloadLeaveBalanceTemplate(params: {
     'Khoa/phòng': s.room || s.departmentSection,
     'Năm': params.year,
     'Còn phép đầu kỳ': 0,
-    'Phép năm tiêu chuẩn': 12,
-    'Phép thâm niên': 0,
+    'Phép gốc': 12,
+    'Đặc điểm nghề nghiệp': Number(s.occupationalLeaveDays) || 0,
+    'Số năm công tác': Number(s.experienceYears) || 0,
+    'Phép thâm niên': 'Tự động',
     'Điều chỉnh': 0,
     'Chuyển từ năm trước': 0,
     'Ghi chú': '',
@@ -1260,7 +1287,9 @@ export function buildAnnualLeaveSummaryHospitalSheet(params: {
     'Họ và tên',
     'Phòng',
     'Đầu kỳ',
-    'Tiêu chuẩn',
+    'Phép gốc',
+    'Nghề nghiệp',
+    'Năm CT',
     'Thâm niên',
     'Điều chỉnh',
     'Chuyển năm trước',
@@ -1272,7 +1301,7 @@ export function buildAnnualLeaveSummaryHospitalSheet(params: {
     'Chờ duyệt',
     'Còn lại',
   ];
-  const TOTAL_COLS = headers.length; // 26 columns
+  const TOTAL_COLS = headers.length; // 28 columns
   const [hospitalLine1, hospitalLine2] = splitHospitalNameLines(params.hospitalName);
   const deptTitle = (params.departmentTitle || 'KHOA: CẬN LÂM SÀNG').trim();
   const leftCols = 4;
@@ -1284,7 +1313,9 @@ export function buildAnnualLeaveSummaryHospitalSheet(params: {
     { width: 22 }, // Họ và tên
     { width: 12 }, // Phòng
     { width: 8 }, // Đầu kỳ
-    { width: 9 }, // Tiêu chuẩn
+    { width: 8.5 }, // Phép gốc
+    { width: 9.5 }, // Nghề nghiệp
+    { width: 7.5 }, // Năm CT
     { width: 8.5 }, // Thâm niên
     { width: 8.5 }, // Điều chỉnh
     { width: 10 }, // Chuyển năm trước
@@ -1382,9 +1413,9 @@ export function buildAnnualLeaveSummaryHospitalSheet(params: {
       alignVertical: 'center' as const,
       wrap: true,
       backgroundColor:
-        colIdx === 8 || colIdx === 25
+        colIdx === 10 || colIdx === 27
           ? FILL_REPORT_HEADER
-          : colIdx === 23
+          : colIdx === 25
             ? FILL_SUMMARY_LIGHT_PEACH
             : FILL_SUMMARY_PEACH,
       height: colIdx === 0 ? 28 : undefined,
@@ -1397,6 +1428,8 @@ export function buildAnnualLeaveSummaryHospitalSheet(params: {
     const numCells = [
       roundToOneDecimal(sum?.openingBalance),
       roundToOneDecimal(sum?.annualEntitlement),
+      roundToOneDecimal(sum?.occupationalBonus),
+      Math.round(Number(sum?.serviceYears) || 0),
       roundToOneDecimal(sum?.seniorityBonus),
       roundToOneDecimal(sum?.approvedAdjustments),
       roundToOneDecimal(sum?.eligibleCarryOver),
@@ -1444,7 +1477,7 @@ export function buildAnnualLeaveSummaryHospitalSheet(params: {
       },
       ...numCells.map((val, offset) => {
         const colIdx = offset + 3;
-        const isHighlight = colIdx === 8 || colIdx === 23 || colIdx === 25;
+        const isHighlight = colIdx === 10 || colIdx === 25 || colIdx === 27;
         return {
           value: val,
           type: Number,
@@ -1455,9 +1488,9 @@ export function buildAnnualLeaveSummaryHospitalSheet(params: {
           align: 'center' as const,
           alignVertical: 'center' as const,
           backgroundColor:
-            colIdx === 8 || colIdx === 25
+            colIdx === 10 || colIdx === 27
               ? '#EEF4FB'
-              : colIdx === 23
+              : colIdx === 25
                 ? FILL_SUMMARY_LIGHT_PEACH
                 : FILL_WHITE,
           ...BORDER_ALL,

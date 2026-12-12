@@ -219,6 +219,8 @@ async function ensureAttendancePgSchema(pool: Pool): Promise<void> {
           updated_by_name TEXT,
           updated_at_ms BIGINT NOT NULL DEFAULT 0
         );
+        ALTER TABLE his_annual_leave_balances ADD COLUMN IF NOT EXISTS occupational_bonus NUMERIC(6,2);
+        ALTER TABLE his_annual_leave_balances ADD COLUMN IF NOT EXISTS seniority_mode TEXT NOT NULL DEFAULT 'auto';
         CREATE INDEX IF NOT EXISTS idx_his_leave_bal_year ON his_annual_leave_balances (year);
       `);
       await pool.query(`
@@ -412,7 +414,12 @@ function mapPgBalanceRow(r: Record<string, any>): AnnualLeaveBalanceRecord {
     userId: String(r.user_id),
     openingBalance: Number(r.opening_balance) || 0,
     annualEntitlement: Number(r.annual_entitlement) || 0,
+    occupationalBonus:
+      r.occupational_bonus !== null && r.occupational_bonus !== undefined
+        ? Number(r.occupational_bonus) || 0
+        : undefined,
     seniorityBonus: Number(r.seniority_bonus) || 0,
+    seniorityMode: r.seniority_mode === "manual" ? "manual" : "auto",
     approvedAdjustments: Number(r.approved_adjustments) || 0,
     eligibleCarryOver: Number(r.eligible_carry_over) || 0,
     manualMonthlyOverride: r.manual_monthly_override || undefined,
@@ -1827,13 +1834,19 @@ export function registerAttendanceRoutes(app: Express): void {
         .map((it: any) => {
           const year = Number(it.year);
           const userId = String(it.userId).trim();
+          const hasOcc =
+            it.occupationalBonus !== undefined &&
+            it.occupationalBonus !== null &&
+            it.occupationalBonus !== "";
           return {
             id: `${year}:${userId}`,
             year,
             userId,
             openingBalance: Number(it.openingBalance) || 0,
             annualEntitlement: Number(it.annualEntitlement) || 0,
+            occupationalBonus: hasOcc ? Number(it.occupationalBonus) || 0 : undefined,
             seniorityBonus: Number(it.seniorityBonus) || 0,
+            seniorityMode: it.seniorityMode === "manual" ? "manual" : "auto",
             approvedAdjustments: Number(it.approvedAdjustments) || 0,
             eligibleCarryOver: Number(it.eligibleCarryOver) || 0,
             manualMonthlyOverride: it.manualMonthlyOverride || undefined,
@@ -1869,7 +1882,7 @@ export function registerAttendanceRoutes(app: Express): void {
               actionType: importSummary ? "BALANCE_IMPORT" : "BALANCE_UPDATE",
               year: rec.year,
               targetUserId: rec.userId,
-              newValue: `Đầu kỳ=${rec.openingBalance}, Tiêu chuẩn=${rec.annualEntitlement}, ĐC=${rec.approvedAdjustments}`,
+              newValue: `Đầu kỳ=${rec.openingBalance}, Gốc=${rec.annualEntitlement}, Nghề nghiệp=${rec.occupationalBonus ?? "theo HS"}, Thâm niên=${rec.seniorityMode === "manual" ? rec.seniorityBonus : "tự động"}, ĐC=${rec.approvedAdjustments}`,
               importSource: importSummary?.fileName,
             });
           }
@@ -1908,14 +1921,16 @@ export function registerAttendanceRoutes(app: Express): void {
           const nextVer = (Number(prevRes.rows[0]?.version) || 0) + 1;
           await client.query(
             `INSERT INTO his_annual_leave_balances (
-              id, year, user_id, opening_balance, annual_entitlement, seniority_bonus,
-              approved_adjustments, eligible_carry_over, manual_monthly_override, note,
-              version, updated_by_id, updated_by_name, updated_at_ms
-            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11,$12,$13,$14)
+              id, year, user_id, opening_balance, annual_entitlement, occupational_bonus,
+              seniority_bonus, seniority_mode, approved_adjustments, eligible_carry_over,
+              manual_monthly_override, note, version, updated_by_id, updated_by_name, updated_at_ms
+            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14,$15,$16)
             ON CONFLICT (id) DO UPDATE SET
               opening_balance = EXCLUDED.opening_balance,
               annual_entitlement = EXCLUDED.annual_entitlement,
+              occupational_bonus = EXCLUDED.occupational_bonus,
               seniority_bonus = EXCLUDED.seniority_bonus,
+              seniority_mode = EXCLUDED.seniority_mode,
               approved_adjustments = EXCLUDED.approved_adjustments,
               eligible_carry_over = EXCLUDED.eligible_carry_over,
               manual_monthly_override = EXCLUDED.manual_monthly_override,
@@ -1930,7 +1945,9 @@ export function registerAttendanceRoutes(app: Express): void {
               rec.userId,
               rec.openingBalance,
               rec.annualEntitlement,
+              rec.occupationalBonus !== undefined ? rec.occupationalBonus : null,
               rec.seniorityBonus,
+              rec.seniorityMode === "manual" ? "manual" : "auto",
               rec.approvedAdjustments,
               rec.eligibleCarryOver,
               rec.manualMonthlyOverride ? JSON.stringify(rec.manualMonthlyOverride) : null,
@@ -1951,7 +1968,7 @@ export function registerAttendanceRoutes(app: Express): void {
             actionType: importSummary ? "BALANCE_IMPORT" : "BALANCE_UPDATE",
             year: rec.year,
             targetUserId: rec.userId,
-            newValue: `Đầu kỳ=${rec.openingBalance}, Tiêu chuẩn=${rec.annualEntitlement}, ĐC=${rec.approvedAdjustments}`,
+            newValue: `Đầu kỳ=${rec.openingBalance}, Gốc=${rec.annualEntitlement}, Nghề nghiệp=${rec.occupationalBonus ?? "theo HS"}, Thâm niên=${rec.seniorityMode === "manual" ? rec.seniorityBonus : "tự động"}, ĐC=${rec.approvedAdjustments}`,
             importSource: importSummary?.fileName,
           });
         }

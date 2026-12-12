@@ -180,3 +180,94 @@ test('detectLeaveDateOverlaps catches duplicate and overlapping morning/afternoo
   });
   assert.equal(conflictFull.overlappingDates.length, 1);
 });
+
+test('Annual leave entitlement adds base 12 + occupational bonus + 5-year seniority from experienceYears', () => {
+  const rulesMap = buildSymbolLookupMap(DEFAULT_ATTENDANCE_SYMBOLS);
+  const staffWithOccupation: StaffProfile = {
+    ...mockStaff,
+    userId: 'NV-02',
+    experienceYears: 12,
+    occupationalLeaveDays: 2,
+    joinDate: '15/06/2020', // experienceYears = 12 takes precedence over joinDate at current hospital
+  };
+
+  const summary = calculateEmployeeAnnualLeaveSummary({
+    staff: staffWithOccupation,
+    year: 2026,
+    balanceRecord: null,
+    yearAttendanceCells: [],
+    leaveRequests: [],
+    allRulesMap: rulesMap,
+    settings: DEFAULT_ATTENDANCE_SETTINGS,
+  });
+
+  // 12 (base) + 2 (occupational) + Math.floor(12 / 5) = 16
+  assert.equal(summary.annualEntitlement, 12);
+  assert.equal(summary.occupationalBonus, 2);
+  assert.equal(summary.serviceYears, 12);
+  assert.equal(summary.seniorityBonus, 2);
+  assert.equal(summary.totalAvailable, 16);
+  assert.equal(summary.remainingLeave, 16);
+});
+
+test('Legacy balance record with seniorityBonus=0 auto-computes seniority while explicit manual mode overrides', () => {
+  const rulesMap = buildSymbolLookupMap(DEFAULT_ATTENDANCE_SYMBOLS);
+  const staffTenYears: StaffProfile = {
+    ...mockStaff,
+    userId: 'NV-03',
+    experienceYears: 0,
+    joinDate: '15/01/2016', // DD/MM/YYYY format -> 10 years in 2026
+    occupationalLeaveDays: 1,
+  };
+
+  const legacyRecord: AnnualLeaveBalanceRecord = {
+    id: '2026:NV-03',
+    year: 2026,
+    userId: 'NV-03',
+    openingBalance: 0,
+    annualEntitlement: 12,
+    seniorityBonus: 0, // legacy default in DB before auto/manual split
+    approvedAdjustments: 0,
+    eligibleCarryOver: 0,
+    version: 1,
+    updatedAtMs: 1,
+  };
+
+  const autoSummary = calculateEmployeeAnnualLeaveSummary({
+    staff: staffTenYears,
+    year: 2026,
+    balanceRecord: legacyRecord,
+    yearAttendanceCells: [],
+    leaveRequests: [],
+    allRulesMap: rulesMap,
+    settings: DEFAULT_ATTENDANCE_SETTINGS,
+  });
+
+  assert.equal(autoSummary.serviceYears, 10);
+  assert.equal(autoSummary.seniorityBonus, 2);
+  assert.equal(autoSummary.occupationalBonus, 1);
+  assert.equal(autoSummary.totalAvailable, 15);
+
+  const manualRecord: AnnualLeaveBalanceRecord = {
+    ...legacyRecord,
+    occupationalBonus: 3,
+    seniorityMode: 'manual',
+    seniorityBonus: 1,
+  };
+
+  const manualSummary = calculateEmployeeAnnualLeaveSummary({
+    staff: staffTenYears,
+    year: 2026,
+    balanceRecord: manualRecord,
+    yearAttendanceCells: [],
+    leaveRequests: [],
+    allRulesMap: rulesMap,
+    settings: DEFAULT_ATTENDANCE_SETTINGS,
+  });
+
+  assert.equal(manualSummary.occupationalBonus, 3);
+  assert.equal(manualSummary.seniorityBonus, 1);
+  assert.equal(manualSummary.isSeniorityManual, true);
+  assert.equal(manualSummary.totalAvailable, 16);
+});
+

@@ -404,7 +404,7 @@ export const AttendanceSettingsTab: React.FC<AttendanceSettingsTabProps> = ({
             </h4>
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
               <div>
-                <label className="block font-semibold mb-1">Phép năm tiêu chuẩn (ngày)</label>
+                <label className="block font-semibold mb-1">Số phép gốc tiêu chuẩn (ngày/năm)</label>
                 <input
                   type="number"
                   disabled={!canConfigure}
@@ -422,7 +422,7 @@ export const AttendanceSettingsTab: React.FC<AttendanceSettingsTabProps> = ({
                 />
               </div>
               <div>
-                <label className="block font-semibold mb-1">Số năm / +1 ngày thâm niên</label>
+                <label className="block font-semibold mb-1">Số năm công tác / +1 ngày thâm niên</label>
                 <input
                   type="number"
                   min="1"
@@ -480,9 +480,14 @@ export const AttendanceSettingsTab: React.FC<AttendanceSettingsTabProps> = ({
               </div>
             </div>
 
+            <div className="mt-3 p-3 rounded-lg bg-[#F4F7FB] dark:bg-slate-900/60 border border-[#DFE7F0] dark:border-slate-700 text-[11px] text-[#263445] dark:text-slate-300">
+              <strong>Công thức tính quỹ phép năm:</strong>{' '}
+              Số phép gốc ({form.leavePolicy.defaultAnnualEntitlement || 12} ngày) + Cộng đặc điểm nghề nghiệp (thiết lập trên hồ sơ nhân sự / quỹ phép) + Thâm niên (cứ {form.leavePolicy.seniorityYearsPerExtraDay || 5} năm công tác tăng 1 phép).
+            </div>
+
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 mt-3">
               {[
-                ['seniorityEnabled', 'Tính cộng phép thâm niên'],
+                ['seniorityEnabled', 'Tính cộng phép thâm niên theo số năm công tác'],
                 ['allowCarryOver', 'Cho phép kết chuyển phép dư từ năm trước'],
                 ['allowHalfDayLeave', 'Cho phép đăng ký & chấm nghỉ nửa ngày (0.5)'],
                 ['excludeWeekendsFromLeave', 'Loại trừ Thứ 7 / Chủ nhật khi đăng ký phép'],

@@ -522,6 +522,7 @@ export interface StaffProfile {
   educationLevel?: 'Trên Đại học' | 'Đại học' | 'Cao đẳng' | 'Trung cấp' | string;
   experienceYears: number;
   joinDate?: string; // YYYY-MM-DD - Ngày vào làm
+  occupationalLeaveDays?: number; // Số ngày phép cộng thêm do đặc điểm nghề nghiệp
   degrees: string[];
   certificates: MedicalCertificate[];
   totalShiftsThisMonth: number;

@@ -771,24 +771,189 @@ export function applyPasteResolutionsAndBuildChanges(params: {
   };
 }
 
-export function computeSeniorityBonusDays(
+function parseJoinDateServiceYears(
   joinDate: string | undefined,
+  referenceYear: number
+): number {
+  if (!joinDate) return 0;
+  const trimmed = String(joinDate).trim();
+  if (!trimmed) return 0;
+
+  // 1. YYYY
+  if (/^\d{4}$/.test(trimmed)) {
+    const y = parseInt(trimmed, 10);
+    if (y >= 1900 && y <= 2100) {
+      return Math.max(0, referenceYear - y);
+    }
+    return 0;
+  }
+
+  // 2. MM/YYYY or MM-YYYY
+  const myMatch = trimmed.match(/^(\d{1,2})[-/](\d{4})$/);
+  if (myMatch) {
+    const m = parseInt(myMatch[1], 10);
+    const y = parseInt(myMatch[2], 10);
+    if (m >= 1 && m <= 12 && y >= 1900 && y <= 2100) {
+      // At end of referenceYear (Dec), month <= 12 is already reached
+      return Math.max(0, referenceYear - y);
+    }
+  }
+
+  // 3. DD/MM/YYYY, DD-MM-YYYY, or YYYY-MM-DD
+  let parsed: Date | null = null;
+  const dmyMatch = trimmed.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/);
+  const ymdMatch = trimmed.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
+  if (dmyMatch) {
+    const d = parseInt(dmyMatch[1], 10);
+    const m = parseInt(dmyMatch[2], 10);
+    const y = parseInt(dmyMatch[3], 10);
+    if (y >= 1900 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      parsed = new Date(y, m - 1, d);
+    }
+  } else if (ymdMatch) {
+    const y = parseInt(ymdMatch[1], 10);
+    const m = parseInt(ymdMatch[2], 10);
+    const d = parseInt(ymdMatch[3], 10);
+    if (y >= 1900 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      parsed = new Date(y, m - 1, d);
+    }
+  } else {
+    const fallback = new Date(trimmed);
+    if (!Number.isNaN(fallback.getTime())) parsed = fallback;
+  }
+
+  if (!parsed || Number.isNaN(parsed.getTime())) return 0;
+  const refDate = new Date(referenceYear, 11, 31);
+  if (refDate.getTime() <= parsed.getTime()) return 0;
+  let years = referenceYear - parsed.getFullYear();
+  if (
+    refDate.getMonth() < parsed.getMonth() ||
+    (refDate.getMonth() === parsed.getMonth() && refDate.getDate() < parsed.getDate())
+  ) {
+    years -= 1;
+  }
+  return Math.max(0, years);
+}
+
+/**
+ * Xác định số năm công tác (thâm niên) hiển thị & tính phép thâm niên:
+ * Ưu tiên trực tiếp `staff.experienceYears` ("Số Năm Công Tác" của nhân viên),
+ * và tự động tính dự phòng từ `joinDate` nếu `experienceYears` chưa được nhập.
+ */
+export function resolveStaffServiceYears(
+  staff: { joinDate?: string; experienceYears?: number } | string | undefined,
+  year: number
+): number {
+  if (!staff) return 0;
+  if (typeof staff === 'string') {
+    return parseJoinDateServiceYears(staff, year);
+  }
+  const exp = Number(staff.experienceYears);
+  if (Number.isFinite(exp) && exp > 0) {
+    return Math.max(0, Math.floor(exp));
+  }
+  return parseJoinDateServiceYears(staff.joinDate, year);
+}
+
+export function computeSeniorityBonusDays(
+  joinDateOrStaff: string | { joinDate?: string; experienceYears?: number } | undefined,
   year: number,
   settings: AttendanceSettingsConfig
 ): number {
-  if (!settings.leavePolicy.seniorityEnabled || !joinDate) return 0;
-  const parsed = new Date(joinDate);
-  if (Number.isNaN(parsed.getTime())) return 0;
-  const refDate = new Date(year, 11, 31);
-  const diffMs = refDate.getTime() - parsed.getTime();
-  if (diffMs <= 0) return 0;
-  const years = Math.floor(diffMs / (365.25 * 24 * 60 * 60 * 1000));
+  if (!settings.leavePolicy.seniorityEnabled || !joinDateOrStaff) return 0;
+  const years = resolveStaffServiceYears(joinDateOrStaff, year);
+  if (years <= 0) return 0;
   const step = Math.max(1, settings.leavePolicy.seniorityYearsPerExtraDay || 5);
   return Math.floor(years / step);
 }
 
+export function resolveStaffAnnualLeaveQuota(params: {
+  staff: Pick<StaffProfile, 'joinDate' | 'experienceYears' | 'occupationalLeaveDays'>;
+  year: number;
+  balanceRecord?: AnnualLeaveBalanceRecord | null;
+  settings: AttendanceSettingsConfig;
+}): {
+  openingBalance: number;
+  annualEntitlement: number;
+  occupationalBonus: number;
+  serviceYears: number;
+  seniorityBonus: number;
+  isSeniorityManual: boolean;
+  approvedAdjustments: number;
+  eligibleCarryOver: number;
+  totalAvailable: number;
+} {
+  const { staff, year, balanceRecord, settings } = params;
+  const openingBalance = roundHalfUp(Number(balanceRecord?.openingBalance) || 0);
+  const annualEntitlement = roundHalfUp(
+    balanceRecord?.annualEntitlement ??
+      settings.leavePolicy.defaultAnnualEntitlement ??
+      12
+  );
+  const occupationalBonus = roundHalfUp(
+    Math.max(
+      0,
+      balanceRecord?.occupationalBonus !== undefined &&
+        balanceRecord?.occupationalBonus !== null
+        ? Number(balanceRecord.occupationalBonus) || 0
+        : Number(staff.occupationalLeaveDays) || 0
+    )
+  );
+  const serviceYears = resolveStaffServiceYears(staff, year);
+  const autoSeniority = computeSeniorityBonusDays(staff, year, settings);
+
+  let seniorityBonus = autoSeniority;
+  let isSeniorityManual = false;
+  if (balanceRecord?.seniorityMode === 'manual') {
+    seniorityBonus = roundHalfUp(Math.max(0, Number(balanceRecord.seniorityBonus) || 0));
+    isSeniorityManual = true;
+  } else if (balanceRecord?.seniorityMode === 'auto') {
+    seniorityBonus = autoSeniority;
+  } else if (
+    balanceRecord &&
+    typeof balanceRecord.seniorityBonus === 'number' &&
+    balanceRecord.seniorityBonus > 0
+  ) {
+    seniorityBonus = roundHalfUp(balanceRecord.seniorityBonus);
+    isSeniorityManual = seniorityBonus !== autoSeniority;
+  }
+
+  const approvedAdjustments = roundHalfUp(Number(balanceRecord?.approvedAdjustments) || 0);
+  const rawCarryOver = Number(balanceRecord?.eligibleCarryOver) || 0;
+  const eligibleCarryOver = settings.leavePolicy.allowCarryOver
+    ? roundHalfUp(
+        Math.min(
+          Math.max(0, rawCarryOver),
+          Math.max(0, settings.leavePolicy.maxCarryOverDays || 0)
+        )
+      )
+    : 0;
+
+  const totalAvailable = roundHalfUp(
+    openingBalance +
+      annualEntitlement +
+      occupationalBonus +
+      seniorityBonus +
+      approvedAdjustments +
+      eligibleCarryOver
+  );
+
+  return {
+    openingBalance,
+    annualEntitlement,
+    occupationalBonus,
+    serviceYears,
+    seniorityBonus,
+    isSeniorityManual,
+    approvedAdjustments,
+    eligibleCarryOver,
+    totalAvailable,
+  };
+}
+
 /**
  * Tính toán chi tiết phép năm cho từng nhân viên:
+ * - Tổng phép năm = Đầu kỳ + Phép gốc (12) + Cộng đặc điểm nghề nghiệp + Thâm niên (5 năm +1) + Điều chỉnh + Kết chuyển.
  * - Không trừ trùng giữa đơn nghỉ phép đã duyệt và ô chấm công cùng ngày.
  * - Phép chờ duyệt (Submitted) hiển thị riêng, không trừ vào số phép còn lại.
  * - Tách riêng ngày nghỉ cả ngày (full) và nửa ngày (half) theo từng tháng 1..12.
@@ -812,30 +977,23 @@ export function calculateEmployeeAnnualLeaveSummary(params: {
     settings,
   } = params;
 
-  const openingBalance = roundHalfUp(Number(balanceRecord?.openingBalance) || 0);
-  const annualEntitlement = roundHalfUp(
-    balanceRecord?.annualEntitlement ??
-      settings.leavePolicy.defaultAnnualEntitlement ??
-      12
-  );
-  const seniorityBonus = roundHalfUp(
-    balanceRecord?.seniorityBonus ??
-      computeSeniorityBonusDays(staff.joinDate, year, settings)
-  );
-  const approvedAdjustments = roundHalfUp(Number(balanceRecord?.approvedAdjustments) || 0);
-  const rawCarryOver = Number(balanceRecord?.eligibleCarryOver) || 0;
-  const eligibleCarryOver = settings.leavePolicy.allowCarryOver
-    ? roundHalfUp(
-        Math.min(
-          Math.max(0, rawCarryOver),
-          Math.max(0, settings.leavePolicy.maxCarryOverDays || 0)
-        )
-      )
-    : 0;
-
-  const totalAvailable = roundHalfUp(
-    openingBalance + annualEntitlement + seniorityBonus + approvedAdjustments + eligibleCarryOver
-  );
+  const quota = resolveStaffAnnualLeaveQuota({
+    staff,
+    year,
+    balanceRecord,
+    settings,
+  });
+  const {
+    openingBalance,
+    annualEntitlement,
+    occupationalBonus,
+    serviceYears,
+    seniorityBonus,
+    isSeniorityManual,
+    approvedAdjustments,
+    eligibleCarryOver,
+    totalAvailable,
+  } = quota;
 
   // Map attendance leave days by ISO date YYYY-MM-DD
   const attendanceLeaveByDate = new Map<string, number>();
@@ -982,7 +1140,10 @@ export function calculateEmployeeAnnualLeaveSummary(params: {
     year,
     openingBalance,
     annualEntitlement,
+    occupationalBonus,
+    serviceYears,
     seniorityBonus,
+    isSeniorityManual,
     approvedAdjustments,
     eligibleCarryOver,
     totalAvailable,

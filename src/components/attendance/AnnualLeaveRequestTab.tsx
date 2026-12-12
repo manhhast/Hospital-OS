@@ -375,38 +375,46 @@ export const AnnualLeaveRequestTab: React.FC<AnnualLeaveRequestTabProps> = ({
 
         {/* Live Balance Summary Banner */}
         {selectedBalanceSummary && (
-          <div className="rounded-xl bg-[#F4F7FB] dark:bg-slate-900/70 border border-[#DFE7F0] dark:border-slate-700/70 p-3 grid grid-cols-4 gap-2 text-center text-xs">
-            <div>
-              <div className="text-[10px] text-[#718096]">Tổng quỹ</div>
-              <div className="font-bold tabular-nums">{selectedBalanceSummary.totalAvailable}</div>
-            </div>
-            <div>
-              <div className="text-[10px] text-[#718096]">Đã nghỉ</div>
-              <div className="font-bold tabular-nums text-[#1976D2]">
-                {selectedBalanceSummary.actualTaken}
+          <div className="rounded-xl bg-[#F4F7FB] dark:bg-slate-900/70 border border-[#DFE7F0] dark:border-slate-700/70 p-3 space-y-2">
+            <div className="grid grid-cols-4 gap-2 text-center text-xs">
+              <div>
+                <div className="text-[10px] text-[#718096]">Tổng quỹ</div>
+                <div className="font-bold tabular-nums">{selectedBalanceSummary.totalAvailable}</div>
+              </div>
+              <div>
+                <div className="text-[10px] text-[#718096]">Đã nghỉ</div>
+                <div className="font-bold tabular-nums text-[#1976D2]">
+                  {selectedBalanceSummary.actualTaken}
+                </div>
+              </div>
+              <div>
+                <div className="text-[10px] text-[#718096]">Chờ duyệt</div>
+                <div className="font-bold tabular-nums text-amber-600">
+                  {selectedBalanceSummary.pendingLeaveDays}
+                </div>
+              </div>
+              <div>
+                <div className="text-[10px] text-[#718096]">Còn lại</div>
+                <div
+                  className={`font-bold tabular-nums ${
+                    selectedBalanceSummary.remainingLeave - (leaveCategory === 'annual_leave' ? totalSelectedDays : 0) < 0
+                      ? 'text-rose-600'
+                      : 'text-emerald-600'
+                  }`}
+                >
+                  {Math.round(
+                    (selectedBalanceSummary.remainingLeave -
+                      (leaveCategory === 'annual_leave' ? totalSelectedDays : 0)) *
+                      10
+                  ) / 10}
+                </div>
               </div>
             </div>
-            <div>
-              <div className="text-[10px] text-[#718096]">Chờ duyệt</div>
-              <div className="font-bold tabular-nums text-amber-600">
-                {selectedBalanceSummary.pendingLeaveDays}
-              </div>
-            </div>
-            <div>
-              <div className="text-[10px] text-[#718096]">Còn lại</div>
-              <div
-                className={`font-bold tabular-nums ${
-                  selectedBalanceSummary.remainingLeave - (leaveCategory === 'annual_leave' ? totalSelectedDays : 0) < 0
-                    ? 'text-rose-600'
-                    : 'text-emerald-600'
-                }`}
-              >
-                {Math.round(
-                  (selectedBalanceSummary.remainingLeave -
-                    (leaveCategory === 'annual_leave' ? totalSelectedDays : 0)) *
-                    10
-                ) / 10}
-              </div>
+            <div className="pt-1.5 border-t border-[#DFE7F0] dark:border-slate-700/70 text-[10px] text-[#718096] dark:text-slate-400 text-center tabular-nums">
+              Gốc {selectedBalanceSummary.annualEntitlement} + Nghề nghiệp {selectedBalanceSummary.occupationalBonus} + Thâm niên {selectedBalanceSummary.seniorityBonus} ({selectedBalanceSummary.serviceYears} năm CT)
+              {selectedBalanceSummary.openingBalance !== 0 ? ` + Đầu kỳ ${selectedBalanceSummary.openingBalance}` : ''}
+              {selectedBalanceSummary.eligibleCarryOver > 0 ? ` + Kết chuyển ${selectedBalanceSummary.eligibleCarryOver}` : ''}
+              {selectedBalanceSummary.approvedAdjustments !== 0 ? ` + Điều chỉnh ${selectedBalanceSummary.approvedAdjustments}` : ''}
             </div>
           </div>
         )}

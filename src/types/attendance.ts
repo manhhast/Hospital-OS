@@ -113,8 +113,10 @@ export interface AnnualLeaveBalanceRecord {
   year: number;
   userId: string;
   openingBalance: number;      // Còn phép đầu kỳ
-  annualEntitlement: number;   // Phép năm tiêu chuẩn được hưởng
-  seniorityBonus: number;      // Phép thâm niên (nếu áp dụng)
+  annualEntitlement: number;   // Phép năm gốc tiêu chuẩn (mặc định 12)
+  occupationalBonus?: number;  // Số ngày phép cộng thêm do đặc điểm nghề nghiệp
+  seniorityBonus: number;      // Phép thâm niên (cứ 5 năm +1)
+  seniorityMode?: 'auto' | 'manual'; // auto: tự tính theo số năm công tác; manual: nhập tay
   approvedAdjustments: number; // Điều chỉnh tăng/giảm đã phê duyệt
   eligibleCarryOver: number;   // Phép năm trước chuyển sang đủ điều kiện
   manualMonthlyOverride?: Record<string, { fullDays: number; halfDays: number }>;
@@ -329,7 +331,10 @@ export interface EmployeeAnnualLeaveSummary {
   year: number;
   openingBalance: number;
   annualEntitlement: number;
+  occupationalBonus: number;
+  serviceYears: number;
   seniorityBonus: number;
+  isSeniorityManual?: boolean;
   approvedAdjustments: number;
   eligibleCarryOver: number;
   totalAvailable: number;

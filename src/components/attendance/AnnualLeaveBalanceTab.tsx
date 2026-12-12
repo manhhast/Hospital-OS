@@ -77,7 +77,9 @@ export const AnnualLeaveBalanceTab: React.FC<AnnualLeaveBalanceTabProps> = ({
   const [editForm, setEditForm] = useState({
     openingBalance: 0,
     annualEntitlement: 12,
+    occupationalBonus: 0,
     seniorityBonus: 0,
+    seniorityMode: 'auto' as 'auto' | 'manual',
     approvedAdjustments: 0,
     eligibleCarryOver: 0,
     note: '',
@@ -170,7 +172,10 @@ export const AnnualLeaveBalanceTab: React.FC<AnnualLeaveBalanceTabProps> = ({
     setEditForm({
       openingBalance: rec?.openingBalance ?? summary.openingBalance,
       annualEntitlement: rec?.annualEntitlement ?? summary.annualEntitlement,
-      seniorityBonus: rec?.seniorityBonus ?? summary.seniorityBonus,
+      occupationalBonus: rec?.occupationalBonus ?? summary.occupationalBonus,
+      seniorityBonus: summary.seniorityBonus,
+      seniorityMode:
+        rec?.seniorityMode === 'manual' || summary.isSeniorityManual ? 'manual' : 'auto',
       approvedAdjustments: rec?.approvedAdjustments ?? summary.approvedAdjustments,
       eligibleCarryOver: rec?.eligibleCarryOver ?? summary.eligibleCarryOver,
       note: rec?.note || '',
@@ -188,7 +193,9 @@ export const AnnualLeaveBalanceTab: React.FC<AnnualLeaveBalanceTabProps> = ({
           userId: editingStaff.staff.userId,
           openingBalance: Number(editForm.openingBalance) || 0,
           annualEntitlement: Number(editForm.annualEntitlement) || 0,
-          seniorityBonus: Number(editForm.seniorityBonus) || 0,
+          occupationalBonus: Math.max(0, Number(editForm.occupationalBonus) || 0),
+          seniorityBonus: Math.max(0, Number(editForm.seniorityBonus) || 0),
+          seniorityMode: editForm.seniorityMode,
           approvedAdjustments: Number(editForm.approvedAdjustments) || 0,
           eligibleCarryOver: Number(editForm.eligibleCarryOver) || 0,
           note: editForm.note.trim(),
@@ -230,7 +237,9 @@ export const AnnualLeaveBalanceTab: React.FC<AnnualLeaveBalanceTabProps> = ({
           userId: row.userId,
           openingBalance: row.openingBalance,
           annualEntitlement: row.annualEntitlement,
+          occupationalBonus: row.occupationalBonus,
           seniorityBonus: row.seniorityBonus,
+          seniorityMode: row.seniorityMode,
           approvedAdjustments: row.approvedAdjustments,
           eligibleCarryOver: row.eligibleCarryOver,
           note: row.note,
@@ -272,7 +281,7 @@ export const AnnualLeaveBalanceTab: React.FC<AnnualLeaveBalanceTabProps> = ({
               Tổng hợp &amp; Quản lý Phép năm ({year}) — Bảng TH phép
             </h3>
             <p className="text-[11px] text-[#718096] dark:text-slate-400 mt-0.5">
-              Tổng được hưởng = Đầu kỳ + Tiêu chuẩn + Thâm niên + Điều chỉnh + Kết chuyển · Tự động chống trừ trùng khi chấm công và đơn duyệt trùng ngày.
+              Tổng được hưởng = Đầu kỳ + Phép gốc ({settings.leavePolicy.defaultAnnualEntitlement}) + Đặc điểm nghề nghiệp + Thâm niên ({settings.leavePolicy.seniorityYearsPerExtraDay} năm +1 theo Số năm công tác) + Điều chỉnh + Kết chuyển · Tự động chống trừ trùng khi chấm công và đơn duyệt trùng ngày.
             </p>
           </div>
 
@@ -398,11 +407,17 @@ export const AnnualLeaveBalanceTab: React.FC<AnnualLeaveBalanceTabProps> = ({
                 <th className="py-2.5 px-1.5 text-right font-bold border-r border-b border-[#94A3B8] border-b-[#64748B] dark:border-slate-600 dark:border-b-slate-500" title="Còn phép đầu kỳ">
                   Đầu kỳ
                 </th>
-                <th className="py-2.5 px-1.5 text-right font-bold border-r border-b border-[#94A3B8] border-b-[#64748B] dark:border-slate-600 dark:border-b-slate-500" title="Phép tiêu chuẩn năm">
-                  Tiêu chuẩn
+                <th className="py-2.5 px-1.5 text-right font-bold border-r border-b border-[#94A3B8] border-b-[#64748B] dark:border-slate-600 dark:border-b-slate-500" title="Số phép gốc tiêu chuẩn (mặc định 12)">
+                  Phép gốc
                 </th>
-                <th className="py-2.5 px-1.5 text-right font-bold border-r border-b border-[#94A3B8] border-b-[#64748B] dark:border-slate-600 dark:border-b-slate-500" title="Thâm niên & Điều chỉnh & Kết chuyển">
-                  Cộng thêm
+                <th className="py-2.5 px-1.5 text-right font-bold border-r border-b border-[#94A3B8] border-b-[#64748B] dark:border-slate-600 dark:border-b-slate-500" title="Số ngày phép cộng thêm do đặc điểm nghề nghiệp">
+                  Nghề nghiệp
+                </th>
+                <th className="py-2.5 px-1.5 text-center font-bold border-r border-b border-[#94A3B8] border-b-[#64748B] dark:border-slate-600 dark:border-b-slate-500" title="Phép thâm niên (cứ 5 năm +1, hiển thị kèm Số năm công tác)">
+                  Thâm niên
+                </th>
+                <th className="py-2.5 px-1.5 text-right font-bold border-r border-b border-[#94A3B8] border-b-[#64748B] dark:border-slate-600 dark:border-b-slate-500" title="Điều chỉnh & Kết chuyển năm trước">
+                  ĐC / KC
                 </th>
                 <th className="py-2.5 px-1.5 text-right font-bold border-r border-b border-[#94A3B8] border-b-[#64748B] dark:border-slate-600 dark:border-b-slate-500 bg-sky-100/70 dark:bg-sky-950/40">
                   Tổng quỹ
@@ -433,8 +448,8 @@ export const AnnualLeaveBalanceTab: React.FC<AnnualLeaveBalanceTabProps> = ({
               {filteredStaff.map((staff, idx) => {
                 const sum = summariesMap.get(staff.userId);
                 if (!sum) return null;
-                const extras =
-                  Math.round((sum.seniorityBonus + sum.approvedAdjustments + sum.eligibleCarryOver) * 10) / 10;
+                const adjAndCarry =
+                  Math.round((sum.approvedAdjustments + sum.eligibleCarryOver) * 10) / 10;
 
                 return (
                   <tr
@@ -465,9 +480,26 @@ export const AnnualLeaveBalanceTab: React.FC<AnnualLeaveBalanceTabProps> = ({
                     </td>
                     <td
                       className="py-2 px-1.5 text-right tabular-nums border-r border-b border-[#94A3B8] dark:border-slate-600"
-                      title={`Thâm niên: ${sum.seniorityBonus}, Điều chỉnh: ${sum.approvedAdjustments}, Kết chuyển: ${sum.eligibleCarryOver}`}
+                      title={`Cộng đặc điểm nghề nghiệp: +${sum.occupationalBonus} ngày`}
                     >
-                      {extras !== 0 ? (extras > 0 ? `+${extras}` : extras) : '-'}
+                      {sum.occupationalBonus > 0 ? `+${sum.occupationalBonus}` : '-'}
+                    </td>
+                    <td
+                      className="py-2 px-1.5 text-center tabular-nums border-r border-b border-[#94A3B8] dark:border-slate-600"
+                      title={`Số năm công tác: ${sum.serviceYears} năm → +${sum.seniorityBonus} ngày phép${sum.isSeniorityManual ? ' (Nhập tay)' : ' (Tự động 5 năm +1)'}`}
+                    >
+                      <span className="font-semibold text-[#263445] dark:text-slate-100">
+                        {sum.seniorityBonus > 0 ? `+${sum.seniorityBonus}` : '-'}
+                      </span>
+                      <span className="block text-[9px] font-normal text-[#718096] dark:text-slate-400">
+                        {sum.serviceYears} năm
+                      </span>
+                    </td>
+                    <td
+                      className="py-2 px-1.5 text-right tabular-nums border-r border-b border-[#94A3B8] dark:border-slate-600"
+                      title={`Điều chỉnh: ${sum.approvedAdjustments}, Kết chuyển: ${sum.eligibleCarryOver}`}
+                    >
+                      {adjAndCarry !== 0 ? (adjAndCarry > 0 ? `+${adjAndCarry}` : adjAndCarry) : '-'}
                     </td>
                     <td className="py-2 px-1.5 text-right font-bold tabular-nums border-r border-b border-[#94A3B8] dark:border-slate-600 bg-sky-50/70 dark:bg-sky-950/20 text-[#155A9C] dark:text-sky-300">
                       {sum.totalAvailable}
@@ -558,7 +590,7 @@ export const AnnualLeaveBalanceTab: React.FC<AnnualLeaveBalanceTabProps> = ({
                     {staff.fullName}
                   </h4>
                   <p className="text-[11px] text-[#718096] dark:text-slate-400">
-                    {staff.room || staff.departmentSection} · Quỹ phép: <strong className="tabular-nums">{sum.totalAvailable}</strong>
+                    {staff.room || staff.departmentSection} · Quỹ phép: <strong className="tabular-nums">{sum.totalAvailable}</strong> (Gốc {sum.annualEntitlement} + NN {sum.occupationalBonus} + TN {sum.seniorityBonus} [{sum.serviceYears} năm])
                   </p>
                 </div>
                 {permissions.canManageLeaveBalances && (
@@ -642,7 +674,7 @@ export const AnnualLeaveBalanceTab: React.FC<AnnualLeaveBalanceTabProps> = ({
                 </div>
                 <div>
                   <label className="block font-semibold mb-1 text-[#263445] dark:text-slate-200">
-                    Phép tiêu chuẩn ({year})
+                    Số phép gốc ({year})
                   </label>
                   <input
                     type="number"
@@ -654,14 +686,61 @@ export const AnnualLeaveBalanceTab: React.FC<AnnualLeaveBalanceTabProps> = ({
                 </div>
                 <div>
                   <label className="block font-semibold mb-1 text-[#263445] dark:text-slate-200">
-                    Phép thâm niên
+                    Cộng đặc điểm nghề nghiệp
                   </label>
                   <input
                     type="number"
+                    min="0"
                     step="0.5"
-                    value={editForm.seniorityBonus}
-                    onChange={(e) => setEditForm((p) => ({ ...p, seniorityBonus: Number(e.target.value) }))}
+                    value={editForm.occupationalBonus}
+                    onChange={(e) => setEditForm((p) => ({ ...p, occupationalBonus: Math.max(0, Number(e.target.value) || 0) }))}
                     className="w-full h-9 px-3 rounded-lg border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-900"
+                  />
+                  <span className="text-[10px] text-[#718096]">
+                    Theo hồ sơ NV: +{Number(editingStaff.staff.occupationalLeaveDays) || 0} ngày
+                  </span>
+                </div>
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="font-semibold text-[#263445] dark:text-slate-200">
+                      Phép thâm niên ({editingStaff.summary.serviceYears} năm CT)
+                    </label>
+                    <label className="inline-flex items-center gap-1 text-[10px] font-semibold text-[#1976D2] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={editForm.seniorityMode === 'auto'}
+                        onChange={(e) => {
+                          const isAuto = e.target.checked;
+                          const autoVal = settings.leavePolicy.seniorityEnabled
+                            ? Math.floor(
+                                Math.max(0, editingStaff.summary.serviceYears) /
+                                  Math.max(1, settings.leavePolicy.seniorityYearsPerExtraDay || 5)
+                              )
+                            : 0;
+                          setEditForm((p) => ({
+                            ...p,
+                            seniorityMode: isAuto ? 'auto' : 'manual',
+                            seniorityBonus: isAuto ? autoVal : p.seniorityBonus,
+                          }));
+                        }}
+                      />
+                      <span>Tự tính</span>
+                    </label>
+                  </div>
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.5"
+                    disabled={editForm.seniorityMode === 'auto'}
+                    value={editForm.seniorityBonus}
+                    onChange={(e) =>
+                      setEditForm((p) => ({
+                        ...p,
+                        seniorityMode: 'manual',
+                        seniorityBonus: Math.max(0, Number(e.target.value) || 0),
+                      }))
+                    }
+                    className="w-full h-9 px-3 rounded-lg border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-900 disabled:bg-slate-100 disabled:text-slate-500 dark:disabled:bg-slate-800/60"
                   />
                 </div>
                 <div>
@@ -688,12 +767,15 @@ export const AnnualLeaveBalanceTab: React.FC<AnnualLeaveBalanceTabProps> = ({
                     className="w-full h-9 px-3 rounded-lg border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-900"
                   />
                 </div>
-                <div className="flex flex-col justify-end">
+                <div className="col-span-2">
                   <div className="h-9 px-3 rounded-lg bg-sky-50 dark:bg-sky-950/40 border border-sky-200 dark:border-sky-800 flex items-center justify-between">
-                    <span className="text-[#718096] dark:text-slate-300">Tổng dự kiến:</span>
+                    <span className="text-[#718096] dark:text-slate-300">
+                      Tổng dự kiến (Đầu kỳ + Gốc + Nghề nghiệp + Thâm niên + ĐC + KC):
+                    </span>
                     <strong className="text-[#1976D2] dark:text-sky-300 tabular-nums">
                       {editForm.openingBalance +
                         editForm.annualEntitlement +
+                        editForm.occupationalBonus +
                         editForm.seniorityBonus +
                         editForm.approvedAdjustments +
                         editForm.eligibleCarryOver}
@@ -810,7 +892,8 @@ export const AnnualLeaveBalanceTab: React.FC<AnnualLeaveBalanceTabProps> = ({
                         <th className="py-2 px-2.5">Nhân viên</th>
                         <th className="py-2 px-2">Năm</th>
                         <th className="py-2 px-2 text-right">Đầu kỳ</th>
-                        <th className="py-2 px-2 text-right">Tiêu chuẩn</th>
+                        <th className="py-2 px-2 text-right">Phép gốc</th>
+                        <th className="py-2 px-2 text-right">Nghề nghiệp</th>
                         <th className="py-2 px-2 text-right">Thâm niên</th>
                         <th className="py-2 px-2 text-right">Điều chỉnh</th>
                         <th className="py-2 px-2 text-right">Kết chuyển</th>
@@ -824,6 +907,7 @@ export const AnnualLeaveBalanceTab: React.FC<AnnualLeaveBalanceTabProps> = ({
                           <td className="py-1.5 px-2 tabular-nums">{row.year}</td>
                           <td className="py-1.5 px-2 text-right tabular-nums">{row.openingBalance}</td>
                           <td className="py-1.5 px-2 text-right tabular-nums">{row.annualEntitlement}</td>
+                          <td className="py-1.5 px-2 text-right tabular-nums">{row.occupationalBonus}</td>
                           <td className="py-1.5 px-2 text-right tabular-nums">{row.seniorityBonus}</td>
                           <td className="py-1.5 px-2 text-right tabular-nums">{row.approvedAdjustments}</td>
                           <td className="py-1.5 px-2 text-right tabular-nums">{row.eligibleCarryOver}</td>

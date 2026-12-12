@@ -17,9 +17,9 @@ import { formatWeeklyRosterSheetName, normalizeRosterNameKey } from "../src/util
 import {
   buildSymbolLookupMap,
   calculateEmployeeMonthSummary,
-  computeSeniorityBonusDays,
   hasValidRuleSnapshotWeights,
   normalizeAttendanceSymbolKey,
+  resolveStaffAnnualLeaveQuota,
   toIsoDateStr,
 } from "../src/utils/attendanceEngine";
 import { filterStaffForAttendancePeriod, isActiveEmployedStaff } from "../src/utils/staffStatus";
@@ -1193,26 +1193,22 @@ export function buildAttendanceIntelligence(params: {
       .filter((r) => r.year === year && resolveCanonicalUid(r.userId) === staff.userId)
       .map((r) => (r.userId === staff.userId ? r : { ...r, userId: staff.userId }));
 
-    const openingBalance = roundHalfUpAtt(Number(bal?.openingBalance) || 0);
-    const annualEntitlement = roundHalfUpAtt(
-      bal?.annualEntitlement ?? snapshot.settings.leavePolicy.defaultAnnualEntitlement ?? 12
-    );
-    const seniorityBonus = roundHalfUpAtt(
-      bal?.seniorityBonus ?? computeSeniorityBonusDays(staff.joinDate, year, snapshot.settings)
-    );
-    const approvedAdjustments = roundHalfUpAtt(Number(bal?.approvedAdjustments) || 0);
-    const rawCarry = Number(bal?.eligibleCarryOver) || 0;
-    const eligibleCarryOver = snapshot.settings.leavePolicy.allowCarryOver
-      ? roundHalfUpAtt(
-          Math.min(
-            Math.max(0, rawCarry),
-            Math.max(0, snapshot.settings.leavePolicy.maxCarryOverDays || 0)
-          )
-        )
-      : 0;
-    const totalAvailable = roundHalfUpAtt(
-      openingBalance + annualEntitlement + seniorityBonus + approvedAdjustments + eligibleCarryOver
-    );
+    const {
+      openingBalance,
+      annualEntitlement,
+      occupationalBonus,
+      serviceYears,
+      seniorityBonus,
+      isSeniorityManual,
+      approvedAdjustments,
+      eligibleCarryOver,
+      totalAvailable,
+    } = resolveStaffAnnualLeaveQuota({
+      staff,
+      year,
+      balanceRecord: bal,
+      settings: snapshot.settings,
+    });
 
     let officialAnnualLeaveUsed = 0;
     let officialFullDays = 0;
@@ -1488,7 +1484,10 @@ export function buildAttendanceIntelligence(params: {
       quota: {
         openingBalance,
         annualEntitlement,
+        occupationalBonus,
+        serviceYears,
         seniorityBonus,
+        isSeniorityManual,
         approvedAdjustments,
         eligibleCarryOver,
         totalAvailable,
@@ -4014,9 +4013,17 @@ export function buildDeterministicAssistantAnswer(
         }
         lines.push(`• **Ngày chấm phép thực tế${reqMonths.length > 0 ? ` (T${reqMonths.join(", T")})` : ""}:** ${leaveDateLines}`);
         lines.push(
-          `• **Quỹ phép năm:** **${quota.totalAvailable} ngày** (Định mức ${quota.annualEntitlement}${
-            quota.seniorityBonus > 0 ? ` + Thâm niên ${quota.seniorityBonus}` : ""
-          }${quota.eligibleCarryOver > 0 ? ` + Tồn chuyển ${quota.eligibleCarryOver}` : ""}${
+          `• **Quỹ phép năm:** **${quota.totalAvailable} ngày** (Phép gốc ${quota.annualEntitlement}${
+            quota.occupationalBonus > 0 ? ` + Đặc điểm nghề nghiệp ${quota.occupationalBonus}` : ""
+          }${
+            quota.seniorityBonus > 0
+              ? ` + Thâm niên ${quota.seniorityBonus} (${quota.serviceYears} năm công tác)`
+              : quota.serviceYears > 0
+                ? ` · Thâm niên ${quota.serviceYears} năm công tác`
+                : ""
+          }${quota.openingBalance > 0 ? ` + Tồn đầu kỳ ${quota.openingBalance}` : ""}${
+            quota.eligibleCarryOver > 0 ? ` + Kết chuyển ${quota.eligibleCarryOver}` : ""
+          }${
             quota.approvedAdjustments !== 0 ? ` + Điều chỉnh ${quota.approvedAdjustments}` : ""
           }) → **Phép còn lại theo bảng công: ${emp.remainingByTimesheet} ngày**`
         );

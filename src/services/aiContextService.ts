@@ -214,6 +214,7 @@ export interface LiveHospitalContextSnapshot {
       specialty: string;
       educationLevel?: string;
       experienceYears?: number;
+      occupationalLeaveDays?: number;
       degrees?: string[];
       certificates?: Array<{
         name: string;
@@ -1073,6 +1074,7 @@ export function buildLiveHospitalContext(): LiveHospitalContextSnapshot {
         specialty: s.specialty,
         educationLevel: s.educationLevel,
         experienceYears: s.experienceYears,
+        occupationalLeaveDays: s.occupationalLeaveDays,
         degrees: Array.isArray(s.degrees) ? s.degrees.slice(0, 6) : undefined,
         certificates: Array.isArray(s.certificates)
           ? s.certificates.slice(0, 8).map(c => ({
