@@ -4,7 +4,7 @@ import {
   FileSpreadsheet, Link, Sun, Moon, Monitor, Palette, CheckCircle2, Trash2, 
   PlayCircle, Layers, Building2, UserCheck, Stethoscope, Calendar, Lock,
   Cloud, CloudOff, UploadCloud, DownloadCloud, LogOut,
-  Bot, Send, Check, Smartphone, Download
+  Bot, Send, Check, Smartphone, Download, ExternalLink, Copy, Code2
 } from 'lucide-react';
 import { AppSettings } from '../../types/hospital';
 import { TelegramBotStatus } from '../../types/aiEcosystem';
@@ -12,7 +12,19 @@ import { storageService } from '../../services/storageService';
 import { aiService } from '../../services/aiService';
 import { postgresSyncService, type PostgresSyncState } from '../../services/postgresSyncService';
 import { googleDriveService, type GoogleDriveAuthState } from '../../services/googleDriveService';
+import {
+  googleLeaveSheetService,
+  normalizeAutoSyncIntervalMinutes,
+  type LeaveSheetAppsScriptConfigState,
+} from '../../services/googleLeaveSheetService';
+import { LeaveSheetAppsScriptModal } from '../hr/LeaveSheetAppsScriptModal';
+import { LeaveAutoSyncControl } from '../hr/LeaveAutoSyncControl';
 import { GoogleSignInButton } from '../common/GoogleSignInButton';
+import { sanitizeExternalUrl } from '../../utils/safeUrl';
+import {
+  DEFAULT_SHARED_REPORT_SPREADSHEET_ID,
+  DEFAULT_SHARED_REPORT_SPREADSHEET_URL,
+} from '../../utils/leaveGoogleSheetFormatter';
 import { usePWAInstall } from '../../hooks/usePWAInstall';
 import { PWAInstallDialog } from '../pwa/PWAInstallDialog';
 import {
@@ -76,6 +88,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   // Telegram Q&A Bot Status Summary
   const [telegramStatus, setTelegramStatus] = useState<TelegramBotStatus | null>(null);
   const [isPWAInstallOpen, setIsPWAInstallOpen] = useState(false);
+  const [leaveAppsScriptModalOpen, setLeaveAppsScriptModalOpen] = useState(false);
+  const [leaveAppsScriptConfig, setLeaveAppsScriptConfig] = useState<LeaveSheetAppsScriptConfigState>(
+    () => googleLeaveSheetService.getAppsScriptConfigSnapshot()
+  );
   const { isStandalone, isInstalled, isIOS, canPromptNative } = usePWAInstall();
   const [, setStorageTick] = useState(0);
 
@@ -100,6 +116,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         setYearInputText(String(remoteYear));
       }
     });
+    const unsubLeaveAppsScript = googleLeaveSheetService.subscribeAppsScriptConfig(() => {
+      setLeaveAppsScriptConfig(googleLeaveSheetService.getAppsScriptConfigSnapshot());
+    });
     void aiService.getTelegramBotStatus().then((st) => setTelegramStatus(st)).catch(() => {});
     const curPg = postgresSyncService.getState();
     if (!curPg.configured || !curPg.connected || !curPg.authenticated) {
@@ -109,6 +128,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       unsubDrive();
       unsubPg();
       unsubStorage();
+      unsubLeaveAppsScript();
     };
   }, []);
 
@@ -856,13 +876,164 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <p className="text-[11px] text-[#718096] mt-1">Tên tab/trang tính lưu thông tin tệp.</p>
             </div>
           </div>
+
+          {/* Sub-block: Leave Schedule Google Sheet ("Lịch đăng ký nghỉ") */}
+          <div className="pt-4 border-t border-[#DFE7F0] dark:border-slate-800 space-y-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="font-bold text-[#263445] dark:text-slate-100 flex items-center gap-1.5">
+                <Calendar className="w-3.5 h-3.5 text-emerald-600" />
+                <span>Sheet &ldquo;Lịch đăng ký nghỉ&rdquo; trong &ldquo;Báo Cáo Giao Ban Khoa Cận Lâm Sàng&rdquo;</span>
+              </div>
+              {settings.leaveScheduleLastSyncedAt && (
+                <span className="text-[11px] text-[#718096] dark:text-slate-400 tabular-nums">
+                  Đồng bộ gần nhất:{' '}
+                  {new Date(settings.leaveScheduleLastSyncedAt).toLocaleString('vi-VN', {
+                    day: '2-digit',
+                    month: '2-digit',
+                    year: 'numeric',
+                    hour: '2-digit',
+                    minute: '2-digit',
+                  })}
+                </span>
+              )}
+            </div>
+
+            <div className="p-3 rounded-xl bg-[#F4F7FB] dark:bg-slate-800/60 border border-[#DFE7F0] dark:border-slate-700 space-y-2">
+              <LeaveAutoSyncControl
+                enabled={Boolean(settings.autoSyncLeaveToGoogleSheet)}
+                intervalMinutes={normalizeAutoSyncIntervalMinutes(
+                  settings.autoSyncLeaveIntervalMinutes
+                )}
+                onToggleEnabled={(checked) =>
+                  setSettings({
+                    ...settings,
+                    autoSyncLeaveToGoogleSheet: checked,
+                    autoSyncLeaveIntervalMinutes: normalizeAutoSyncIntervalMinutes(
+                      settings.autoSyncLeaveIntervalMinutes
+                    ),
+                  })
+                }
+                onChangeIntervalMinutes={(minutes) =>
+                  setSettings({
+                    ...settings,
+                    autoSyncLeaveIntervalMinutes: normalizeAutoSyncIntervalMinutes(minutes),
+                  })
+                }
+              />
+              <p className="text-[11px] text-[#718096] dark:text-slate-400 leading-relaxed">
+                Khi bật, hệ thống tự động cập nhật định kỳ theo chu kỳ đã chọn (song song với nút cập nhật thủ công và khi duyệt/xóa đơn) lên sheet <em>&ldquo;Lịch đăng ký nghỉ&rdquo;</em> trong file công khai <em>&ldquo;Báo Cáo Giao Ban Khoa Cận Lâm Sàng&rdquo;</em>. Bỏ tích chọn để tắt tự động cập nhật.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div>
+                <label className="block font-semibold text-[#263445] dark:text-slate-200 mb-1">
+                  ID file Google Sheet chia sẻ công khai chứa sheet &ldquo;Lịch đăng ký nghỉ&rdquo;:
+                </label>
+                <input
+                  type="text"
+                  value={settings.leaveScheduleGoogleSheetId || DEFAULT_SHARED_REPORT_SPREADSHEET_ID}
+                  onChange={(e) => {
+                    const cleanId = extractIdFromUrlOrText(e.target.value);
+                    const nextUrl = cleanId ? buildSpreadsheetUrlFromId(cleanId) : '';
+                    setSettings({
+                      ...settings,
+                      leaveScheduleGoogleSheetId: cleanId,
+                      leaveScheduleGoogleSheetUrl: nextUrl,
+                    });
+                  }}
+                  className="w-full px-3 py-2 bg-[#F4F7FB] dark:bg-slate-800 border border-[#DFE7F0] dark:border-slate-700 rounded-lg font-mono text-emerald-700 dark:text-emerald-400 font-semibold"
+                  placeholder={DEFAULT_SHARED_REPORT_SPREADSHEET_ID}
+                />
+              </div>
+
+              <div>
+                <label className="block font-semibold text-[#263445] dark:text-slate-200 mb-1">
+                  Link file Google Sheet công khai (mở thẳng tới sheet lịch nghỉ):
+                </label>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    readOnly
+                    value={settings.leaveScheduleGoogleSheetUrl || DEFAULT_SHARED_REPORT_SPREADSHEET_URL}
+                    placeholder={DEFAULT_SHARED_REPORT_SPREADSHEET_URL}
+                    className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800/70 border border-[#DFE7F0] dark:border-slate-700 rounded-lg font-mono text-[11px] text-[#263445] dark:text-slate-300"
+                  />
+                  {sanitizeExternalUrl(
+                    settings.leaveScheduleGoogleSheetUrl || DEFAULT_SHARED_REPORT_SPREADSHEET_URL,
+                    { fallback: '' }
+                  ) && (
+                    <>
+                      <a
+                        href={sanitizeExternalUrl(
+                          settings.leaveScheduleGoogleSheetUrl || DEFAULT_SHARED_REPORT_SPREADSHEET_URL,
+                          { fallback: '' }
+                        )}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        title="Mở Google Sheet Lịch đăng ký nghỉ"
+                        className="p-2 rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 shrink-0"
+                      >
+                        <ExternalLink className="w-4 h-4" />
+                      </a>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const url = sanitizeExternalUrl(
+                            settings.leaveScheduleGoogleSheetUrl || DEFAULT_SHARED_REPORT_SPREADSHEET_URL,
+                            { fallback: '' }
+                          );
+                          if (!url) return;
+                          void navigator.clipboard
+                            .writeText(url)
+                            .then(() =>
+                              onShowToast('Đã sao chép liên kết', url, 'success')
+                            )
+                            .catch(() => {});
+                        }}
+                        title="Sao chép link chia sẻ"
+                        className="p-2 rounded-lg border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-800 text-[#263445] dark:text-slate-200 hover:bg-slate-50 shrink-0 cursor-pointer"
+                      >
+                        <Copy className="w-4 h-4" />
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            <div className="p-3 rounded-xl bg-[#EAF4FF]/60 dark:bg-sky-950/30 border border-[#1976D2]/25 dark:border-sky-800/60 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+              <div className="min-w-0 space-y-0.5">
+                <div className="font-bold text-[#263445] dark:text-slate-100">
+                  Đồng bộ không cần đăng nhập Google (Apps Script Web App dùng chung)
+                </div>
+                <p className="text-[11px] text-[#475569] dark:text-slate-300 leading-relaxed">
+                  {leaveAppsScriptConfig.hasAppsScriptUrl
+                    ? `Đã kích hoạt${leaveAppsScriptConfig.updatedByName ? ` (${leaveAppsScriptConfig.updatedByName})` : ''}: Dùng chung Webhook cho cả Báo cáo & Thống kê và tự đẩy Lịch đăng ký nghỉ lên Google Sheet không cần đăng nhập.`
+                    : 'Chưa gắn Apps Script URL. Nhấn nút bên cạnh để lấy mã Apps Script tổng hợp (dùng chung cho cả Báo cáo & Thống kê và Lịch đăng ký nghỉ).'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setLeaveAppsScriptModalOpen(true)}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#1976D2] hover:bg-[#155A9C] text-white text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Code2 className="w-3.5 h-3.5" />
+                <span>
+                  {leaveAppsScriptConfig.hasAppsScriptUrl
+                    ? 'Cấu hình Apps Script'
+                    : 'Cài Apps Script (Không cần ĐN)'}
+                </span>
+              </button>
+            </div>
+          </div>
         </div>
 
         {/* Google Drive & Quick Link to Dedicated Telegram Bot Config */}
         <div className="bg-white dark:bg-slate-900 rounded-xl p-5 border border-[#DFE7F0] dark:border-slate-800 shadow-xs space-y-4">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-[#DFE7F0] dark:border-slate-800 pb-3">
             <h3 className="text-sm font-bold text-[#263445] dark:text-slate-100 flex items-center">
-              <Key className="w-4 h-4 text-[#1976D2] mr-2" /> 3. Kết nối Google Drive &amp; Bot Telegram
+              <Key className="w-4 h-4 text-[#1976D2] mr-2" /> 3. Kết nối Google Drive &amp; Google Sheets · Bot Telegram
             </h3>
           </div>
 
@@ -870,7 +1041,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <div className="p-4 rounded-xl bg-[#EAF4FF]/60 dark:bg-blue-950/30 border border-[#1976D2]/20 dark:border-blue-900/60 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="min-w-0">
                 <div className="font-bold text-slate-800 dark:text-slate-100 flex flex-wrap items-center gap-2">
-                  <span>Tài khoản Google Drive (Tải lên &amp; Xóa tài liệu)</span>
+                  <span>Tài khoản Google (Drive &amp; Google Sheets)</span>
                   <span
                     className={`px-2 py-0.5 rounded text-[11px] font-bold border inline-flex items-center gap-1 ${
                       driveAuth.isSignedIn && driveAuth.hasAccessToken
@@ -889,7 +1060,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </span>
                 </div>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
-                  Mọi người đều có thể xem trước và tải về tài liệu. Để tải tài liệu mới lên hoặc xóa tệp trên Google Drive, vui lòng đăng nhập tài khoản Google.
+                  Đăng nhập Google để tải lên/xóa tài liệu trên Google Drive và tự động tạo, cập nhật sheet &ldquo;Lịch đăng ký nghỉ&rdquo; trên Google Sheets.
                 </p>
                 {driveAuth.errorMessage && (
                   <p className="text-[11px] text-rose-600 dark:text-rose-400 font-semibold mt-1">
@@ -912,7 +1083,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <GoogleSignInButton
                     onClick={() => void handleDriveSignIn()}
                     loading={driveAuth.isSigningIn}
-                    label="Đăng nhập Google Drive"
+                    label="Đăng nhập Google (Drive & Sheets)"
                   />
                 )}
               </div>
@@ -1223,6 +1394,28 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         isOpen={isPWAInstallOpen}
         onClose={() => setIsPWAInstallOpen(false)}
         onShowToast={onShowToast}
+      />
+
+      <LeaveSheetAppsScriptModal
+        isOpen={leaveAppsScriptModalOpen}
+        config={leaveAppsScriptConfig}
+        targetSpreadsheetUrl={
+          settings.leaveScheduleGoogleSheetUrl || DEFAULT_SHARED_REPORT_SPREADSHEET_URL
+        }
+        onClose={() => setLeaveAppsScriptModalOpen(false)}
+        onSaveUrl={async (url) => {
+          const saved = await googleLeaveSheetService.saveAppsScriptUrl(url);
+          setLeaveAppsScriptConfig(saved);
+          onShowToast(
+            saved.hasAppsScriptUrl
+              ? 'Đã lưu URL Apps Script Lịch nghỉ'
+              : 'Đã xóa cấu hình Apps Script Lịch nghỉ',
+            saved.hasAppsScriptUrl
+              ? 'Hệ thống sẵn sàng cập nhật sheet "Lịch đăng ký nghỉ" không cần đăng nhập Google.'
+              : 'Hệ thống sẽ yêu cầu đăng nhập Google khi đồng bộ.',
+            'success'
+          );
+        }}
       />
     </div>
   );

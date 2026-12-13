@@ -39,6 +39,7 @@ import {
 } from "./server/scheduledAlerts";
 import { registerAttendanceRoutes } from "./server/attendanceStore";
 import { registerWeeklyRosterRoutes } from "./server/weeklyRosterStore";
+import { registerLeaveSheetRoutes } from "./server/leaveSheetStore";
 
 function getRequestHostLabel(req: express.Request): string {
   const fwd = String(req.headers["x-forwarded-host"] || "").split(",")[0].trim();
@@ -92,6 +93,7 @@ registerPostgresSyncRoutes(app);
 registerScheduledAlertRoutes(app);
 registerAttendanceRoutes(app);
 registerWeeklyRosterRoutes(app);
+registerLeaveSheetRoutes(app);
 
 // Health Check API (also wakes scheduled-alert catch-up at most once every 15s)
 let lastHealthWakeTickAt = 0;

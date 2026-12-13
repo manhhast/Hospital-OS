@@ -14,6 +14,10 @@ import {
 import * as sampleDemoData from './sampleDemoData';
 import { isResignedOrEndedStaff, isUserAccountBlockedOrResigned } from '../utils/staffStatus';
 import { enrichDualForeignKeysForSave, normalizeLinkText } from '../utils/entityLinking';
+import {
+  DEFAULT_SHARED_REPORT_SPREADSHEET_ID,
+  DEFAULT_SHARED_REPORT_SPREADSHEET_URL,
+} from '../utils/leaveGoogleSheetFormatter';
 
 const PRODUCTION_MODE_KEY = 'cls_workhub_prod_clean_state_v2';
 
@@ -597,6 +601,12 @@ class HospitalStorageService {
         const hasSheetYears =
           s.reportGoogleSheetsByYear &&
           Object.values(s.reportGoogleSheetsByYear).some((cfg) => Boolean(cfg?.sheetId || cfg?.url));
+        const leaveSheetId = (s.leaveScheduleGoogleSheetId || '').trim();
+        const leaveSheetUrl = (s.leaveScheduleGoogleSheetUrl || '').trim();
+        const isDefaultLeaveSheetId =
+          !leaveSheetId || leaveSheetId === DEFAULT_SHARED_REPORT_SPREADSHEET_ID;
+        const isDefaultLeaveSheetUrl =
+          !leaveSheetUrl || leaveSheetUrl.split('#')[0] === DEFAULT_SHARED_REPORT_SPREADSHEET_URL;
         return (
           !(s.telegramBotToken || '').trim() &&
           !s.hasTelegramBotToken &&
@@ -605,6 +615,10 @@ class HospitalStorageService {
           !(s.googleSheetUrl || '').trim() &&
           !(s.reportGoogleSheetId || '').trim() &&
           !(s.googleSheetId || '').trim() &&
+          isDefaultLeaveSheetId &&
+          isDefaultLeaveSheetUrl &&
+          !s.autoSyncLeaveToGoogleSheet &&
+          (s.autoSyncLeaveIntervalMinutes === undefined || s.autoSyncLeaveIntervalMinutes === 5) &&
           !(s.smtpUser || '').trim() &&
           !hasSheetYears &&
           (!Array.isArray(s.archivedReportYears) || s.archivedReportYears.length === 0) &&
@@ -2027,7 +2041,16 @@ class HospitalStorageService {
   public getSettings(): AppSettings {
     try {
       const raw = this.readBucketRaw(STORAGE_KEYS.SETTINGS);
-      return raw ? JSON.parse(raw) : initialSettings;
+      if (!raw) return initialSettings;
+      const parsed = JSON.parse(raw) as AppSettings;
+      return {
+        ...initialSettings,
+        ...parsed,
+        leaveScheduleGoogleSheetId:
+          parsed.leaveScheduleGoogleSheetId || DEFAULT_SHARED_REPORT_SPREADSHEET_ID,
+        leaveScheduleGoogleSheetUrl:
+          parsed.leaveScheduleGoogleSheetUrl || DEFAULT_SHARED_REPORT_SPREADSHEET_URL,
+      };
     } catch (e) {
       return initialSettings;
     }

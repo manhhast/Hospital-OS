@@ -467,6 +467,8 @@ export interface LeaveRequest {
   startDate: string;
   endDate: string;
   totalDays: number;
+  durationType?: 'full' | 'half_morning' | 'half_afternoon';
+  dates?: Array<{ date: string; duration: 'full' | 'half_morning' | 'half_afternoon'; weight: number }>;
   reason: string;
   substituteUserId?: string;
   substituteUserName?: string;
@@ -824,6 +826,12 @@ export interface AppSettings {
   // 2. Google Sheet Cơ Sở Dữ Liệu Lưu ID Tệp Tải Lên (File & Document Indexing)
   googleSheetName: string;
   googleSheetId: string;
+  // 3. Google Sheet Tự Động Lịch Đăng Ký Nghỉ (Công khai có link đính kèm)
+  leaveScheduleGoogleSheetId?: string;
+  leaveScheduleGoogleSheetUrl?: string;
+  autoSyncLeaveToGoogleSheet?: boolean;
+  autoSyncLeaveIntervalMinutes?: number;
+  leaveScheduleLastSyncedAt?: string;
   smtpServer: string;
   smtpPort: number;
   smtpUser: string;

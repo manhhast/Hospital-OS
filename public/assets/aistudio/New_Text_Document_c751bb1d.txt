@@ -1,0 +1,93 @@
+function doPost(e) {
+  try {
+    var payload = JSON.parse((e && e.postData && e.postData.contents) || '{}');
+    var ss = payload.spreadsheetId
+      ? SpreadsheetApp.openById(payload.spreadsheetId)
+      : SpreadsheetApp.getActiveSpreadsheet();
+    var action = payload.action || 'ping';
+
+    if (action === 'get_sheets_and_values') {
+      var sheets = ss.getSheets().map(function (s) {
+        return {
+          title: s.getName(),
+          sheetId: s.getSheetId(),
+          columnCount: s.getMaxColumns(),
+          rowCount: s.getMaxRows()
+        };
+      });
+      var valuesByRange = {};
+      var ranges = payload.ranges || [];
+      for (var i = 0; i < ranges.length; i++) {
+        var r = ranges[i];
+        try {
+          valuesByRange[r] = ss.getRange(r).getValues();
+        } catch (errRange) {
+          valuesByRange[r] = [];
+        }
+      }
+      return jsonResponse({ ok: true, sheets: sheets, valuesByRange: valuesByRange });
+    }
+
+    if (action === 'ensure_sheets') {
+      var reqSheets = payload.sheetNames || [];
+      var resultSheets = [];
+      for (var j = 0; j < reqSheets.length; j++) {
+        var name = reqSheets[j];
+        var sh = ss.getSheetByName(name);
+        if (!sh) {
+          sh = ss.insertSheet(name);
+        }
+        if (sh.getMaxRows() < 100) {
+          sh.insertRowsAfter(sh.getMaxRows(), 100 - sh.getMaxRows());
+        }
+        if (sh.getMaxColumns() < 70) {
+          sh.insertColumnsAfter(sh.getMaxColumns(), 70 - sh.getMaxColumns());
+        }
+        resultSheets.push({
+          title: sh.getName(),
+          sheetId: sh.getSheetId(),
+          columnCount: sh.getMaxColumns(),
+          rowCount: sh.getMaxRows()
+        });
+      }
+      return jsonResponse({ ok: true, sheets: resultSheets });
+    }
+
+    if (action === 'batch_write') {
+      var updates = payload.updates || [];
+      for (var k = 0; k < updates.length; k++) {
+        var u = updates[k];
+        var sheet = ss.getSheetByName(u.sheetName);
+        if (!sheet) {
+          sheet = ss.insertSheet(u.sheetName);
+        }
+        var numRows = u.values.length;
+        var numCols = (u.values[0] && u.values[0].length) || 2;
+        var neededRows = u.startRow + numRows - 1;
+        var neededCols = u.startCol + numCols - 1;
+        if (sheet.getMaxRows() < neededRows) {
+          sheet.insertRowsAfter(sheet.getMaxRows(), neededRows - sheet.getMaxRows());
+        }
+        if (sheet.getMaxColumns() < neededCols) {
+          sheet.insertColumnsAfter(sheet.getMaxColumns(), neededCols - sheet.getMaxColumns());
+        }
+        sheet.getRange(u.startRow, u.startCol, numRows, numCols).setValues(u.values);
+      }
+      return jsonResponse({ ok: true, updatedCount: updates.length });
+    }
+
+    return jsonResponse({ ok: true, message: 'Clinis Apps Script Webhook Ready' });
+  } catch (err) {
+    return jsonResponse({ ok: false, error: err && err.message ? err.message : String(err) });
+  }
+}
+
+function doGet(e) {
+  return jsonResponse({ ok: true, message: 'Clinis Google Sheets Webhook đang hoạt động' });
+}
+
+function jsonResponse(obj) {
+  return ContentService
+    .createTextOutput(JSON.stringify(obj))
+    .setMimeType(ContentService.MimeType.JSON);
+}

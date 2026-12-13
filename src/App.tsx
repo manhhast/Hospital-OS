@@ -36,6 +36,7 @@ import { QuickLockScreen } from './components/auth/QuickLockScreen';
 import { storageService } from './services/storageService';
 import { postgresSyncService, PREFERENCES_UPDATED_EVENT, type PostgresSyncState } from './services/postgresSyncService';
 import { runThreeDaySmartSync } from './services/googleSheetReportService';
+import { googleLeaveSheetService } from './services/googleLeaveSheetService';
 import { scheduleLiveContextSync, syncLiveContextToServer } from './services/aiContextService';
 import { REPORT_ARCHIVE_UPDATED_EVENT } from './services/reportArchiveService';
 import { resolveEffectiveUserAccess } from './utils/rbac';
@@ -325,6 +326,12 @@ export default function App() {
       window.removeEventListener('focus', handleFocus);
       window.clearInterval(intervalId);
     };
+  }, [isAuthenticated]);
+
+  // Background periodic auto-sync of leave schedule to Google Sheets (configurable cycle)
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    return googleLeaveSheetService.startAutoSyncScheduler();
   }, [isAuthenticated]);
 
   // Automatic 3-day smart sync on app startup (after initial PostgreSQL hydration settles if configured)

@@ -15,6 +15,8 @@ import {
   type BatchRecordChangeInput,
 } from '../../services/attendanceService';
 import { storageService } from '../../services/storageService';
+import { googleLeaveSheetService } from '../../services/googleLeaveSheetService';
+import { normalizeUnifiedLeaveRequests } from '../../utils/leaveGoogleSheetFormatter';
 import { filterActiveStaffProfiles, filterStaffForAttendancePeriod } from '../../utils/staffStatus';
 import { isStaffInAccessScope, resolveEffectiveUserAccess } from '../../utils/rbac';
 import {
@@ -298,7 +300,8 @@ export const AttendanceHubView: React.FC<AttendanceHubViewProps> = ({
     requestId: string,
     status: 'Submitted' | 'Approved' | 'Rejected' | 'Cancelled',
     reviewNote?: string,
-    overwriteConflicts = false
+    overwriteConflicts = false,
+    options?: { syncGoogleSheet?: boolean }
   ) => {
     const res = await attendanceService.transitionLeaveRequestStatus(
       requestId,
@@ -306,9 +309,10 @@ export const AttendanceHubView: React.FC<AttendanceHubViewProps> = ({
       reviewNote,
       overwriteConflicts
     );
-    setLeaveRequests((prev) =>
-      prev.map((r) => (r.id === res.request.id ? res.request : r))
+    const nextLeaveRequests = leaveRequests.map((r) =>
+      r.id === res.request.id ? res.request : r
     );
+    setLeaveRequests(nextLeaveRequests);
     if (res.syncedCells.length > 0) {
       const syncedMap = new Map(res.syncedCells.map((c) => [c.id, c]));
       setYearRecords((prev) => [
@@ -320,6 +324,54 @@ export const AttendanceHubView: React.FC<AttendanceHubViewProps> = ({
         ...res.syncedCells.filter((c) => c.year === year && c.month === month),
       ]);
     }
+
+    if (status === 'Approved' && options?.syncGoogleSheet) {
+      if (!googleLeaveSheetService.hasAnySyncChannelReady()) {
+        await googleLeaveSheetService.fetchAppsScriptConfig().catch(() => null);
+      }
+      if (!googleLeaveSheetService.hasAnySyncChannelReady()) {
+        onShowToast(
+          'Chưa đồng bộ Google Sheet',
+          'Đơn đã duyệt nội bộ, nhưng chưa cài Apps Script hoặc chưa đăng nhập Google (Drive & Sheets) để ghi lên Google Sheet.',
+          'warning'
+        );
+      } else {
+        try {
+          const firstDate = res.request.dates?.[0]?.date || '';
+          const match = firstDate.match(/^(\d{4})-(\d{1,2})/);
+          const targetYear = match ? Number(match[1]) : res.request.year || year;
+          const targetMonth = match ? Number(match[2]) : month;
+          const unified = normalizeUnifiedLeaveRequests({
+            hrLeaveRequests: storageService.getLeaveRequests(),
+            attendanceLeaveRequests: nextLeaveRequests,
+            profiles: allStaffProfiles,
+          });
+          const syncRes = await googleLeaveSheetService.syncLeaveScheduleToGoogleSheet({
+            year: targetYear,
+            month: targetMonth,
+            leaveRequests: unified,
+            attendanceLeaveRequests: nextLeaveRequests,
+            profiles: allStaffProfiles,
+          });
+          onShowToast(
+            syncRes.createdNew
+              ? `Đã tạo "${syncRes.workbookTitle}" & sheet "Lịch đăng ký nghỉ"`
+              : syncRes.createdSheetTab
+                ? `Đã thêm sheet "Lịch đăng ký nghỉ" vào "${syncRes.workbookTitle}"`
+                : `Đã cập nhật sheet "Lịch đăng ký nghỉ" trong "${syncRes.workbookTitle}"`,
+            `Tháng ${String(syncRes.month).padStart(2, '0')}/${syncRes.year} (${syncRes.syncedStaffCount} nhân sự, ${syncRes.syncedApprovedRequestsCount} đơn năm).`,
+            'success'
+          );
+        } catch (err: any) {
+          onShowToast(
+            'Duyệt thành công · Lỗi đồng bộ Google Sheet',
+            err?.message || 'Không thể ghi lịch nghỉ lên Google Sheet.',
+            'warning'
+          );
+        }
+      }
+    }
+
     return res;
   };
 

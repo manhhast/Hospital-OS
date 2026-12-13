@@ -115,6 +115,12 @@ export const initialSettings: AppSettings = {
   reportGoogleSheetId: '',
   googleSheetName: 'CLS_Database',
   googleSheetId: '',
+  leaveScheduleGoogleSheetId: '1n7yQQmninnDTVNtIZqCzUEiAI1jRHSj4VTr7pVs3KMM',
+  leaveScheduleGoogleSheetUrl:
+    'https://docs.google.com/spreadsheets/d/1n7yQQmninnDTVNtIZqCzUEiAI1jRHSj4VTr7pVs3KMM/edit?usp=sharing',
+  autoSyncLeaveToGoogleSheet: false,
+  autoSyncLeaveIntervalMinutes: 5,
+  leaveScheduleLastSyncedAt: '',
   smtpServer: 'smtp.gmail.com',
   smtpPort: 587,
   smtpUser: '',

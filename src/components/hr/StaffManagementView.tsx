@@ -8,6 +8,13 @@ import {
 } from 'lucide-react';
 import { storageService } from '../../services/storageService';
 import { attendanceService } from '../../services/attendanceService';
+import { googleDriveService, type GoogleDriveAuthState } from '../../services/googleDriveService';
+import {
+  googleLeaveSheetService,
+  normalizeAutoSyncIntervalMinutes,
+  type LeaveSheetAppsScriptConfigState,
+} from '../../services/googleLeaveSheetService';
+import { normalizeUnifiedLeaveRequests } from '../../utils/leaveGoogleSheetFormatter';
 import type { AttendanceLeaveRequest } from '../../types/attendance';
 import {
   expandIsoRangeToDateEntries,
@@ -17,7 +24,7 @@ import {
 } from '../../utils/entityLinking';
 import { 
   StaffProfile, LeaveRequest, TrainingCourse, EmploymentStatus, WorkStatusHistoryItem, CLSTitle, UserRole,
-  MedicalCertificate, DepartmentUnit, ParaclinicalRoom, User, ManagementTier, UserPermissionOverrides
+  MedicalCertificate, DepartmentUnit, ParaclinicalRoom, User, ManagementTier, UserPermissionOverrides, AppSettings
 } from '../../types/hospital';
 import { formatDateVN, getTodayISODateVN, toInputDateFormat, normalizeFlexibleDateVN, normalizeVietnamesePhone } from '../../utils/dateUtils';
 import { sanitizeExternalUrl, sanitizePhoneHref } from '../../utils/safeUrl';
@@ -180,13 +187,28 @@ export const StaffManagementView: React.FC = () => {
 
   // Modal States
   const [showLeaveModal, setShowLeaveModal] = useState(false);
+  const [editingLeave, setEditingLeave] = useState<LeaveRequest | null>(null);
   const [leaveApplicantId, setLeaveApplicantId] = useState('');
   const [leaveType, setLeaveType] = useState<'Phép năm' | 'Nghỉ ốm' | 'Nghỉ thai sản' | 'Học tập' | 'Nghỉ không lương'>('Phép năm');
   const [leaveStart, setLeaveStart] = useState('');
   const [leaveEnd, setLeaveEnd] = useState('');
+  const [leaveDuration, setLeaveDuration] = useState<'full' | 'half_morning' | 'half_afternoon'>('full');
   const [leaveReason, setLeaveReason] = useState('');
   const [substituteUser, setSubstituteUser] = useState('');
+  const [editSyncGoogleSheet, setEditSyncGoogleSheet] = useState(true);
+  const [confirmDeleteInModal, setConfirmDeleteInModal] = useState(false);
   const [leaveFeedbackMsg, setLeaveFeedbackMsg] = useState('');
+  const [leaveFeedbackLink, setLeaveFeedbackLink] = useState('');
+  const [isSyncingLeaveGoogleSheet, setIsSyncingLeaveGoogleSheet] = useState(false);
+  const [googleAuthState, setGoogleAuthState] = useState<GoogleDriveAuthState>(() =>
+    googleDriveService.getState()
+  );
+  const [appsScriptConfig, setAppsScriptConfig] = useState<LeaveSheetAppsScriptConfigState>(() =>
+    googleLeaveSheetService.getAppsScriptConfigSnapshot()
+  );
+  const [appSettings, setAppSettings] = useState<AppSettings>(() =>
+    storageService.getSettings()
+  );
 
   // Edit Staff Modal (Admin only)
   const [editingStaff, setEditingStaff] = useState<StaffProfile | null>(null);
@@ -523,10 +545,22 @@ export const StaffManagementView: React.FC = () => {
       setDepartments(storageService.getDepartments());
       setRooms(storageService.getRooms());
       setAllUsers(storageService.getUsers());
+      setAppSettings(storageService.getSettings());
     };
     loadData();
     void loadUnifiedAttendanceLeaves();
-    return storageService.subscribe(loadData);
+    const unsubStorage = storageService.subscribe(loadData);
+    const unsubGoogle = googleDriveService.subscribe(() => {
+      setGoogleAuthState(googleDriveService.getState());
+    });
+    const unsubAppsScript = googleLeaveSheetService.subscribeAppsScriptConfig(() => {
+      setAppsScriptConfig(googleLeaveSheetService.getAppsScriptConfigSnapshot());
+    });
+    return () => {
+      unsubStorage();
+      unsubGoogle();
+      unsubAppsScript();
+    };
   }, []);
 
   const getLocalTodayISO = (): string => {
@@ -551,10 +585,16 @@ export const StaffManagementView: React.FC = () => {
     return Math.max(1, diff);
   };
 
-  const computedLeaveDays = useMemo(
-    () => calculateInclusiveDays(leaveStart, leaveEnd),
-    [leaveStart, leaveEnd]
-  );
+  const computedLeaveDays = useMemo(() => {
+    const startIso = leaveStart || getLocalTodayISO();
+    const endIso = leaveEnd && leaveEnd >= startIso ? leaveEnd : startIso;
+    const entries = expandIsoRangeToDateEntries(startIso, endIso, leaveDuration);
+    if (entries.length > 0) {
+      return Math.round(entries.reduce((sum, d) => sum + (Number(d.weight) || 1), 0) * 100) / 100;
+    }
+    const rawDays = calculateInclusiveDays(leaveStart, leaveEnd);
+    return leaveDuration !== 'full' ? Math.max(0.5, rawDays - 0.5) : rawDays;
+  }, [leaveStart, leaveEnd, leaveDuration]);
 
   const currentStaffProfile = useMemo(
     () =>
@@ -653,62 +693,265 @@ export const StaffManagementView: React.FC = () => {
 
   const openCreateLeaveModal = (prefillDate?: string) => {
     const baseDate = prefillDate || getLocalTodayISO();
+    setEditingLeave(null);
+    setConfirmDeleteInModal(false);
     if (isStrictLeaveAdmin) {
       const isCurrentActive = activeProfiles.some(p => p.userId === currentUser.id);
       setLeaveApplicantId(isCurrentActive ? currentUser.id : activeProfiles[0]?.userId || '');
     } else {
       setLeaveApplicantId(currentStaffProfile?.userId || currentUser.id);
     }
+    setLeaveType('Phép năm');
     setLeaveStart(baseDate);
     setLeaveEnd(baseDate);
+    setLeaveDuration('full');
     setLeaveReason('');
     setSubstituteUser('');
     setShowLeaveModal(true);
   };
 
-  const handleApproveLeave = async (id: string, status: 'Đã phê duyệt' | 'Từ chối') => {
+  const openEditLeaveModal = (leave: LeaveRequest) => {
+    setEditingLeave(leave);
+    setConfirmDeleteInModal(false);
+    const matchedProfile = activeProfiles.find(
+      p =>
+        p.userId === leave.userId ||
+        normalizeLinkText(p.fullName) === normalizeLinkText(leave.userName)
+    );
+    setLeaveApplicantId(matchedProfile?.userId || leave.userId);
+    setLeaveType(leave.leaveType || 'Phép năm');
+    const startIso = leave.startDate || getLocalTodayISO();
+    const endIso = leave.endDate && leave.endDate >= startIso ? leave.endDate : startIso;
+    setLeaveStart(startIso);
+    setLeaveEnd(endIso);
+
+    const attMatch = attendanceLeaveRequests.find(r => r.id === leave.id);
+    const entries = attMatch?.dates || leave.dates || [];
+    const halfEntry = entries.find(
+      d => d.duration === 'half_morning' || d.duration === 'half_afternoon'
+    );
+    const inferredDuration: 'full' | 'half_morning' | 'half_afternoon' = halfEntry
+      ? halfEntry.duration
+      : leave.durationType && leave.durationType !== 'full'
+        ? leave.durationType
+        : Number(leave.totalDays) > 0 && Number(leave.totalDays) % 1 !== 0
+          ? 'half_morning'
+          : 'full';
+
+    setLeaveDuration(inferredDuration);
+    setLeaveReason(leave.reason || '');
+    setSubstituteUser(leave.substituteUserName || '');
+    setEditSyncGoogleSheet(Boolean(appSettings.autoSyncLeaveToGoogleSheet));
+    setShowLeaveModal(true);
+  };
+
+  const handleToggleAutoSyncLeaveGoogleSheet = (enabled: boolean) => {
+    const latest = storageService.getSettings();
+    const next: AppSettings = {
+      ...latest,
+      autoSyncLeaveToGoogleSheet: enabled,
+      autoSyncLeaveIntervalMinutes: normalizeAutoSyncIntervalMinutes(
+        latest.autoSyncLeaveIntervalMinutes
+      ),
+    };
+    storageService.saveSettings(next);
+    setAppSettings(next);
+  };
+
+  const handleChangeAutoSyncLeaveIntervalMinutes = (minutes: number) => {
+    const latest = storageService.getSettings();
+    const next: AppSettings = {
+      ...latest,
+      autoSyncLeaveIntervalMinutes: normalizeAutoSyncIntervalMinutes(minutes),
+    };
+    storageService.saveSettings(next);
+    setAppSettings(next);
+  };
+
+  const handleGoogleSheetSignIn = async () => {
+    const res = await googleDriveService.signInWithGoogle();
+    if (!res.success && res.message) {
+      notifyStaffBanner(res.message, 'error');
+    } else if (res.success) {
+      setLeaveFeedbackMsg(`Đã kết nối tài khoản Google (${res.email || 'Google Sheets & Drive'}).`);
+      setLeaveFeedbackLink('');
+      setTimeout(() => setLeaveFeedbackMsg(''), 4000);
+    }
+  };
+
+  const runSyncLeaveScheduleToGoogleSheet = async (params: {
+    year: number;
+    month: number;
+    nextAttendanceLeaves?: AttendanceLeaveRequest[];
+    nextHrLeaves?: LeaveRequest[];
+    prefixMessage?: string;
+  }) => {
+    setIsSyncingLeaveGoogleSheet(true);
+    try {
+      const attList = params.nextAttendanceLeaves ?? attendanceLeaveRequests;
+      const hrList = params.nextHrLeaves ?? leaveRequests;
+      const unified = normalizeUnifiedLeaveRequests({
+        hrLeaveRequests: hrList,
+        attendanceLeaveRequests: attList,
+        profiles,
+      });
+      const result = await googleLeaveSheetService.syncLeaveScheduleToGoogleSheet({
+        year: params.year,
+        month: params.month,
+        leaveRequests: unified,
+        attendanceLeaveRequests: attList,
+        profiles,
+      });
+      setAppSettings(storageService.getSettings());
+      const actionNote = result.createdNew
+        ? `Đã tạo mới file "${result.workbookTitle}" & sheet "Lịch đăng ký nghỉ" (chia sẻ công khai)`
+        : result.createdSheetTab
+          ? `Đã tạo mới sheet "Lịch đăng ký nghỉ" trong file "${result.workbookTitle}"`
+          : `Đã xóa lịch cũ & cập nhật sheet "Lịch đăng ký nghỉ" trong file "${result.workbookTitle}"`;
+      const msg = `${params.prefixMessage ? `${params.prefixMessage} · ` : ''}${actionNote} (Tháng ${String(
+        result.month
+      ).padStart(2, '0')}/${result.year}: ${result.syncedStaffCount} nhân sự, ${
+        result.syncedApprovedRequestsCount
+      } đơn năm).`;
+      setLeaveFeedbackMsg(msg);
+      setLeaveFeedbackLink(result.spreadsheetUrl);
+      if (result.shareWarning) {
+        notifyStaffBanner(result.shareWarning, 'error');
+      }
+      setTimeout(() => {
+        setLeaveFeedbackMsg('');
+        setLeaveFeedbackLink('');
+      }, 9000);
+    } catch (err: any) {
+      notifyStaffBanner(
+        err?.message || 'Không thể đồng bộ lịch đăng ký nghỉ lên Google Sheet.',
+        'error'
+      );
+    } finally {
+      setIsSyncingLeaveGoogleSheet(false);
+    }
+  };
+
+  const handleSyncGoogleSheetNow = async (targetYear: number, targetMonth: number) => {
+    await runSyncLeaveScheduleToGoogleSheet({
+      year: targetYear,
+      month: targetMonth,
+    });
+  };
+
+  const resolveMonthYearForLeave = (leave?: LeaveRequest | null): { year: number; month: number } => {
+    const raw = leave?.startDate || '';
+    const m = raw.match(/^(\d{4})-(\d{1,2})/);
+    if (m) {
+      return {
+        year: Number(m[1]) || new Date().getFullYear(),
+        month: Math.min(12, Math.max(1, Number(m[2]) || new Date().getMonth() + 1)),
+      };
+    }
+    const now = new Date();
+    return { year: now.getFullYear(), month: now.getMonth() + 1 };
+  };
+
+  const handleApproveLeave = async (
+    id: string,
+    status: 'Đã phê duyệt' | 'Từ chối',
+    options?: { syncGoogleSheet?: boolean }
+  ) => {
     if (!canApproveLeave) {
       setLeaveFeedbackMsg('Chỉ Admin hoặc Trưởng / Phó khoa mới có quyền phê duyệt đơn đăng ký nghỉ.');
+      setLeaveFeedbackLink('');
       setTimeout(() => setLeaveFeedbackMsg(''), 4000);
       return;
     }
+
+    const targetUnified = unifiedLeaveRequests.find((r) => r.id === id) || null;
+    let nextAttendanceList = attendanceLeaveRequests;
+    let nextHrList = leaveRequests;
+    let approvedBaseMsg = '';
 
     const existsInAttendance = attendanceLeaveRequests.some((r) => r.id === id);
     if (existsInAttendance) {
       try {
         const nextStatus = status === 'Đã phê duyệt' ? 'Approved' : 'Rejected';
         const res = await attendanceService.transitionLeaveRequestStatus(id, nextStatus);
-        setAttendanceLeaveRequests((prev) =>
-          prev.map((r) => (r.id === res.request.id ? res.request : r))
+        nextAttendanceList = attendanceLeaveRequests.map((r) =>
+          r.id === res.request.id ? res.request : r
         );
+        setAttendanceLeaveRequests(nextAttendanceList);
         if (status === 'Đã phê duyệt') {
           const syncedCount = res.syncedCells?.length || 0;
           const conflictCount = res.skippedConflicts?.length || 0;
-          setLeaveFeedbackMsg(
+          approvedBaseMsg =
             conflictCount > 0
-              ? `Đã duyệt đơn & đồng bộ ${syncedCount} ô công (${conflictCount} ngày đã có ký hiệu khác trên bảng chấm công).`
-              : `Đã duyệt đơn & tự động đồng bộ ${syncedCount} ngày lên Bảng chấm công.`
-          );
+              ? `Đã duyệt đơn & đồng bộ ${syncedCount} ô công (${conflictCount} ngày đã có ký hiệu khác trên bảng chấm công)`
+              : `Đã duyệt đơn & tự động đồng bộ ${syncedCount} ngày lên Bảng chấm công`;
         } else {
-          setLeaveFeedbackMsg('Đã từ chối đơn đăng ký nghỉ.');
+          approvedBaseMsg = 'Đã từ chối đơn đăng ký nghỉ.';
         }
-        setTimeout(() => setLeaveFeedbackMsg(''), 5500);
       } catch (err: any) {
         notifyStaffBanner(err?.message || 'Không thể cập nhật trạng thái đơn nghỉ phép.', 'error');
+        return;
       }
     }
 
     // Keep legacy local store synced if present
     if (leaveRequests.some((r) => r.id === id)) {
-      storageService.updateLeaveStatus(id, status, storageService.getCurrentUser().name);
+      const approverName = storageService.getCurrentUser().name;
+      storageService.updateLeaveStatus(id, status, approverName);
+      nextHrList = leaveRequests.map((r) =>
+        r.id === id ? { ...r, status, approvedBy: approverName } : r
+      );
+      if (!approvedBaseMsg) {
+        approvedBaseMsg =
+          status === 'Đã phê duyệt' ? 'Đã duyệt đơn đăng ký nghỉ' : 'Đã từ chối đơn đăng ký nghỉ.';
+      }
+    }
+
+    const shouldSyncGoogle =
+      status === 'Đã phê duyệt' &&
+      (options?.syncGoogleSheet ?? Boolean(storageService.getSettings().autoSyncLeaveToGoogleSheet));
+
+    if (shouldSyncGoogle) {
+      if (!googleLeaveSheetService.hasAnySyncChannelReady()) {
+        await googleLeaveSheetService.fetchAppsScriptConfig().catch(() => null);
+      }
+      if (googleLeaveSheetService.hasAnySyncChannelReady()) {
+        const { year: targetYear, month: targetMonth } = resolveMonthYearForLeave(targetUnified);
+        await runSyncLeaveScheduleToGoogleSheet({
+          year: targetYear,
+          month: targetMonth,
+          nextAttendanceLeaves: nextAttendanceList,
+          nextHrLeaves: nextHrList,
+          prefixMessage: approvedBaseMsg || 'Đã phê duyệt đơn nghỉ',
+        });
+        return;
+      }
+    }
+
+    if (approvedBaseMsg) {
+      setLeaveFeedbackMsg(
+        shouldSyncGoogle
+          ? `${approvedBaseMsg}. Lưu ý: Cần cài Apps Script (không cần ĐN Google) hoặc đăng nhập Google để đồng bộ lên Google Sheet.`
+          : `${approvedBaseMsg}.`
+      );
+      setLeaveFeedbackLink('');
+      setTimeout(() => setLeaveFeedbackMsg(''), 5500);
     }
   };
 
-  const handleDeleteLeave = async (id: string) => {
+  const handleDeleteLeave = async (
+    id: string,
+    options?: { syncGoogleSheet?: boolean }
+  ) => {
+    const targetUnified = unifiedLeaveRequests.find((r) => r.id === id) || null;
+    let nextAttendanceList = attendanceLeaveRequests;
+    let nextHrList = leaveRequests;
+
     if (attendanceLeaveRequests.some((r) => r.id === id)) {
       try {
         await attendanceService.deleteLeaveRequest(id);
-        setAttendanceLeaveRequests((prev) => prev.filter((r) => r.id !== id));
+        nextAttendanceList = attendanceLeaveRequests.filter((r) => r.id !== id);
+        setAttendanceLeaveRequests(nextAttendanceList);
       } catch (err: any) {
         notifyStaffBanner(err?.message || 'Không thể xóa đơn nghỉ trên hệ thống chấm công.', 'error');
         return;
@@ -716,12 +959,32 @@ export const StaffManagementView: React.FC = () => {
     }
     if (leaveRequests.some((r) => r.id === id)) {
       storageService.deleteLeaveRequest(id);
+      nextHrList = leaveRequests.filter((r) => r.id !== id);
     }
+
+    if (options?.syncGoogleSheet && targetUnified?.status === 'Đã phê duyệt') {
+      if (!googleLeaveSheetService.hasAnySyncChannelReady()) {
+        await googleLeaveSheetService.fetchAppsScriptConfig().catch(() => null);
+      }
+      if (googleLeaveSheetService.hasAnySyncChannelReady()) {
+        const { year: targetYear, month: targetMonth } = resolveMonthYearForLeave(targetUnified);
+        await runSyncLeaveScheduleToGoogleSheet({
+          year: targetYear,
+          month: targetMonth,
+          nextAttendanceLeaves: nextAttendanceList,
+          nextHrLeaves: nextHrList,
+          prefixMessage: 'Đã xóa đơn nghỉ',
+        });
+        return;
+      }
+    }
+
     setLeaveFeedbackMsg('Đã xóa đơn đăng ký nghỉ khỏi lịch và hệ thống chấm công.');
+    setLeaveFeedbackLink('');
     setTimeout(() => setLeaveFeedbackMsg(''), 4000);
   };
 
-  const handleCreateLeaveRequest = async (e: React.FormEvent) => {
+  const handleSaveLeaveRequest = async (e: React.FormEvent) => {
     e.preventDefault();
     const currUser = storageService.getCurrentUser();
     const ownProfile = profiles.find(
@@ -729,24 +992,91 @@ export const StaffManagementView: React.FC = () => {
         p.userId === currUser.id ||
         (currUser.name && p.fullName.trim().toLowerCase() === currUser.name.trim().toLowerCase())
     );
-    const selectedStaff = isStrictLeaveAdmin
-      ? activeProfiles.find(p => p.userId === leaveApplicantId)
+    const canPickOtherStaff = isStrictLeaveAdmin || Boolean(editingLeave && canApproveLeave);
+    const selectedStaff = canPickOtherStaff
+      ? activeProfiles.find(
+          p =>
+            p.userId === leaveApplicantId ||
+            (editingLeave && normalizeLinkText(p.fullName) === normalizeLinkText(editingLeave.userName))
+        )
       : ownProfile;
     const normalizedStart = leaveStart || getLocalTodayISO();
     const normalizedEnd = leaveEnd && leaveEnd >= normalizedStart ? leaveEnd : normalizedStart;
-    const dateEntries = expandIsoRangeToDateEntries(normalizedStart, normalizedEnd);
-    const totalDays = dateEntries.length || calculateInclusiveDays(normalizedStart, normalizedEnd);
+    const dateEntries = expandIsoRangeToDateEntries(normalizedStart, normalizedEnd, leaveDuration);
+    const totalDays =
+      Math.round(dateEntries.reduce((sum, d) => sum + (Number(d.weight) || 1), 0) * 100) / 100 ||
+      calculateInclusiveDays(normalizedStart, normalizedEnd);
 
-    const applicantId = isStrictLeaveAdmin ? (selectedStaff?.userId || currUser.id) : (ownProfile?.userId || currUser.id);
-    const applicantName = isStrictLeaveAdmin ? (selectedStaff?.fullName || currUser.name) : (ownProfile?.fullName || currUser.name);
+    const applicantId = canPickOtherStaff
+      ? (selectedStaff?.userId || editingLeave?.userId || currUser.id)
+      : (ownProfile?.userId || currUser.id);
+    const applicantName = canPickOtherStaff
+      ? (selectedStaff?.fullName || editingLeave?.userName || currUser.name)
+      : (ownProfile?.fullName || currUser.name);
     const applicantDept = selectedStaff?.room || selectedStaff?.departmentSection || currUser.department || 'Khoa Cận Lâm Sàng';
     const subProfile = activeProfiles.find(
       p => p.fullName.trim().toLowerCase() === substituteUser.trim().toLowerCase()
     );
     const mappedCat = mapCalendarLeaveCategoryToAttendance(leaveType);
+    const durationLabel =
+      leaveDuration === 'half_morning'
+        ? ' (nửa sáng)'
+        : leaveDuration === 'half_afternoon'
+          ? ' (nửa chiều)'
+          : '';
+
+    const isLegacyLocalOnlyEdit = Boolean(
+      editingLeave &&
+        !attendanceLeaveRequests.some(r => r.id === editingLeave.id) &&
+        leaveRequests.some(r => r.id === editingLeave.id)
+    );
+
+    if (isLegacyLocalOnlyEdit && editingLeave) {
+      const updatedLegacy: LeaveRequest = {
+        ...editingLeave,
+        userId: applicantId,
+        userName: applicantName,
+        userRole: selectedStaff?.title || editingLeave.userRole || 'Nhân viên',
+        leaveType,
+        startDate: normalizedStart,
+        endDate: normalizedEnd,
+        totalDays,
+        durationType: leaveDuration,
+        dates: dateEntries,
+        reason: leaveReason.trim(),
+        substituteUserId: subProfile?.userId,
+        substituteUserName: substituteUser.trim() || undefined,
+      };
+      storageService.saveLeaveRequest(updatedLegacy);
+      const nextHrList = leaveRequests.map(r => (r.id === updatedLegacy.id ? updatedLegacy : r));
+      setLeaveRequests(nextHrList);
+      setShowLeaveModal(false);
+      setEditingLeave(null);
+      setLeaveReason('');
+      if (updatedLegacy.status === 'Đã phê duyệt' && editSyncGoogleSheet) {
+        if (!googleLeaveSheetService.hasAnySyncChannelReady()) {
+          await googleLeaveSheetService.fetchAppsScriptConfig().catch(() => null);
+        }
+        if (googleLeaveSheetService.hasAnySyncChannelReady()) {
+          const { year: targetYear, month: targetMonth } = resolveMonthYearForLeave(updatedLegacy);
+          await runSyncLeaveScheduleToGoogleSheet({
+            year: targetYear,
+            month: targetMonth,
+            nextAttendanceLeaves: attendanceLeaveRequests,
+            nextHrLeaves: nextHrList,
+            prefixMessage: `Đã cập nhật đơn nghỉ (${totalDays} ngày${durationLabel})`,
+          });
+          return;
+        }
+      }
+      setLeaveFeedbackMsg(`Đã cập nhật đơn nghỉ (${totalDays} ngày${durationLabel}) cho ${updatedLegacy.userName}.`);
+      setTimeout(() => setLeaveFeedbackMsg(''), 5000);
+      return;
+    }
 
     try {
       const saved = await attendanceService.saveLeaveRequest({
+        id: editingLeave?.id,
         userId: applicantId,
         userName: applicantName,
         department: applicantDept,
@@ -759,14 +1089,45 @@ export const StaffManagementView: React.FC = () => {
         reason: leaveReason.trim(),
         substituteUserId: subProfile?.userId,
         substituteUserName: substituteUser.trim() || undefined,
-        status: 'Submitted',
+        status: editingLeave?.status === 'Đã phê duyệt' ? 'Approved' : 'Submitted',
       });
-      setAttendanceLeaveRequests((prev) => [saved, ...prev.filter((r) => r.id !== saved.id)]);
+      const nextAttendanceList = [saved, ...attendanceLeaveRequests.filter(r => r.id !== saved.id)];
+      setAttendanceLeaveRequests(nextAttendanceList);
+      const wasEditing = Boolean(editingLeave);
+      const wasApproved = editingLeave?.status === 'Đã phê duyệt';
       setShowLeaveModal(false);
+      setEditingLeave(null);
       setLeaveReason('');
-      setLeaveFeedbackMsg(`Đã đăng ký lịch nghỉ (${totalDays} ngày) cho ${saved.userName} và đồng bộ sang mục Đăng ký nghỉ phép năm.`);
+
+      if (wasEditing && wasApproved && editSyncGoogleSheet) {
+        if (!googleLeaveSheetService.hasAnySyncChannelReady()) {
+          await googleLeaveSheetService.fetchAppsScriptConfig().catch(() => null);
+        }
+        if (googleLeaveSheetService.hasAnySyncChannelReady()) {
+          const mappedSaved = mapAttendanceLeaveToCalendarItem(saved, profiles);
+          const { year: targetYear, month: targetMonth } = resolveMonthYearForLeave(mappedSaved);
+          await runSyncLeaveScheduleToGoogleSheet({
+            year: targetYear,
+            month: targetMonth,
+            nextAttendanceLeaves: nextAttendanceList,
+            nextHrLeaves: leaveRequests,
+            prefixMessage: `Đã cập nhật đơn nghỉ (${totalDays} ngày${durationLabel}) cho ${saved.userName}`,
+          });
+          return;
+        }
+      }
+
+      setLeaveFeedbackMsg(
+        wasEditing
+          ? `Đã cập nhật đơn nghỉ (${totalDays} ngày${durationLabel}) cho ${saved.userName}${wasApproved ? ' và đồng bộ lại bảng chấm công' : ''}.`
+          : `Đã đăng ký lịch nghỉ (${totalDays} ngày${durationLabel}) cho ${saved.userName} và đồng bộ sang mục Đăng ký nghỉ phép năm.`
+      );
       setTimeout(() => setLeaveFeedbackMsg(''), 5500);
-    } catch {
+    } catch (err: any) {
+      if (editingLeave) {
+        notifyStaffBanner(err?.message || 'Không thể cập nhật đơn đăng ký nghỉ phép.', 'error');
+        return;
+      }
       // Fallback to localStorage only if backend endpoint unreachable
       const newReq: LeaveRequest = {
         id: `LR-${Date.now()}`,
@@ -777,6 +1138,8 @@ export const StaffManagementView: React.FC = () => {
         startDate: normalizedStart,
         endDate: normalizedEnd,
         totalDays,
+        durationType: leaveDuration,
+        dates: dateEntries,
         reason: leaveReason.trim(),
         substituteUserId: subProfile?.userId,
         substituteUserName: substituteUser.trim() || undefined,
@@ -786,7 +1149,7 @@ export const StaffManagementView: React.FC = () => {
       storageService.saveLeaveRequest(newReq);
       setShowLeaveModal(false);
       setLeaveReason('');
-      setLeaveFeedbackMsg(`Đã đăng ký lịch nghỉ (${totalDays} ngày) cho ${newReq.userName}. Đơn đang chờ phê duyệt.`);
+      setLeaveFeedbackMsg(`Đã đăng ký lịch nghỉ (${totalDays} ngày${durationLabel}) cho ${newReq.userName}. Đơn đang chờ phê duyệt.`);
       setTimeout(() => setLeaveFeedbackMsg(''), 5000);
     }
   };
@@ -2357,13 +2720,26 @@ export const StaffManagementView: React.FC = () => {
           <>
             {leaveFeedbackMsg && (
               <div className="mx-5 sm:mx-6 mt-5 px-4 py-2.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200 text-xs font-semibold flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
                   <span>{leaveFeedbackMsg}</span>
+                  {leaveFeedbackLink && (
+                    <a
+                      href={sanitizeExternalUrl(leaveFeedbackLink, { fallback: '#' })}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="underline font-bold text-[#155A9C] dark:text-sky-300 hover:opacity-80 whitespace-nowrap"
+                    >
+                      Mở Google Sheet công khai ↗
+                    </a>
+                  )}
                 </div>
                 <button
                   type="button"
-                  onClick={() => setLeaveFeedbackMsg('')}
+                  onClick={() => {
+                    setLeaveFeedbackMsg('');
+                    setLeaveFeedbackLink('');
+                  }}
                   className="p-1 text-emerald-600 dark:text-emerald-400 hover:text-emerald-900 dark:hover:text-emerald-200 cursor-pointer"
                 >
                   <X className="w-3.5 h-3.5" />
@@ -2379,8 +2755,32 @@ export const StaffManagementView: React.FC = () => {
               canApproveLeave={canApproveLeave}
               currentUserId={currentUser.id}
               onOpenCreateModal={openCreateLeaveModal}
+              onOpenEditModal={openEditLeaveModal}
               onApproveLeave={handleApproveLeave}
               onDeleteLeave={handleDeleteLeave}
+              autoSyncGoogleSheet={Boolean(appSettings.autoSyncLeaveToGoogleSheet)}
+              autoSyncIntervalMinutes={normalizeAutoSyncIntervalMinutes(
+                appSettings.autoSyncLeaveIntervalMinutes
+              )}
+              onToggleAutoSyncGoogleSheet={handleToggleAutoSyncLeaveGoogleSheet}
+              onChangeAutoSyncIntervalMinutes={handleChangeAutoSyncLeaveIntervalMinutes}
+              googleSheetUrl={appSettings.leaveScheduleGoogleSheetUrl}
+              googleSheetLastSyncedAt={appSettings.leaveScheduleLastSyncedAt}
+              isSyncingGoogleSheet={isSyncingLeaveGoogleSheet}
+              googleAuthState={googleAuthState}
+              appsScriptConfig={appsScriptConfig}
+              onSaveAppsScriptUrl={async (url) => {
+                const saved = await googleLeaveSheetService.saveAppsScriptUrl(url);
+                setAppsScriptConfig(saved);
+                notifyStaffBanner(
+                  saved.hasAppsScriptUrl
+                    ? 'Đã lưu URL Apps Script Web App. Hệ thống sẵn sàng đồng bộ lịch nghỉ không cần đăng nhập Google.'
+                    : 'Đã xóa URL Apps Script Web App.',
+                  'success'
+                );
+              }}
+              onGoogleSignIn={handleGoogleSheetSignIn}
+              onSyncGoogleSheetNow={handleSyncGoogleSheetNow}
             />
           </>
         )}
@@ -5687,40 +6087,56 @@ export const StaffManagementView: React.FC = () => {
         </div>
       )}
 
-      {/* Leave Modal */}
+      {/* Leave Modal (Create / Edit) */}
       {showLeaveModal && (
         <div
           className="fixed inset-0 bg-slate-900/50 backdrop-blur-xs z-50 flex items-center justify-center p-4 animate-fadeIn"
-          onClick={() => setShowLeaveModal(false)}
+          onClick={() => {
+            setShowLeaveModal(false);
+            setEditingLeave(null);
+            setConfirmDeleteInModal(false);
+          }}
         >
           <div
-            className="bg-white dark:bg-slate-900 rounded-xl max-w-md w-full p-5 space-y-4 shadow-xl border border-[#DFE7F0] dark:border-slate-800 transition-colors"
+            className="bg-white dark:bg-slate-900 rounded-xl max-w-md w-full p-5 space-y-4 shadow-xl border border-[#DFE7F0] dark:border-slate-800 transition-colors max-h-[92vh] overflow-y-auto"
             onClick={e => e.stopPropagation()}
           >
             <div className="flex items-center justify-between gap-2 pb-3 border-b border-[#DFE7F0] dark:border-slate-800">
               <div className="flex items-center gap-2.5">
                 <div className="w-9 h-9 rounded-lg bg-[#EAF4FF] dark:bg-blue-950/70 text-[#1976D2] dark:text-blue-400 flex items-center justify-center">
-                  <Calendar className="w-4 h-4" />
+                  {editingLeave ? <Edit3 className="w-4 h-4" /> : <Calendar className="w-4 h-4" />}
                 </div>
                 <div>
                   <h3 className="text-sm font-bold text-[#263445] dark:text-white">
-                    Đăng Ký Lịch Nghỉ / Đi Học
+                    {editingLeave ? 'Chỉnh Sửa Đăng Ký Nghỉ / Đi Học' : 'Đăng Ký Lịch Nghỉ / Đi Học'}
                   </h3>
                   <p className="text-[11px] text-[#718096] dark:text-slate-400">
-                    Bổ sung đơn trực tiếp lên lịch đăng ký nghỉ của khoa
+                    {editingLeave
+                      ? 'Cập nhật lại số ngày, nghỉ nửa ngày hoặc loại nghỉ phép'
+                      : 'Bổ sung đơn trực tiếp lên lịch đăng ký nghỉ của khoa'}
                   </p>
                 </div>
               </div>
               <button
                 type="button"
-                onClick={() => setShowLeaveModal(false)}
+                onClick={() => {
+                  setShowLeaveModal(false);
+                  setEditingLeave(null);
+                  setConfirmDeleteInModal(false);
+                }}
                 className="p-1.5 rounded-lg text-[#718096] hover:text-[#263445] dark:hover:text-slate-200 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
+
+            {editingLeave?.status === 'Đã phê duyệt' && (
+              <div className="px-3 py-2 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-[11px] text-emerald-800 dark:text-emerald-200">
+                Đơn đã ở trạng thái <strong>Đã phê duyệt</strong>. Khi lưu, bảng chấm công và lịch nghỉ sẽ tự động cập nhật theo nội dung mới.
+              </div>
+            )}
             
-            <form onSubmit={handleCreateLeaveRequest} className="space-y-4 text-xs">
+            <form onSubmit={handleSaveLeaveRequest} className="space-y-4 text-xs">
               {isStrictLeaveAdmin && activeProfiles.length > 0 ? (
                 <div>
                   <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
@@ -5741,33 +6157,52 @@ export const StaffManagementView: React.FC = () => {
                     Cán bộ đăng ký nghỉ:
                   </div>
                   <div className="text-xs font-bold text-slate-900 dark:text-white mt-0.5">
-                    {currentStaffProfile?.fullName || currentUser.name}
+                    {editingLeave?.userName || currentStaffProfile?.fullName || currentUser.name}
                     <span className="font-normal text-slate-500 dark:text-slate-400">
-                      {' '}· {currentStaffProfile?.title || currentUser.title || 'Nhân viên'}
+                      {' '}· {editingLeave?.userRole || currentStaffProfile?.title || currentUser.title || 'Nhân viên'}
                     </span>
                   </div>
-                  <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
-                    Chỉ Admin mới có quyền tạo đăng ký nghỉ cho người khác trong khoa.
-                  </p>
+                  {!editingLeave && (
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                      Chỉ Admin mới có quyền tạo đăng ký nghỉ cho người khác trong khoa.
+                    </p>
+                  )}
                 </div>
               )}
 
               <div>
-                <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Loại nghỉ phép:</label>
-                <select
-                  value={leaveType}
-                  onChange={e => setLeaveType(e.target.value as any)}
-                  className="w-full p-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl outline-none text-slate-800 dark:text-slate-100"
-                >
-                  <option value="Phép năm">Nghỉ phép năm</option>
-                  <option value="Học tập">Đi học CME / Tập huấn</option>
-                  <option value="Nghỉ ốm">Nghỉ ốm / Điều trị</option>
-                  <option value="Nghỉ thai sản">Nghỉ thai sản</option>
-                  <option value="Nghỉ không lương">Nghỉ không lương</option>
-                </select>
+                <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1.5">Loại nghỉ phép:</label>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {[
+                    { value: 'Phép năm', label: 'Nghỉ phép năm', dot: 'bg-emerald-500', active: 'border-emerald-500 bg-emerald-50 text-emerald-900 dark:bg-emerald-950/60 dark:text-emerald-200' },
+                    { value: 'Học tập', label: 'Đi học CME / Tập huấn', dot: 'bg-sky-500', active: 'border-sky-500 bg-sky-50 text-sky-900 dark:bg-sky-950/60 dark:text-sky-200' },
+                    { value: 'Nghỉ ốm', label: 'Nghỉ ốm / Điều trị', dot: 'bg-amber-500', active: 'border-amber-500 bg-amber-50 text-amber-900 dark:bg-amber-950/60 dark:text-amber-200' },
+                    { value: 'Nghỉ thai sản', label: 'Nghỉ thai sản', dot: 'bg-purple-500', active: 'border-purple-500 bg-purple-50 text-purple-900 dark:bg-purple-950/60 dark:text-purple-200' },
+                    { value: 'Nghỉ không lương', label: 'Nghỉ không lương', dot: 'bg-[#1976D2]', active: 'border-[#1976D2] bg-[#DCEEFF]/80 text-[#0F3D73] dark:bg-blue-950/60 dark:text-blue-200' },
+                  ].map((opt) => {
+                    const selected = leaveType === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={() => setLeaveType(opt.value as LeaveRequest['leaveType'])}
+                        className={`px-2.5 py-2 rounded-lg border text-left font-semibold flex items-center gap-2 transition-all cursor-pointer ${
+                          opt.value === 'Nghỉ không lương' ? 'col-span-2' : ''
+                        } ${
+                          selected
+                            ? opt.active
+                            : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${opt.dot}`} />
+                        <span className="truncate">{opt.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
 
-              <div className="space-y-2">
+              <div className="space-y-2.5">
                 <div className="grid grid-cols-2 gap-3">
                   <div>
                     <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Từ ngày:</label>
@@ -5797,9 +6232,60 @@ export const StaffManagementView: React.FC = () => {
                     />
                   </div>
                 </div>
+
+                {/* Half-day / Full-day duration selector */}
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    {!leaveEnd || leaveEnd === leaveStart
+                      ? 'Thời lượng nghỉ (Cả ngày / Nửa ngày):'
+                      : 'Buổi nghỉ ngày cuối (tùy chọn nghỉ thêm nửa ngày):'}
+                  </label>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {[
+                      {
+                        value: 'full' as const,
+                        label: !leaveEnd || leaveEnd === leaveStart ? 'Cả ngày (1.0)' : 'Đủ cả ngày',
+                      },
+                      {
+                        value: 'half_morning' as const,
+                        label: !leaveEnd || leaveEnd === leaveStart ? 'Nửa sáng (0.5)' : 'Ngày cuối ½ sáng',
+                      },
+                      {
+                        value: 'half_afternoon' as const,
+                        label: !leaveEnd || leaveEnd === leaveStart ? 'Nửa chiều (0.5)' : 'Ngày cuối ½ chiều',
+                      },
+                    ].map((opt) => {
+                      const active = leaveDuration === opt.value;
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          onClick={() => setLeaveDuration(opt.value)}
+                          className={`px-2 py-2 rounded-lg border text-[11px] font-semibold text-center transition-all cursor-pointer ${
+                            active
+                              ? opt.value === 'full'
+                                ? 'bg-[#1976D2] text-white border-[#1976D2]'
+                                : 'bg-indigo-600 text-white border-indigo-600'
+                              : 'bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
                 <div className="flex items-center justify-between px-3 py-1.5 rounded-lg bg-[#EAF4FF] dark:bg-blue-950/40 border border-[#1976D2]/20 dark:border-blue-900/60 text-[11px]">
                   <span className="text-[#263445] dark:text-slate-300">Tổng thời gian đăng ký:</span>
-                  <strong className="text-[#155A9C] dark:text-blue-300 tabular-nums">{computedLeaveDays} ngày</strong>
+                  <div className="flex items-center gap-1.5">
+                    {leaveDuration !== 'full' && (
+                      <span className="px-1.5 py-0.5 rounded bg-indigo-100 dark:bg-indigo-900/70 text-indigo-800 dark:text-indigo-200 font-semibold text-[10px]">
+                        {leaveDuration === 'half_morning' ? '½ Sáng' : '½ Chiều'}
+                      </span>
+                    )}
+                    <strong className="text-[#155A9C] dark:text-blue-300 tabular-nums">{computedLeaveDays} ngày</strong>
+                  </div>
                 </div>
                 {modalShiftConflicts.length > 0 && (
                   <div className="flex items-start gap-2 px-3 py-2 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-[11px] text-amber-800 dark:text-amber-300">
@@ -5837,20 +6323,91 @@ export const StaffManagementView: React.FC = () => {
                 />
               </div>
 
-              <div className="flex justify-end gap-2 pt-3 border-t border-[#DFE7F0] dark:border-slate-800">
-                <button
-                  type="button"
-                  onClick={() => setShowLeaveModal(false)}
-                  className="px-4 py-2 bg-[#F4F7FB] dark:bg-slate-800 text-[#263445] dark:text-slate-300 border border-[#DFE7F0] dark:border-slate-700 rounded-lg font-semibold hover:bg-[#DFE7F0]/60 dark:hover:bg-slate-700 transition-all cursor-pointer"
-                >
-                  Hủy
-                </button>
-                <button
-                  type="submit"
-                  className="px-4 py-2 bg-[#1976D2] text-white rounded-lg font-semibold hover:bg-[#155A9C] transition-all cursor-pointer"
-                >
-                  Xác Nhận Đăng Ký
-                </button>
+              {editingLeave?.status === 'Đã phê duyệt' && (
+                <label className="flex items-start gap-2 p-2.5 rounded-lg bg-[#F4F7FB] dark:bg-slate-800/70 border border-[#DFE7F0] dark:border-slate-700 text-[11px] text-[#263445] dark:text-slate-200 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={editSyncGoogleSheet}
+                    onChange={(e) => setEditSyncGoogleSheet(e.target.checked)}
+                    className="mt-0.5 w-3.5 h-3.5 rounded border-slate-300 text-[#1976D2] cursor-pointer"
+                  />
+                  <span>
+                    Đồng bộ cập nhật ngay lên Google Sheet <strong>&ldquo;Lịch đăng ký nghỉ&rdquo;</strong>
+                  </span>
+                </label>
+              )}
+
+              {editingLeave && confirmDeleteInModal && (
+                <div className="p-3 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 space-y-2 text-xs">
+                  <p className="text-rose-800 dark:text-rose-200 font-medium">
+                    Xác nhận xóa đơn nghỉ của <strong>{editingLeave.userName}</strong> ({editingLeave.totalDays} ngày)?
+                    {editingLeave.status === 'Đã phê duyệt' && ' Lịch chấm công liên kết sẽ tự động được gỡ bỏ.'}
+                  </p>
+                  <div className="flex justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteInModal(false)}
+                      className="px-3 py-1.5 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 font-semibold cursor-pointer"
+                    >
+                      Không
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const target = editingLeave;
+                        setShowLeaveModal(false);
+                        setEditingLeave(null);
+                        setConfirmDeleteInModal(false);
+                        void handleDeleteLeave(target.id, {
+                          syncGoogleSheet:
+                            target.status === 'Đã phê duyệt' ? editSyncGoogleSheet : false,
+                        });
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-semibold flex items-center gap-1 cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Xác nhận xóa</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <div className="flex items-center justify-between gap-2 pt-3 border-t border-[#DFE7F0] dark:border-slate-800">
+                <div>
+                  {editingLeave &&
+                    (isStrictLeaveAdmin ||
+                      canApproveLeave ||
+                      (editingLeave.userId === currentUser.id && editingLeave.status !== 'Đã phê duyệt')) &&
+                    !confirmDeleteInModal && (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteInModal(true)}
+                        className="px-3 py-2 bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-400 border border-rose-200 dark:border-rose-800/70 rounded-lg font-semibold hover:bg-rose-100 dark:hover:bg-rose-950/70 transition-all inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Xóa</span>
+                      </button>
+                    )}
+                </div>
+                <div className="flex items-center gap-2 ml-auto">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowLeaveModal(false);
+                      setEditingLeave(null);
+                      setConfirmDeleteInModal(false);
+                    }}
+                    className="px-4 py-2 bg-[#F4F7FB] dark:bg-slate-800 text-[#263445] dark:text-slate-300 border border-[#DFE7F0] dark:border-slate-700 rounded-lg font-semibold hover:bg-[#DFE7F0]/60 dark:hover:bg-slate-700 transition-all cursor-pointer"
+                  >
+                    Hủy
+                  </button>
+                  <button
+                    type="submit"
+                    className="px-4 py-2 bg-[#1976D2] text-white rounded-lg font-semibold hover:bg-[#155A9C] transition-all cursor-pointer"
+                  >
+                    {editingLeave ? 'Lưu Thay Đổi' : 'Xác Nhận Đăng Ký'}
+                  </button>
+                </div>
               </div>
             </form>
           </div>

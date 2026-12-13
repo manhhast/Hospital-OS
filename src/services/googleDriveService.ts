@@ -15,12 +15,14 @@ import { postgresSyncService } from './postgresSyncService';
 import { sanitizeExternalUrl } from '../utils/safeUrl';
 
 const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive';
+const SHEETS_SCOPE = 'https://www.googleapis.com/auth/spreadsheets';
 const PLACEHOLDER_FOLDER_ID = '1CLSWorkHub_MainFolder_GoogleDrive_ID';
 
 export interface GoogleDriveAuthState {
   isSignedIn: boolean;
   isSigningIn: boolean;
   hasAccessToken: boolean;
+  hasSheetsScope: boolean;
   userEmail: string | null;
   userName: string | null;
   userPhoto: string | null;
@@ -54,6 +56,7 @@ export interface DriveDiagnosticReport {
 
 // Strict in-memory OAuth access token cache ONLY (never persisted to localStorage or sessionStorage).
 let cachedAccessToken: string | null = null;
+let cachedHasSheetsScope = false;
 let oauthApp: FirebaseApp | null = null;
 let oauthAuth: Auth | null = null;
 let authListenerInitialized = false;
@@ -104,6 +107,7 @@ class GoogleDriveService {
     isSignedIn: false,
     isSigningIn: false,
     hasAccessToken: false,
+    hasSheetsScope: false,
     userEmail: null,
     userName: null,
     userPhoto: null,
@@ -122,9 +126,11 @@ class GoogleDriveService {
       onAuthStateChanged(auth, (user: User | null) => {
         if (!user) {
           cachedAccessToken = null;
+          cachedHasSheetsScope = false;
           this.setState({
             isSignedIn: false,
             hasAccessToken: false,
+            hasSheetsScope: false,
             userEmail: null,
             userName: null,
             userPhoto: null
@@ -133,6 +139,7 @@ class GoogleDriveService {
           this.setState({
             isSignedIn: true,
             hasAccessToken: Boolean(cachedAccessToken),
+            hasSheetsScope: Boolean(cachedAccessToken && cachedHasSheetsScope),
             userEmail: user.email,
             userName: user.displayName,
             userPhoto: user.photoURL
@@ -171,6 +178,19 @@ class GoogleDriveService {
     return Boolean(this.state.isSignedIn && cachedAccessToken);
   }
 
+  public hasActiveSheetsSession(): boolean {
+    return Boolean(this.state.isSignedIn && cachedAccessToken && cachedHasSheetsScope);
+  }
+
+  public invalidateAccessToken(): void {
+    cachedAccessToken = null;
+    cachedHasSheetsScope = false;
+    this.setState({
+      hasAccessToken: false,
+      hasSheetsScope: false
+    });
+  }
+
   public async signInWithGoogle(): Promise<{ success: boolean; email?: string; message?: string }> {
     this.ensureAuthListener();
     this.setState({ isSigningIn: true, errorMessage: null });
@@ -179,6 +199,7 @@ class GoogleDriveService {
       const auth = getOAuthAuth();
       const provider = new GoogleAuthProvider();
       provider.addScope(DRIVE_SCOPE);
+      provider.addScope(SHEETS_SCOPE);
       provider.setCustomParameters({
         prompt: 'select_account'
       });
@@ -188,20 +209,23 @@ class GoogleDriveService {
       const token = credential?.accessToken || null;
 
       if (!token) {
-        const msg = 'Không nhận được Google Drive Access Token. Vui lòng thử đăng nhập lại và cấp quyền truy cập Google Drive.';
+        const msg = 'Không nhận được Google Access Token. Vui lòng thử đăng nhập lại và cấp quyền truy cập Google Drive & Google Sheets.';
         this.setState({
           isSigningIn: false,
           hasAccessToken: false,
+          hasSheetsScope: false,
           errorMessage: msg
         });
         return { success: false, message: msg };
       }
 
       cachedAccessToken = token;
+      cachedHasSheetsScope = true;
       this.setState({
         isSignedIn: true,
         isSigningIn: false,
         hasAccessToken: true,
+        hasSheetsScope: true,
         userEmail: result.user.email,
         userName: result.user.displayName,
         userPhoto: result.user.photoURL,
@@ -224,6 +248,7 @@ class GoogleDriveService {
 
   public async signOutGoogle(): Promise<void> {
     cachedAccessToken = null;
+    cachedHasSheetsScope = false;
     try {
       const auth = getOAuthAuth();
       await authSignOut(auth);
@@ -234,6 +259,7 @@ class GoogleDriveService {
       isSignedIn: false,
       isSigningIn: false,
       hasAccessToken: false,
+      hasSheetsScope: false,
       userEmail: null,
       userName: null,
       userPhoto: null,
@@ -247,9 +273,28 @@ class GoogleDriveService {
     }
     const res = await this.signInWithGoogle();
     if (!res.success || !cachedAccessToken) {
-      throw new Error(res.message || 'Vui lòng đăng nhập tài khoản Google để thao tác với Google Drive.');
+      throw new Error(res.message || 'Vui lòng đăng nhập tài khoản Google để thao tác với Google Drive và Google Sheets.');
     }
     return cachedAccessToken;
+  }
+
+  public async ensureSheetsAccessToken(): Promise<string> {
+    if (cachedAccessToken && cachedHasSheetsScope) {
+      return cachedAccessToken;
+    }
+    const res = await this.signInWithGoogle();
+    if (!res.success || !cachedAccessToken) {
+      throw new Error(res.message || 'Vui lòng đăng nhập tài khoản Google để cấp quyền tạo và cập nhật Google Sheets.');
+    }
+    return cachedAccessToken;
+  }
+
+  public async googleApiFetch(
+    url: string,
+    init: RequestInit = {},
+    timeoutMs = 25000
+  ): Promise<Response> {
+    return this.driveFetch(url, init, timeoutMs);
   }
 
   private async fetchWithTimeout(
@@ -295,7 +340,8 @@ class GoogleDriveService {
     if (response.status === 401) {
       // Access token expired in memory — clear & request fresh Google consent popup once
       cachedAccessToken = null;
-      this.setState({ hasAccessToken: false });
+      cachedHasSheetsScope = false;
+      this.setState({ hasAccessToken: false, hasSheetsScope: false });
       const reauth = await this.signInWithGoogle();
       if (!reauth.success || !cachedAccessToken) {
         throw new Error(reauth.message || 'Phiên đăng nhập Google đã hết hạn. Vui lòng đăng nhập lại.');
@@ -371,7 +417,8 @@ class GoogleDriveService {
 
     if (uploadRes.status === 401) {
       cachedAccessToken = null;
-      this.setState({ hasAccessToken: false });
+      cachedHasSheetsScope = false;
+      this.setState({ hasAccessToken: false, hasSheetsScope: false });
       const reauth = await this.signInWithGoogle();
       if (!reauth.success || !cachedAccessToken) {
         throw new Error(
@@ -391,7 +438,8 @@ class GoogleDriveService {
       );
       if (uploadRes.status === 401) {
         cachedAccessToken = null;
-        this.setState({ hasAccessToken: false });
+        cachedHasSheetsScope = false;
+        this.setState({ hasAccessToken: false, hasSheetsScope: false });
         throw new Error('Phiên xác thực Google Drive đã hết hạn. Vui lòng đăng nhập Google lại và thử tải lên.');
       }
     }

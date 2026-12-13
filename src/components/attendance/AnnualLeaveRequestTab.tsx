@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   CalendarPlus,
@@ -6,6 +6,10 @@ import {
   ChevronDown,
   ChevronUp,
   Clock,
+  Code2,
+  Copy,
+  ExternalLink,
+  FileSpreadsheet,
   History,
   Loader2,
   Plus,
@@ -14,7 +18,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import type { StaffProfile, User } from '../../types/hospital';
+import type { AppSettings, StaffProfile, User } from '../../types/hospital';
 import type {
   AnnualLeaveBalanceRecord,
   AttendanceLeaveCategory,
@@ -27,6 +31,17 @@ import type {
 } from '../../types/attendance';
 import type { ResolvedPermissions } from '../../utils/rbac';
 import { storageService } from '../../services/storageService';
+import { googleDriveService, type GoogleDriveAuthState } from '../../services/googleDriveService';
+import {
+  googleLeaveSheetService,
+  normalizeAutoSyncIntervalMinutes,
+  type LeaveSheetAppsScriptConfigState,
+} from '../../services/googleLeaveSheetService';
+import { GoogleSignInButton } from '../common/GoogleSignInButton';
+import { LeaveSheetAppsScriptModal } from '../hr/LeaveSheetAppsScriptModal';
+import { LeaveAutoSyncControl } from '../hr/LeaveAutoSyncControl';
+import { sanitizeExternalUrl } from '../../utils/safeUrl';
+import { DEFAULT_SHARED_REPORT_SPREADSHEET_URL } from '../../utils/leaveGoogleSheetFormatter';
 import { normalizeLinkText } from '../../utils/entityLinking';
 import {
   buildSymbolLookupMap,
@@ -54,7 +69,8 @@ interface AnnualLeaveRequestTabProps {
     requestId: string,
     status: 'Submitted' | 'Approved' | 'Rejected' | 'Cancelled',
     reviewNote?: string,
-    overwriteConflicts?: boolean
+    overwriteConflicts?: boolean,
+    options?: { syncGoogleSheet?: boolean }
   ) => Promise<{
     request: AttendanceLeaveRequest;
     syncedCells: AttendanceRecordCell[];
@@ -146,6 +162,138 @@ export const AnnualLeaveRequestTab: React.FC<AnnualLeaveRequestTabProps> = ({
   } | null>(null);
   const [reviewNote, setReviewNote] = useState('');
   const [overwriteConflictsOpt, setOverwriteConflictsOpt] = useState(false);
+  const [syncGoogleSheetOpt, setSyncGoogleSheetOpt] = useState(false);
+  const [submittingReview, setSubmittingReview] = useState(false);
+  const [copiedSheetLink, setCopiedSheetLink] = useState(false);
+  const [appsScriptModalOpen, setAppsScriptModalOpen] = useState(false);
+  const [appSettings, setAppSettings] = useState<AppSettings>(() => storageService.getSettings());
+  const [googleAuthState, setGoogleAuthState] = useState<GoogleDriveAuthState>(() =>
+    googleDriveService.getState()
+  );
+  const [appsScriptConfig, setAppsScriptConfig] = useState<LeaveSheetAppsScriptConfigState>(() =>
+    googleLeaveSheetService.getAppsScriptConfigSnapshot()
+  );
+  const [manualSyncingSheet, setManualSyncingSheet] = useState(false);
+
+  useEffect(() => {
+    const unsubDrive = googleDriveService.subscribe(() => {
+      setGoogleAuthState(googleDriveService.getState());
+    });
+    const unsubStorage = storageService.subscribe(() => {
+      setAppSettings(storageService.getSettings());
+    });
+    const unsubAppsScript = googleLeaveSheetService.subscribeAppsScriptConfig(() => {
+      setAppsScriptConfig(googleLeaveSheetService.getAppsScriptConfigSnapshot());
+    });
+    const unsubAutoSync = googleLeaveSheetService.subscribeAutoSyncStatus(() => {
+      setManualSyncingSheet(googleLeaveSheetService.isSyncInFlight());
+    });
+    return () => {
+      unsubDrive();
+      unsubStorage();
+      unsubAppsScript();
+      unsubAutoSync();
+    };
+  }, []);
+
+  const hasAppsScriptReady = Boolean(appsScriptConfig.hasAppsScriptUrl);
+  const hasOAuthReady = googleAuthState.isSignedIn && googleAuthState.hasSheetsScope;
+  const hasSyncChannelReady = hasAppsScriptReady || hasOAuthReady;
+  const canConfigureAppsScript =
+    Boolean(appsScriptConfig.canEditConfig) || permissions.canApproveAttendanceLeave;
+
+  const safeGoogleSheetUrl = useMemo(
+    () =>
+      sanitizeExternalUrl(
+        appSettings.leaveScheduleGoogleSheetUrl || DEFAULT_SHARED_REPORT_SPREADSHEET_URL,
+        { fallback: '' }
+      ),
+    [appSettings.leaveScheduleGoogleSheetUrl]
+  );
+
+  const handleToggleAutoSyncGoogleSheet = (enabled: boolean) => {
+    const latest = storageService.getSettings();
+    const next: AppSettings = {
+      ...latest,
+      autoSyncLeaveToGoogleSheet: enabled,
+      autoSyncLeaveIntervalMinutes: normalizeAutoSyncIntervalMinutes(
+        latest.autoSyncLeaveIntervalMinutes
+      ),
+    };
+    storageService.saveSettings(next);
+    setAppSettings(next);
+  };
+
+  const handleChangeAutoSyncIntervalMinutes = (minutes: number) => {
+    const latest = storageService.getSettings();
+    const next: AppSettings = {
+      ...latest,
+      autoSyncLeaveIntervalMinutes: normalizeAutoSyncIntervalMinutes(minutes),
+    };
+    storageService.saveSettings(next);
+    setAppSettings(next);
+  };
+
+  const handleManualSyncGoogleSheet = async () => {
+    if (!hasSyncChannelReady) {
+      await googleLeaveSheetService.fetchAppsScriptConfig().catch(() => null);
+    }
+    if (!googleLeaveSheetService.hasAnySyncChannelReady()) {
+      onShowToast(
+        'Chưa sẵn sàng đồng bộ Google Sheet',
+        'Vui lòng cài Apps Script (không cần đăng nhập) hoặc đăng nhập Google trước khi cập nhật.',
+        'warning'
+      );
+      return;
+    }
+    setManualSyncingSheet(true);
+    try {
+      const res = await googleLeaveSheetService.syncNowFromLocalStores({
+        year,
+        month: new Date().getMonth() + 1,
+      });
+      if (res) {
+        onShowToast(
+          'Đã cập nhật Google Sheet',
+          `Đã cập nhật sheet "Lịch đăng ký nghỉ" (${res.syncedStaffCount} nhân sự, ${res.syncedApprovedRequestsCount} đơn năm).`,
+          'success'
+        );
+      }
+    } catch (err: any) {
+      onShowToast(
+        'Lỗi cập nhật Google Sheet',
+        err?.message || 'Không thể ghi lịch nghỉ lên Google Sheet.',
+        'error'
+      );
+    } finally {
+      setManualSyncingSheet(false);
+    }
+  };
+
+  const handleGoogleSignIn = async () => {
+    const res = await googleDriveService.signInWithGoogle();
+    if (!res.success && res.message) {
+      onShowToast('Chưa hoàn tất đăng nhập Google', res.message, 'warning');
+    } else if (res.success) {
+      onShowToast(
+        'Đã kết nối Google Sheets & Drive',
+        `Tài khoản: ${res.email || 'Google'}`,
+        'success'
+      );
+    }
+  };
+
+  const handleCopySheetUrl = async () => {
+    if (!safeGoogleSheetUrl) return;
+    try {
+      await navigator.clipboard.writeText(safeGoogleSheetUrl);
+      setCopiedSheetLink(true);
+      setTimeout(() => setCopiedSheetLink(false), 2000);
+    } catch {
+      // Ignore clipboard write errors in restricted contexts
+    }
+  };
+
   const [pendingConflictPrompt, setPendingConflictPrompt] = useState<{
     requestId: string;
     userName: string;
@@ -332,9 +480,10 @@ export const AnnualLeaveRequestTab: React.FC<AnnualLeaveRequestTabProps> = ({
   }, [leaveRequests, year, visibleUserIds, statusFilter, deptFilter]);
 
   return (
-    <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
-      {/* Left: Registration Form ("Đăng ký nghỉ phép năm") */}
-      <div className="xl:col-span-5 bg-white dark:bg-[#162033] border border-[#DFE7F0] dark:border-slate-700/80 rounded-xl p-4 shadow-2xs space-y-3.5 h-fit">
+    <div className="@container">
+      <div className="grid grid-cols-1 lg:grid-cols-12 @3xl:grid-cols-12 gap-4 items-start">
+        {/* Left: Registration Form ("Đăng ký nghỉ phép năm") */}
+        <div className="lg:col-span-5 @3xl:col-span-5 lg:sticky @3xl:sticky lg:top-0 @3xl:top-0 bg-white dark:bg-[#162033] border border-[#DFE7F0] dark:border-slate-700/80 rounded-xl p-4 shadow-2xs space-y-3.5 h-fit">
         <div className="flex items-center justify-between gap-2 border-b border-[#DFE7F0] dark:border-slate-700/70 pb-2.5">
           <div className="flex items-center gap-2">
             <CalendarPlus className="w-4 h-4 text-[#1976D2]" />
@@ -587,9 +736,9 @@ export const AnnualLeaveRequestTab: React.FC<AnnualLeaveRequestTabProps> = ({
       </div>
 
       {/* Right: Leave Requests List & Workflow */}
-      <div className="xl:col-span-7 bg-white dark:bg-[#162033] border border-[#DFE7F0] dark:border-slate-700/80 rounded-xl p-4 shadow-2xs space-y-3">
+      <div className="lg:col-span-7 @3xl:col-span-7 bg-white dark:bg-[#162033] border border-[#DFE7F0] dark:border-slate-700/80 rounded-xl p-4 shadow-2xs space-y-3 min-w-0">
         <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[#DFE7F0] dark:border-slate-700/70 pb-3">
-          <div>
+          <div className="min-w-0 flex-1">
             <h3 className="text-sm font-bold text-[#263445] dark:text-white">
               Danh sách Đơn đăng ký nghỉ phép ({filteredRequests.length})
             </h3>
@@ -622,6 +771,93 @@ export const AnnualLeaveRequestTab: React.FC<AnnualLeaveRequestTabProps> = ({
                 </option>
               ))}
             </select>
+          </div>
+        </div>
+
+        {/* Google Sheet Leave Schedule Sync Strip */}
+        <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[#F4F7FB] dark:bg-slate-900/70 border border-[#DFE7F0] dark:border-slate-700/80 text-xs">
+          <LeaveAutoSyncControl
+            compact
+            enabled={Boolean(appSettings.autoSyncLeaveToGoogleSheet)}
+            intervalMinutes={normalizeAutoSyncIntervalMinutes(
+              appSettings.autoSyncLeaveIntervalMinutes
+            )}
+            onToggleEnabled={handleToggleAutoSyncGoogleSheet}
+            onChangeIntervalMinutes={handleChangeAutoSyncIntervalMinutes}
+          />
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={manualSyncingSheet}
+              onClick={() => void handleManualSyncGoogleSheet()}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/50 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 text-emerald-800 dark:text-emerald-200 font-semibold text-[11px] whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed transition-colors"
+            >
+              {manualSyncingSheet ? (
+                <Loader2 className="w-3 h-3 animate-spin" />
+              ) : (
+                <FileSpreadsheet className="w-3 h-3" />
+              )}
+              <span>{manualSyncingSheet ? 'Đang đồng bộ...' : 'Cập nhật Google Sheet'}</span>
+            </button>
+            {safeGoogleSheetUrl && (
+              <>
+                <a
+                  href={safeGoogleSheetUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 font-semibold text-[11px] whitespace-nowrap shrink-0 hover:bg-emerald-100 dark:hover:bg-emerald-900/50"
+                >
+                  <ExternalLink className="w-3 h-3" />
+                  <span>Mở sheet &ldquo;Lịch đăng ký nghỉ&rdquo;</span>
+                </a>
+                <button
+                  type="button"
+                  onClick={() => void handleCopySheetUrl()}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-800 text-[11px] font-semibold text-[#263445] dark:text-slate-200 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Copy className="w-3 h-3" />
+                  <span>{copiedSheetLink ? 'Đã sao chép' : 'Sao chép link'}</span>
+                </button>
+              </>
+            )}
+
+            {hasAppsScriptReady ? (
+              <>
+                <span className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
+                  Apps Script: Sẵn sàng (Không cần ĐN Google)
+                </span>
+                {canConfigureAppsScript && (
+                  <button
+                    type="button"
+                    onClick={() => setAppsScriptModalOpen(true)}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-800 text-[11px] font-semibold text-[#263445] dark:text-slate-200 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Code2 className="w-3 h-3 text-[#1976D2]" />
+                    <span>Cài Apps Script</span>
+                  </button>
+                )}
+              </>
+            ) : !hasOAuthReady ? (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setAppsScriptModalOpen(true)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[#1976D2]/40 dark:border-sky-700 bg-[#EAF4FF] dark:bg-sky-950/40 text-[#155A9C] dark:text-sky-300 font-semibold text-[11px] whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Code2 className="w-3 h-3" />
+                  <span>Cài Apps Script (Không cần ĐN)</span>
+                </button>
+                {Boolean(appSettings.autoSyncLeaveToGoogleSheet) && (
+                  <GoogleSignInButton
+                    compact
+                    onClick={() => void handleGoogleSignIn()}
+                    loading={googleAuthState.isSigningIn}
+                    label="Đăng nhập Google"
+                  />
+                )}
+              </>
+            ) : null}
           </div>
         </div>
 
@@ -676,7 +912,7 @@ export const AnnualLeaveRequestTab: React.FC<AnnualLeaveRequestTabProps> = ({
           </div>
         )}
 
-        <div className="space-y-2.5 max-h-[620px] overflow-y-auto pr-0.5 custom-scrollbar">
+        <div className="space-y-2.5 max-h-[620px] lg:max-h-[calc(100dvh-260px)] @3xl:max-h-[calc(100dvh-260px)] overflow-y-auto pr-1 custom-scrollbar">
           {filteredRequests.length === 0 && (
             <div className="py-12 text-center text-xs text-[#718096] dark:text-slate-400">
               Chưa có đơn nghỉ phép nào trong năm {year} theo bộ lọc đã chọn.
@@ -730,6 +966,9 @@ export const AnnualLeaveRequestTab: React.FC<AnnualLeaveRequestTabProps> = ({
                           onClick={() => {
                             setReviewNote('');
                             setOverwriteConflictsOpt(false);
+                            setSyncGoogleSheetOpt(
+                              Boolean(storageService.getSettings().autoSyncLeaveToGoogleSheet)
+                            );
                             setReviewModal({ request: req, nextStatus: 'Approved' });
                           }}
                           className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold cursor-pointer"
@@ -866,23 +1105,75 @@ export const AnnualLeaveRequestTab: React.FC<AnnualLeaveRequestTabProps> = ({
                 </span>
               </label>
             )}
+            {reviewModal.nextStatus === 'Approved' && (
+              <div className="space-y-2">
+                <label className="flex items-start gap-2 text-[11px] text-[#263445] dark:text-slate-300 cursor-pointer select-none bg-[#F4F7FB] dark:bg-slate-800/60 p-2.5 rounded-lg border border-[#DFE7F0] dark:border-slate-700">
+                  <input
+                    type="checkbox"
+                    checked={syncGoogleSheetOpt}
+                    onChange={(e) => setSyncGoogleSheetOpt(e.target.checked)}
+                    className="mt-0.5 rounded border-slate-300 text-[#1976D2]"
+                  />
+                  <span>
+                    Đồng bộ lên sheet <strong>&ldquo;Lịch đăng ký nghỉ&rdquo;</strong> trong file{' '}
+                    <strong>&ldquo;Báo Cáo Giao Ban Khoa Cận Lâm Sàng Năm {reviewModal.request.year}&rdquo;</strong>{' '}
+                    (tự động xóa lịch cũ và cập nhật lịch mới, chia sẻ công khai có link).
+                  </span>
+                </label>
+
+                {syncGoogleSheetOpt && !hasSyncChannelReady && (
+                  <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 space-y-2 text-[11px]">
+                    <div className="text-amber-900 dark:text-amber-200 font-semibold">
+                      Chưa cài Apps Script và chưa đăng nhập Google. Chọn một cách hoặc bỏ tích để chỉ duyệt nội bộ:
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setAppsScriptModalOpen(true)}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#1976D2] hover:bg-[#155A9C] text-white font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <Code2 className="w-3.5 h-3.5" />
+                        <span>Cài Apps Script (Không cần ĐN)</span>
+                      </button>
+                      <GoogleSignInButton
+                        compact
+                        onClick={() => void handleGoogleSignIn()}
+                        loading={googleAuthState.isSigningIn}
+                        label="Đăng nhập Google"
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
             <div className="flex justify-end gap-2">
               <button
                 type="button"
+                disabled={submittingReview}
                 onClick={() => setReviewModal(null)}
-                className="px-3.5 py-1.5 rounded-lg border border-[#DFE7F0] dark:border-slate-700 text-xs font-semibold cursor-pointer"
+                className="px-3.5 py-1.5 rounded-lg border border-[#DFE7F0] dark:border-slate-700 text-xs font-semibold cursor-pointer disabled:opacity-50"
               >
                 Đóng
               </button>
               <button
                 type="button"
+                disabled={
+                  submittingReview ||
+                  (reviewModal.nextStatus === 'Approved' &&
+                    syncGoogleSheetOpt &&
+                    !hasSyncChannelReady)
+                }
                 onClick={async () => {
+                  setSubmittingReview(true);
                   try {
                     const res = await onTransitionStatus(
                       reviewModal.request.id,
                       reviewModal.nextStatus,
                       reviewNote,
-                      reviewModal.nextStatus === 'Approved' ? overwriteConflictsOpt : false
+                      reviewModal.nextStatus === 'Approved' ? overwriteConflictsOpt : false,
+                      reviewModal.nextStatus === 'Approved'
+                        ? { syncGoogleSheet: syncGoogleSheetOpt }
+                        : undefined
                     );
                     if (
                       reviewModal.nextStatus === 'Approved' &&
@@ -909,20 +1200,42 @@ export const AnnualLeaveRequestTab: React.FC<AnnualLeaveRequestTabProps> = ({
                     setReviewModal(null);
                   } catch (err: any) {
                     onShowToast('Không thể cập nhật trạng thái', err?.message || 'Lỗi máy chủ', 'error');
+                  } finally {
+                    setSubmittingReview(false);
                   }
                 }}
-                className={`px-4 py-1.5 rounded-lg text-white text-xs font-semibold cursor-pointer ${
+                className={`px-4 py-1.5 rounded-lg text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer ${
                   reviewModal.nextStatus === 'Approved'
                     ? 'bg-emerald-600 hover:bg-emerald-700'
                     : 'bg-rose-600 hover:bg-rose-700'
                 }`}
               >
-                Xác nhận
+                {submittingReview && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>Xác nhận</span>
               </button>
             </div>
           </div>
         </div>
       )}
+
+      <LeaveSheetAppsScriptModal
+        isOpen={appsScriptModalOpen}
+        config={appsScriptConfig}
+        targetSpreadsheetUrl={safeGoogleSheetUrl}
+        onClose={() => setAppsScriptModalOpen(false)}
+        onSaveUrl={async (url) => {
+          const saved = await googleLeaveSheetService.saveAppsScriptUrl(url);
+          setAppsScriptConfig(saved);
+          onShowToast(
+            saved.hasAppsScriptUrl ? 'Đã cấu hình Apps Script Lịch nghỉ' : 'Đã xóa cấu hình Apps Script',
+            saved.hasAppsScriptUrl
+              ? 'Từ nay có thể đồng bộ lịch nghỉ lên Google Sheet mà không cần đăng nhập Google.'
+              : 'Hệ thống sẽ sử dụng đăng nhập Google khi đồng bộ.',
+            'success'
+          );
+        }}
+      />
+      </div>
     </div>
   );
 };

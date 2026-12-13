@@ -107,6 +107,15 @@ export function mapAttendanceLeaveToCalendarItem(
   if (req.status === 'Approved') status = 'Đã phê duyệt';
   else if (req.status === 'Rejected' || req.status === 'Cancelled') status = 'Từ chối';
 
+  const halfEntry = (req.dates || []).find(
+    (d) => d.duration === 'half_morning' || d.duration === 'half_afternoon'
+  );
+  const durationType: LeaveRequest['durationType'] = halfEntry
+    ? halfEntry.duration
+    : Number(req.totalDays) > 0 && Number(req.totalDays) % 1 !== 0
+      ? 'half_morning'
+      : 'full';
+
   return {
     id: req.id,
     userId: req.userId,
@@ -116,6 +125,8 @@ export function mapAttendanceLeaveToCalendarItem(
     startDate,
     endDate,
     totalDays: Number(req.totalDays) || sortedDates.length || 1,
+    durationType,
+    dates: req.dates,
     reason: req.reason || '',
     substituteUserId: req.substituteUserId,
     substituteUserName: req.substituteUserName,
@@ -145,7 +156,8 @@ export function mapCalendarLeaveCategoryToAttendance(
 
 export function expandIsoRangeToDateEntries(
   startDate: string,
-  endDate: string
+  endDate: string,
+  duration: 'full' | 'half_morning' | 'half_afternoon' = 'full'
 ): AttendanceLeaveDateEntry[] {
   const sMatch = startDate.match(/^(\d{4})-(\d{2})-(\d{2})/);
   const eMatch = (endDate || startDate).match(/^(\d{4})-(\d{2})-(\d{2})/);
@@ -166,6 +178,14 @@ export function expandIsoRangeToDateEntries(
     out.push({ date: iso, duration: 'full', weight: 1 });
     cur.setDate(cur.getDate() + 1);
     guard += 1;
+  }
+  if (out.length > 0 && duration !== 'full') {
+    const lastIdx = out.length - 1;
+    out[lastIdx] = {
+      ...out[lastIdx],
+      duration,
+      weight: 0.5,
+    };
   }
   return out;
 }

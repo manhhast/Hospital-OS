@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Calendar as CalendarIcon,
   CalendarDays,
@@ -17,12 +17,30 @@ import {
   Users,
   Building2,
   AlertTriangle,
-  Filter
+  Filter,
+  FileSpreadsheet,
+  ExternalLink,
+  Copy,
+  RefreshCw,
+  Loader2,
+  Link2,
+  Code2,
+  Pencil
 } from 'lucide-react';
 import { LeaveRequest, StaffProfile } from '../../types/hospital';
 import { removeVietnameseTones } from '../../services/searchService';
 import { filterActiveStaffDisplayName, filterActiveStaffProfiles, getInactiveStaffMatchers } from '../../utils/staffStatus';
 import { formatUniqueUnitLabel } from '../../utils/roomDisplay';
+import type { GoogleDriveAuthState } from '../../services/googleDriveService';
+import {
+  googleLeaveSheetService,
+  type LeaveSheetAppsScriptConfigState,
+} from '../../services/googleLeaveSheetService';
+import { GoogleSignInButton } from '../common/GoogleSignInButton';
+import { LeaveSheetAppsScriptModal } from './LeaveSheetAppsScriptModal';
+import { LeaveAutoSyncControl } from './LeaveAutoSyncControl';
+import { sanitizeExternalUrl } from '../../utils/safeUrl';
+import { DEFAULT_SHARED_REPORT_SPREADSHEET_URL } from '../../utils/leaveGoogleSheetFormatter';
 
 interface LeaveCalendarTabProps {
   leaveRequests: LeaveRequest[];
@@ -32,8 +50,28 @@ interface LeaveCalendarTabProps {
   canApproveLeave: boolean;
   currentUserId: string;
   onOpenCreateModal: (prefillDate?: string) => void;
-  onApproveLeave: (id: string, status: 'Đã phê duyệt' | 'Từ chối') => void;
-  onDeleteLeave: (id: string) => void;
+  onOpenEditModal?: (leave: LeaveRequest) => void;
+  onApproveLeave: (
+    id: string,
+    status: 'Đã phê duyệt' | 'Từ chối',
+    options?: { syncGoogleSheet?: boolean }
+  ) => Promise<void> | void;
+  onDeleteLeave: (
+    id: string,
+    options?: { syncGoogleSheet?: boolean }
+  ) => Promise<void> | void;
+  autoSyncGoogleSheet: boolean;
+  autoSyncIntervalMinutes?: number;
+  onToggleAutoSyncGoogleSheet: (enabled: boolean) => void;
+  onChangeAutoSyncIntervalMinutes?: (minutes: number) => void;
+  googleSheetUrl?: string;
+  googleSheetLastSyncedAt?: string;
+  isSyncingGoogleSheet?: boolean;
+  googleAuthState: GoogleDriveAuthState;
+  appsScriptConfig?: LeaveSheetAppsScriptConfigState;
+  onSaveAppsScriptUrl?: (url: string) => Promise<void>;
+  onGoogleSignIn: () => Promise<void>;
+  onSyncGoogleSheetNow: (year: number, month: number) => Promise<void>;
 }
 
 type CalendarViewMode = 'month' | 'week' | 'roster';
@@ -156,10 +194,6 @@ const getStatusStyle = (status: LeaveRequest['status']) => {
   switch (status) {
     case 'Đã phê duyệt':
       return {
-        bar: 'bg-emerald-50 dark:bg-emerald-900/60 text-emerald-950 dark:text-emerald-50 border-emerald-300 dark:border-emerald-500/65 hover:bg-emerald-100 dark:hover:bg-emerald-900/80',
-        subText: 'text-emerald-800 dark:text-emerald-200',
-        matrixCell: 'bg-emerald-600 dark:bg-emerald-500 text-white hover:bg-emerald-700',
-        avatar: 'bg-emerald-600 text-white',
         label: 'Đã duyệt',
         icon: CheckCircle2,
         textClass: 'text-emerald-700 dark:text-emerald-300',
@@ -167,10 +201,6 @@ const getStatusStyle = (status: LeaveRequest['status']) => {
       };
     case 'Từ chối':
       return {
-        bar: 'bg-rose-50 dark:bg-rose-900/55 text-rose-950 dark:text-rose-50 border-rose-300 dark:border-rose-500/65 hover:bg-rose-100 dark:hover:bg-rose-900/75',
-        subText: 'text-rose-800 dark:text-rose-200',
-        matrixCell: 'bg-rose-500 dark:bg-rose-500 text-white hover:bg-rose-600',
-        avatar: 'bg-rose-600 text-white',
         label: 'Từ chối',
         icon: XCircle,
         textClass: 'text-rose-700 dark:text-rose-300',
@@ -178,16 +208,176 @@ const getStatusStyle = (status: LeaveRequest['status']) => {
       };
     default:
       return {
-        bar: 'bg-amber-50 dark:bg-amber-900/55 text-amber-950 dark:text-amber-50 border-amber-300 dark:border-amber-500/65 hover:bg-amber-100 dark:hover:bg-amber-900/75',
-        subText: 'text-amber-800 dark:text-amber-200',
-        matrixCell: 'bg-amber-400 dark:bg-amber-500 text-slate-950 hover:bg-amber-500',
-        avatar: 'bg-amber-600 text-white',
         label: 'Chờ duyệt',
         icon: Clock,
         textClass: 'text-amber-700 dark:text-amber-300',
         dotClass: 'bg-amber-500'
       };
   }
+};
+
+const getLeaveDurationMeta = (leave: LeaveRequest) => {
+  const halfEntry = (leave.dates || []).find(
+    (d) => d.duration === 'half_morning' || d.duration === 'half_afternoon'
+  );
+  const effectiveDuration: 'full' | 'half_morning' | 'half_afternoon' =
+    halfEntry?.duration ||
+    leave.durationType ||
+    (Number(leave.totalDays) > 0 && Number(leave.totalDays) % 1 !== 0
+      ? 'half_morning'
+      : 'full');
+  const isHalfDay =
+    effectiveDuration !== 'full' ||
+    (Number(leave.totalDays) > 0 && Number(leave.totalDays) % 1 !== 0);
+  const isPureHalfDay = Number(leave.totalDays) > 0 && Number(leave.totalDays) < 1;
+
+  if (!isHalfDay) {
+    return {
+      isHalfDay: false,
+      isPureHalfDay: false,
+      duration: 'full' as const,
+      shortTag: `${leave.totalDays || 1}N`,
+      periodShort: 'Cả ngày',
+      periodFull: 'Cả ngày',
+      badgeClass: '',
+    };
+  }
+
+  const isAfternoon = effectiveDuration === 'half_afternoon';
+  const periodShort = isAfternoon ? '½ Chiều' : '½ Sáng';
+  const periodFull = isAfternoon ? 'Nửa ngày chiều' : 'Nửa ngày sáng';
+
+  return {
+    isHalfDay: true,
+    isPureHalfDay,
+    duration: effectiveDuration,
+    shortTag: isPureHalfDay ? periodShort : `${leave.totalDays}N · ${periodShort}`,
+    periodShort,
+    periodFull,
+    badgeClass: isAfternoon
+      ? 'bg-orange-100 dark:bg-orange-900/70 text-orange-800 dark:text-orange-200 border border-orange-300 dark:border-orange-700'
+      : 'bg-indigo-100 dark:bg-indigo-900/70 text-indigo-800 dark:text-indigo-200 border border-indigo-300 dark:border-indigo-700',
+  };
+};
+
+const getLeaveTypePalette = (leaveType: LeaveRequest['leaveType']) => {
+  switch (leaveType) {
+    case 'Học tập':
+      return {
+        code: 'HT',
+        shortTypeLabel: 'Học tập',
+        fullBar:
+          'bg-sky-50 dark:bg-sky-950/60 text-sky-950 dark:text-sky-50 border-sky-300 dark:border-sky-600/70 border-l-4 border-l-sky-600 hover:bg-sky-100/90 dark:hover:bg-sky-900/70',
+        halfBar:
+          'bg-sky-50/45 dark:bg-sky-950/35 text-sky-950 dark:text-sky-50 border-sky-400 dark:border-sky-500 border-dashed border-l-4 border-l-sky-500 hover:bg-sky-100/70 dark:hover:bg-sky-900/55',
+        subText: 'text-sky-800 dark:text-sky-200',
+        avatar: 'bg-sky-600 text-white',
+        matrixFull: 'bg-sky-600 dark:bg-sky-500 text-white hover:bg-sky-700',
+        matrixHalf:
+          'bg-sky-100 dark:bg-sky-950/80 text-sky-900 dark:text-sky-200 border border-dashed border-sky-500 hover:bg-sky-200/80',
+        dotClass: 'bg-sky-500',
+      };
+    case 'Nghỉ ốm':
+      return {
+        code: 'Ô',
+        shortTypeLabel: 'Nghỉ ốm',
+        fullBar:
+          'bg-amber-50 dark:bg-amber-950/60 text-amber-950 dark:text-amber-50 border-amber-300 dark:border-amber-600/70 border-l-4 border-l-amber-600 hover:bg-amber-100/90 dark:hover:bg-amber-900/70',
+        halfBar:
+          'bg-amber-50/45 dark:bg-amber-950/35 text-amber-950 dark:text-amber-50 border-amber-400 dark:border-amber-500 border-dashed border-l-4 border-l-amber-500 hover:bg-amber-100/70 dark:hover:bg-amber-900/55',
+        subText: 'text-amber-800 dark:text-amber-200',
+        avatar: 'bg-amber-600 text-white',
+        matrixFull: 'bg-amber-500 dark:bg-amber-500 text-white hover:bg-amber-600',
+        matrixHalf:
+          'bg-amber-100 dark:bg-amber-950/80 text-amber-900 dark:text-amber-200 border border-dashed border-amber-500 hover:bg-amber-200/80',
+        dotClass: 'bg-amber-500',
+      };
+    case 'Nghỉ thai sản':
+      return {
+        code: 'TS',
+        shortTypeLabel: 'Thai sản',
+        fullBar:
+          'bg-purple-50 dark:bg-purple-950/60 text-purple-950 dark:text-purple-50 border-purple-300 dark:border-purple-600/70 border-l-4 border-l-purple-600 hover:bg-purple-100/90 dark:hover:bg-purple-900/70',
+        halfBar:
+          'bg-purple-50/45 dark:bg-purple-950/35 text-purple-950 dark:text-purple-50 border-purple-400 dark:border-purple-500 border-dashed border-l-4 border-l-purple-500 hover:bg-purple-100/70 dark:hover:bg-purple-900/55',
+        subText: 'text-purple-800 dark:text-purple-200',
+        avatar: 'bg-purple-600 text-white',
+        matrixFull: 'bg-purple-600 dark:bg-purple-500 text-white hover:bg-purple-700',
+        matrixHalf:
+          'bg-purple-100 dark:bg-purple-950/80 text-purple-900 dark:text-purple-200 border border-dashed border-purple-500 hover:bg-purple-200/80',
+        dotClass: 'bg-purple-500',
+      };
+    case 'Nghỉ không lương':
+      return {
+        code: 'KL',
+        shortTypeLabel: 'K.Lương',
+        fullBar:
+          'bg-[#DCEEFF] dark:bg-blue-950/60 text-[#0F3D73] dark:text-blue-50 border-[#64B5F6] dark:border-blue-500/80 border-l-4 border-l-[#1976D2] hover:bg-[#CBE4FF] dark:hover:bg-blue-900/70',
+        halfBar:
+          'bg-[#DCEEFF]/55 dark:bg-blue-950/35 text-[#0F3D73] dark:text-blue-50 border-[#1976D2] dark:border-blue-400 border-dashed border-l-4 border-l-[#1976D2] hover:bg-[#DCEEFF]/85 dark:hover:bg-blue-900/55',
+        subText: 'text-[#155A9C] dark:text-blue-200',
+        avatar: 'bg-[#1976D2] text-white',
+        matrixFull: 'bg-[#1976D2] dark:bg-blue-500 text-white hover:bg-[#155A9C]',
+        matrixHalf:
+          'bg-[#DCEEFF] dark:bg-blue-950/80 text-[#155A9C] dark:text-blue-200 border border-dashed border-[#1976D2] hover:bg-blue-200/80',
+        dotClass: 'bg-[#1976D2]',
+      };
+    case 'Phép năm':
+    default:
+      return {
+        code: 'P',
+        shortTypeLabel: 'Phép năm',
+        fullBar:
+          'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-950 dark:text-emerald-50 border-emerald-300 dark:border-emerald-600/70 border-l-4 border-l-emerald-600 hover:bg-emerald-100/90 dark:hover:bg-emerald-900/70',
+        halfBar:
+          'bg-emerald-50/45 dark:bg-emerald-950/35 text-emerald-950 dark:text-emerald-50 border-emerald-400 dark:border-emerald-500 border-dashed border-l-4 border-l-emerald-500 hover:bg-emerald-100/70 dark:hover:bg-emerald-900/55',
+        subText: 'text-emerald-800 dark:text-emerald-200',
+        avatar: 'bg-emerald-600 text-white',
+        matrixFull: 'bg-emerald-600 dark:bg-emerald-500 text-white hover:bg-emerald-700',
+        matrixHalf:
+          'bg-emerald-100 dark:bg-emerald-950/80 text-emerald-900 dark:text-emerald-200 border border-dashed border-emerald-500 hover:bg-emerald-200/80',
+        dotClass: 'bg-emerald-500',
+      };
+  }
+};
+
+const getLeaveVisualStyle = (leave: LeaveRequest) => {
+  const statusStyle = getStatusStyle(leave.status);
+  const typePalette = getLeaveTypePalette(leave.leaveType);
+  const durationMeta = getLeaveDurationMeta(leave);
+
+  const isRejected = leave.status === 'Từ chối';
+  const isPending = leave.status === 'Chờ duyệt';
+
+  const baseBar = durationMeta.isHalfDay ? typePalette.halfBar : typePalette.fullBar;
+  const statusDecorator = isRejected
+    ? 'opacity-60 saturate-50'
+    : isPending
+      ? 'ring-1 ring-amber-400/70 dark:ring-amber-500/60'
+      : '';
+
+  return {
+    ...statusStyle,
+    ...typePalette,
+    durationMeta,
+    isRejected,
+    isPending,
+    bar: `${baseBar} ${statusDecorator}`.trim(),
+    matrixCellForDate: (dateIso: string) => {
+      const matchedEntry = (leave.dates || []).find((d) => d.date === dateIso);
+      const isDateHalf = matchedEntry
+        ? matchedEntry.duration !== 'full' || matchedEntry.weight < 1
+        : durationMeta.isHalfDay &&
+          (leave.startDate === leave.endDate || dateIso === (leave.endDate || leave.startDate));
+      const baseMatrix = isDateHalf ? typePalette.matrixHalf : typePalette.matrixFull;
+      const pendingRing = isPending ? 'ring-1 ring-amber-400' : isRejected ? 'opacity-50 line-through' : '';
+      return {
+        isDateHalf,
+        symbolText: isDateHalf ? `1/2${typePalette.code}` : typePalette.code,
+        className: `${baseMatrix} ${pendingRing}`.trim(),
+      };
+    },
+  };
 };
 
 export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
@@ -198,8 +388,21 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
   canApproveLeave,
   currentUserId,
   onOpenCreateModal,
+  onOpenEditModal,
   onApproveLeave,
-  onDeleteLeave
+  onDeleteLeave,
+  autoSyncGoogleSheet,
+  autoSyncIntervalMinutes,
+  onToggleAutoSyncGoogleSheet,
+  onChangeAutoSyncIntervalMinutes,
+  googleSheetUrl,
+  googleSheetLastSyncedAt,
+  isSyncingGoogleSheet = false,
+  googleAuthState,
+  appsScriptConfig,
+  onSaveAppsScriptUrl,
+  onGoogleSignIn,
+  onSyncGoogleSheetNow
 }) => {
   const todayIso = useMemo(() => toISODateLocal(new Date()), []);
 
@@ -215,6 +418,47 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
   const [rosterOnlyWithLeaves, setRosterOnlyWithLeaves] = useState<boolean>(false);
 
   const [selectedLeave, setSelectedLeave] = useState<LeaveRequest | null>(null);
+  const [detailSyncGoogleSheet, setDetailSyncGoogleSheet] = useState<boolean>(autoSyncGoogleSheet);
+  const [confirmManualSyncOpen, setConfirmManualSyncOpen] = useState<boolean>(false);
+  const [appsScriptModalOpen, setAppsScriptModalOpen] = useState<boolean>(false);
+  const [localAppsScriptConfig, setLocalAppsScriptConfig] = useState<LeaveSheetAppsScriptConfigState>(() =>
+    googleLeaveSheetService.getAppsScriptConfigSnapshot()
+  );
+  const [backgroundSyncRunning, setBackgroundSyncRunning] = useState<boolean>(() =>
+    googleLeaveSheetService.isSyncInFlight()
+  );
+
+  useEffect(() => {
+    const unsub = googleLeaveSheetService.subscribeAppsScriptConfig(() => {
+      setLocalAppsScriptConfig(googleLeaveSheetService.getAppsScriptConfigSnapshot());
+    });
+    const unsubAutoSync = googleLeaveSheetService.subscribeAutoSyncStatus(() => {
+      setBackgroundSyncRunning(googleLeaveSheetService.isSyncInFlight());
+    });
+    return () => {
+      unsub();
+      unsubAutoSync();
+    };
+  }, []);
+
+  const effectiveIsSyncingGoogleSheet = isSyncingGoogleSheet || backgroundSyncRunning;
+
+  const effectiveAppsScriptConfig = appsScriptConfig || localAppsScriptConfig;
+  const hasAppsScriptReady = Boolean(effectiveAppsScriptConfig.hasAppsScriptUrl);
+  const hasOAuthReady = googleAuthState.isSignedIn && googleAuthState.hasSheetsScope;
+  const hasSyncChannelReady = hasAppsScriptReady || hasOAuthReady;
+  const canConfigureAppsScript =
+    Boolean(effectiveAppsScriptConfig.canEditConfig) || canApproveLeave || isAdmin;
+
+  const [pendingApproveConfirm, setPendingApproveConfirm] = useState<{
+    leave: LeaveRequest;
+    syncGoogleSheet: boolean;
+  } | null>(null);
+  const [pendingDeleteConfirm, setPendingDeleteConfirm] = useState<{
+    leave: LeaveRequest;
+    syncGoogleSheet: boolean;
+  } | null>(null);
+  const [copiedSheetLink, setCopiedSheetLink] = useState<boolean>(false);
   const [expandedDayIso, setExpandedDayIso] = useState<string | null>(null);
   const [hoveredDayIso, setHoveredDayIso] = useState<string | null>(null);
 
@@ -591,6 +835,61 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
 
   const hasExtraFilters = departmentFilter !== 'all' || leaveTypeFilter !== 'all' || statusFilter !== 'all';
 
+  const safeGoogleSheetUrl = useMemo(
+    () =>
+      sanitizeExternalUrl(
+        googleSheetUrl || DEFAULT_SHARED_REPORT_SPREADSHEET_URL,
+        { fallback: '' }
+      ),
+    [googleSheetUrl]
+  );
+
+  const formattedLastSyncedAt = useMemo(() => {
+    if (!googleSheetLastSyncedAt) return '';
+    const d = new Date(googleSheetLastSyncedAt);
+    if (Number.isNaN(d.getTime())) return '';
+    return d.toLocaleString('vi-VN', {
+      day: '2-digit',
+      month: '2-digit',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  }, [googleSheetLastSyncedAt]);
+
+  const handleCopySheetUrl = async () => {
+    if (!safeGoogleSheetUrl) return;
+    try {
+      await navigator.clipboard.writeText(safeGoogleSheetUrl);
+      setCopiedSheetLink(true);
+      setTimeout(() => setCopiedSheetLink(false), 2000);
+    } catch {
+      // Ignore clipboard write errors in restricted contexts
+    }
+  };
+
+  const handleOpenDetailLeave = (leave: LeaveRequest) => {
+    setDetailSyncGoogleSheet(autoSyncGoogleSheet);
+    setSelectedLeave(leave);
+  };
+
+  const canEditLeave = (leave: LeaveRequest): boolean =>
+    Boolean(onOpenEditModal) &&
+    (isAdmin ||
+      canApproveLeave ||
+      (leave.userId === currentUserId && leave.status === 'Chờ duyệt'));
+
+  const triggerQuickApprove = (leave: LeaveRequest) => {
+    if (autoSyncGoogleSheet) {
+      setPendingApproveConfirm({
+        leave,
+        syncGoogleSheet: true,
+      });
+      return;
+    }
+    void onApproveLeave(leave.id, 'Đã phê duyệt', { syncGoogleSheet: false });
+  };
+
   return (
     <div className="p-4 space-y-4">
       {/* 1. Unified Command Toolbar */}
@@ -818,6 +1117,133 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
             ))}
           </div>
         </div>
+
+        {/* Row 3: Google Sheet "Lịch đăng ký nghỉ" Sync Strip */}
+        <div className="pt-2.5 border-t border-[#DFE7F0]/80 dark:border-slate-800 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5 text-xs">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-2 min-w-0">
+            <LeaveAutoSyncControl
+              enabled={autoSyncGoogleSheet}
+              intervalMinutes={autoSyncIntervalMinutes}
+              onToggleEnabled={onToggleAutoSyncGoogleSheet}
+              onChangeIntervalMinutes={(mins) => onChangeAutoSyncIntervalMinutes?.(mins)}
+            />
+
+            <span className="text-[#CBD5E1] dark:text-slate-700 hidden sm:inline" aria-hidden="true">·</span>
+
+            {hasAppsScriptReady ? (
+              <>
+                <span className="text-[#475569] dark:text-slate-300 font-medium whitespace-nowrap">
+                  Apps Script:{' '}
+                  <strong className="text-emerald-700 dark:text-emerald-400">
+                    Sẵn sàng (Không cần ĐN Google)
+                  </strong>
+                </span>
+                {canConfigureAppsScript && (
+                  <button
+                    type="button"
+                    onClick={() => setAppsScriptModalOpen(true)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-[#F4F7FB] dark:hover:bg-slate-700 text-[#263445] dark:text-slate-200 font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Code2 className="w-3.5 h-3.5 text-[#1976D2] dark:text-sky-400" />
+                    <span>Cài Apps Script</span>
+                  </button>
+                )}
+              </>
+            ) : hasOAuthReady ? (
+              <>
+                <span className="text-[#475569] dark:text-slate-300 font-medium truncate max-w-[240px]">
+                  Google: <strong className="text-emerald-700 dark:text-emerald-400">{googleAuthState.userEmail}</strong>
+                </span>
+                {canConfigureAppsScript && (
+                  <button
+                    type="button"
+                    onClick={() => setAppsScriptModalOpen(true)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-[#F4F7FB] dark:hover:bg-slate-700 text-[#263445] dark:text-slate-200 font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Code2 className="w-3.5 h-3.5 text-[#1976D2] dark:text-sky-400" />
+                    <span>Dùng Apps Script (Không cần ĐN)</span>
+                  </button>
+                )}
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setAppsScriptModalOpen(true)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#1976D2]/40 dark:border-sky-600/60 bg-[#EAF4FF] dark:bg-sky-950/40 hover:bg-[#DCEEFF] dark:hover:bg-sky-900/50 text-[#155A9C] dark:text-sky-300 font-semibold whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                >
+                  <Code2 className="w-3.5 h-3.5" />
+                  <span>Cài Apps Script (Không cần ĐN Google)</span>
+                </button>
+                <GoogleSignInButton
+                  compact
+                  onClick={() => void onGoogleSignIn()}
+                  loading={googleAuthState.isSigningIn}
+                  label="Đăng nhập Google"
+                />
+              </>
+            )}
+
+            {safeGoogleSheetUrl && (
+              <>
+                <span className="text-[#CBD5E1] dark:text-slate-700 hidden sm:inline" aria-hidden="true">·</span>
+                <a
+                  href={safeGoogleSheetUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 font-semibold text-[#1976D2] dark:text-sky-400 hover:underline whitespace-nowrap shrink-0"
+                >
+                  <Link2 className="w-3.5 h-3.5" />
+                  <span>Mở sheet &ldquo;Lịch đăng ký nghỉ&rdquo;</span>
+                  <ExternalLink className="w-3 h-3" />
+                </a>
+                <button
+                  type="button"
+                  onClick={() => void handleCopySheetUrl()}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-[#F4F7FB] dark:hover:bg-slate-700 text-[#263445] dark:text-slate-200 font-medium whitespace-nowrap shrink-0 cursor-pointer"
+                  title="Sao chép liên kết chia sẻ công khai Google Sheet"
+                >
+                  {copiedSheetLink ? (
+                    <>
+                      <Check className="w-3 h-3 text-emerald-600" />
+                      <span className="text-emerald-700 dark:text-emerald-400">Đã chép</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3 h-3" />
+                      <span>Sao chép link</span>
+                    </>
+                  )}
+                </button>
+              </>
+            )}
+
+            {formattedLastSyncedAt && (
+              <>
+                <span className="text-[#CBD5E1] dark:text-slate-700 hidden md:inline" aria-hidden="true">·</span>
+                <span className="text-[#718096] dark:text-slate-400 tabular-nums whitespace-nowrap">
+                  Cập nhật: {formattedLastSyncedAt}
+                </span>
+              </>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={effectiveIsSyncingGoogleSheet}
+              onClick={() => setConfirmManualSyncOpen(true)}
+              className="px-3 py-1.5 rounded-lg border border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/50 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 text-emerald-800 dark:text-emerald-200 font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed transition-colors"
+            >
+              {effectiveIsSyncingGoogleSheet ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <FileSpreadsheet className="w-3.5 h-3.5" />
+              )}
+              <span>{effectiveIsSyncingGoogleSheet ? 'Đang đồng bộ...' : 'Cập nhật Google Sheet'}</span>
+            </button>
+          </div>
+        </div>
       </div>
 
       {/* 2. Master-Detail Workspace: Primary Calendar Canvas (Left) + Day & Approval Inspector (Right) */}
@@ -864,7 +1290,7 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
                               onMouseEnter={() => setHoveredDayIso(cell.iso)}
                               className={`border-r last:border-r-0 border-[#DFE7F0] dark:border-slate-700/90 transition-colors cursor-pointer ${
                                 isSelected
-                                  ? 'bg-[#DCEEFF] dark:bg-sky-900/35 ring-2 ring-inset ring-[#1976D2] dark:ring-sky-400'
+                                  ? 'bg-[#FFF3E0] dark:bg-orange-950/35 ring-2 ring-inset ring-[#EA580C] dark:ring-orange-400'
                                   : !cell.isCurrentMonth
                                   ? 'bg-[#EEF3F8] dark:bg-slate-900/95'
                                   : cell.isWeekend
@@ -894,9 +1320,11 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
                                 <span
                                   className={`inline-flex items-center justify-center text-xs font-bold tabular-nums ${
                                     isToday
-                                      ? 'w-6 h-6 rounded-full bg-[#1976D2] text-white shadow-xs'
+                                      ? isSelected
+                                        ? 'w-6 h-6 rounded-full bg-[#EA580C] text-white shadow-xs'
+                                        : 'w-6 h-6 rounded-full bg-[#1976D2] text-white shadow-xs'
                                       : isSelected
-                                      ? 'text-[#155A9C] dark:text-sky-300'
+                                      ? 'text-[#C2410C] dark:text-orange-300 font-extrabold'
                                       : cell.isCurrentMonth
                                       ? 'text-[#1E293B] dark:text-slate-100'
                                       : 'text-slate-500 dark:text-slate-400'
@@ -942,17 +1370,20 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
                                 className="grid grid-cols-7 gap-x-1 items-stretch"
                               >
                                 {lane.map((seg) => {
-                                  const st = getStatusStyle(seg.leave.status);
+                                  const st = getLeaveVisualStyle(seg.leave);
+                                  const dur = st.durationMeta;
                                   const StatusIcon = st.icon;
                                   const staff = profileByUserId.get(seg.leave.userId);
+                                  const canEdit = canEditLeave(seg.leave);
                                   const roundedClasses = `${
                                     seg.continuesLeft ? 'rounded-l-none border-l-0' : 'rounded-l-md'
                                   } ${seg.continuesRight ? 'rounded-r-none border-r-0' : 'rounded-r-md'}`;
 
                                   return (
-                                    <button
+                                    <div
                                       key={`seg-${weekIdx}-${seg.leave.id}`}
-                                      type="button"
+                                      role="button"
+                                      tabIndex={0}
                                       style={{
                                         gridColumn: `${seg.startCol + 1} / span ${seg.spanCols}`,
                                         gridRow: '1'
@@ -960,33 +1391,104 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
                                       onClick={(e) => {
                                         e.stopPropagation();
                                         setSelectedDayIso(weekLayout.week[seg.startCol].iso);
-                                        setSelectedLeave(seg.leave);
+                                        handleOpenDetailLeave(seg.leave);
+                                      }}
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter' || e.key === ' ') {
+                                          e.preventDefault();
+                                          e.stopPropagation();
+                                          setSelectedDayIso(weekLayout.week[seg.startCol].iso);
+                                          handleOpenDetailLeave(seg.leave);
+                                        }
                                       }}
                                       onMouseEnter={() => setHoveredDayIso(weekLayout.week[seg.startCol].iso)}
-                                      title={`${seg.leave.userName}${staff?.room ? ` (${staff.room})` : ''} · ${seg.leave.leaveType} · ${formatDateShortVN(seg.leave.startDate)} → ${formatDateShortVN(seg.leave.endDate)} (${seg.leave.totalDays} ngày) · ${st.label}`}
+                                      title={`${seg.leave.userName}${staff?.room ? ` (${staff.room})` : ''} · ${seg.leave.leaveType} · ${formatDateShortVN(seg.leave.startDate)} → ${formatDateShortVN(seg.leave.endDate)} (${seg.leave.totalDays} ngày · ${dur.periodFull}) · ${st.label}`}
                                       className={`pointer-events-auto min-h-[26px] px-1.5 py-1 border text-[11px] leading-[1.25] flex items-start gap-1 text-left transition-colors cursor-pointer ${st.bar} ${roundedClasses}`}
                                     >
                                       <StatusIcon className={`w-3.5 h-3.5 shrink-0 mt-[1px] ${st.textClass}`} />
                                       {seg.spanCols === 1 ? (
-                                        <span className="font-semibold whitespace-normal break-words min-w-0 flex-1">
-                                          {seg.leave.userName}
-                                        </span>
-                                      ) : (
-                                        <div className="min-w-0 flex-1 flex flex-wrap items-baseline gap-x-1 gap-y-0.5">
-                                          <span className="font-bold whitespace-normal break-words">
-                                            {seg.leave.userName}
-                                          </span>
-                                          <span className={`font-medium truncate hidden sm:inline ${st.subText}`}>
-                                            · {seg.leave.leaveType} ({seg.leave.totalDays}N)
-                                          </span>
-                                          {seg.spanCols >= 3 && staff?.room && (
-                                            <span className={`font-medium truncate hidden md:inline ${st.subText}`}>
-                                              · {staff.room}
+                                        <div className="min-w-0 flex-1 space-y-0.5">
+                                          <div className="flex items-start justify-between gap-0.5">
+                                            <span
+                                              className={`font-semibold whitespace-normal break-words min-w-0 flex-1 ${
+                                                st.isRejected ? 'line-through' : ''
+                                              }`}
+                                            >
+                                              {seg.leave.userName}
                                             </span>
+                                            {canEdit && (
+                                              <button
+                                                type="button"
+                                                onClick={(e) => {
+                                                  e.stopPropagation();
+                                                  onOpenEditModal?.(seg.leave);
+                                                }}
+                                                title={`Chỉnh sửa đơn nghỉ của ${seg.leave.userName}`}
+                                                aria-label={`Chỉnh sửa đơn nghỉ của ${seg.leave.userName}`}
+                                                className="shrink-0 p-0.5 rounded hover:bg-black/10 dark:hover:bg-white/15 opacity-75 hover:opacity-100 transition-opacity cursor-pointer"
+                                              >
+                                                <Pencil className="w-3 h-3" />
+                                              </button>
+                                            )}
+                                          </div>
+                                          {(seg.leave.leaveType !== 'Nghỉ không lương' || dur.isHalfDay) && (
+                                            <div className="flex flex-wrap items-center gap-1 text-[10px]">
+                                              {seg.leave.leaveType !== 'Nghỉ không lương' && (
+                                                <span className={`font-medium ${st.subText}`}>
+                                                  {st.shortTypeLabel}
+                                                </span>
+                                              )}
+                                              {dur.isHalfDay && (
+                                                <span className={`px-1 py-0 rounded font-bold text-[9px] ${dur.badgeClass}`}>
+                                                  {dur.periodShort}
+                                                </span>
+                                              )}
+                                            </div>
+                                          )}
+                                        </div>
+                                      ) : (
+                                        <div className="min-w-0 flex-1 flex items-start justify-between gap-1">
+                                          <div className="min-w-0 flex-1 flex flex-wrap items-center gap-x-1 gap-y-0.5">
+                                            <span
+                                              className={`font-bold whitespace-normal break-words ${
+                                                st.isRejected ? 'line-through' : ''
+                                              }`}
+                                            >
+                                              {seg.leave.userName}
+                                            </span>
+                                            {seg.leave.leaveType !== 'Nghỉ không lương' && (
+                                              <span className={`font-medium truncate hidden sm:inline ${st.subText}`}>
+                                                · {seg.leave.leaveType} ({seg.leave.totalDays}N)
+                                              </span>
+                                            )}
+                                            {dur.isHalfDay && (
+                                              <span className={`px-1.5 py-0 rounded font-bold text-[10px] shrink-0 ${dur.badgeClass}`}>
+                                                {dur.periodShort}
+                                              </span>
+                                            )}
+                                            {seg.spanCols >= 3 && staff?.room && (
+                                              <span className={`font-medium truncate hidden md:inline ${st.subText}`}>
+                                                · {staff.room}
+                                              </span>
+                                            )}
+                                          </div>
+                                          {canEdit && (
+                                            <button
+                                              type="button"
+                                              onClick={(e) => {
+                                                e.stopPropagation();
+                                                onOpenEditModal?.(seg.leave);
+                                              }}
+                                              title={`Chỉnh sửa đơn nghỉ của ${seg.leave.userName}`}
+                                              aria-label={`Chỉnh sửa đơn nghỉ của ${seg.leave.userName}`}
+                                              className="shrink-0 p-0.5 rounded hover:bg-black/10 dark:hover:bg-white/15 opacity-75 hover:opacity-100 transition-opacity cursor-pointer"
+                                            >
+                                              <Pencil className="w-3 h-3" />
+                                            </button>
                                           )}
                                         </div>
                                       )}
-                                    </button>
+                                    </div>
                                   );
                                 })}
                               </div>
@@ -1041,7 +1543,7 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
                       onClick={() => handleSelectDay(cell.iso)}
                       className={`border-r last:border-r-0 border-[#DFE7F0] dark:border-slate-700 flex flex-col min-h-[360px] cursor-pointer transition-colors ${
                         isSelected
-                          ? 'bg-[#EAF4FF]/60 dark:bg-sky-900/30'
+                          ? 'bg-[#FFF3E0]/65 dark:bg-orange-950/25 ring-2 ring-inset ring-[#EA580C] dark:ring-orange-400'
                           : cell.isWeekend
                           ? 'bg-[#F5F8FC] dark:bg-slate-800/45'
                           : 'bg-white dark:bg-[#162033]'
@@ -1050,17 +1552,21 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
                       {/* Column Header */}
                       <div
                         className={`px-3 py-2 border-b border-[#DFE7F0] dark:border-slate-700 flex items-center justify-between gap-1 ${
-                          isToday
+                          isSelected
+                            ? 'bg-[#FFE4C4] dark:bg-orange-950/50'
+                            : isToday
                             ? 'bg-[#EAF4FF] dark:bg-sky-900/60'
-                            : isSelected
-                            ? 'bg-blue-50/70 dark:bg-slate-800'
                             : 'bg-[#EAF2FA] dark:bg-slate-800/80'
                         }`}
                       >
                         <div>
                           <div
                             className={`text-xs font-bold ${
-                              isToday ? 'text-[#155A9C] dark:text-sky-200' : 'text-[#263445] dark:text-slate-100'
+                              isSelected
+                                ? 'text-[#C2410C] dark:text-orange-300'
+                                : isToday
+                                ? 'text-[#155A9C] dark:text-sky-200'
+                                : 'text-[#263445] dark:text-slate-100'
                             }`}
                           >
                             {WEEKDAY_LABELS[idx]}
@@ -1085,9 +1591,11 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
                           </div>
                         ) : (
                           dayLeaves.map((leave) => {
-                            const st = getStatusStyle(leave.status);
+                            const st = getLeaveVisualStyle(leave);
+                            const dur = st.durationMeta;
                             const StatusIcon = st.icon;
                             const staff = profileByUserId.get(leave.userId);
+                            const canEdit = canEditLeave(leave);
                             const activeSub = filterActiveStaffDisplayName(
                               leave.substituteUserName,
                               inactiveStaff.names
@@ -1098,7 +1606,7 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
                                 key={`${cell.iso}-${leave.id}`}
                                 onClick={(e) => {
                                   e.stopPropagation();
-                                  setSelectedLeave(leave);
+                                  handleOpenDetailLeave(leave);
                                 }}
                                 className={`p-2.5 rounded-lg border text-xs space-y-1.5 cursor-pointer transition-colors ${st.bar}`}
                               >
@@ -1109,8 +1617,24 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
                                     {getInitials(leave.userName)}
                                   </span>
                                   <div className="min-w-0 flex-1">
-                                    <div className="font-bold leading-snug break-words">
-                                      {leave.userName}
+                                    <div className="flex items-start justify-between gap-1">
+                                      <div className={`font-bold leading-snug break-words min-w-0 flex-1 ${st.isRejected ? 'line-through' : ''}`}>
+                                        {leave.userName}
+                                      </div>
+                                      {canEdit && (
+                                        <button
+                                          type="button"
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            onOpenEditModal?.(leave);
+                                          }}
+                                          title={`Chỉnh sửa đơn nghỉ của ${leave.userName}`}
+                                          aria-label={`Chỉnh sửa đơn nghỉ của ${leave.userName}`}
+                                          className="shrink-0 p-1 rounded hover:bg-black/10 dark:hover:bg-white/15 opacity-75 hover:opacity-100 transition-opacity cursor-pointer"
+                                        >
+                                          <Pencil className="w-3 h-3" />
+                                        </button>
+                                      )}
                                     </div>
                                     <div className="text-[11px] opacity-80 truncate">
                                       {staff?.room || staff?.departmentSection || leave.userRole}
@@ -1118,8 +1642,16 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
                                   </div>
                                 </div>
 
-                                <div className="text-[11px] font-medium opacity-90 pt-0.5">
-                                  {leave.leaveType} · <span className="tabular-nums">{leave.totalDays || 1} ngày</span>
+                                <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-medium opacity-95 pt-0.5">
+                                  <span>
+                                    {leave.leaveType !== 'Nghỉ không lương' ? `${leave.leaveType} · ` : ''}
+                                    <span className="tabular-nums">{leave.totalDays || 1} ngày</span>
+                                  </span>
+                                  {dur.isHalfDay && (
+                                    <span className={`px-1.5 py-0 rounded font-bold text-[10px] ${dur.badgeClass}`}>
+                                      {dur.periodShort}
+                                    </span>
+                                  )}
                                 </div>
 
                                 <div className={`flex items-center gap-1 text-[11px] font-semibold ${st.textClass}`}>
@@ -1140,7 +1672,7 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
                                   >
                                     <button
                                       type="button"
-                                      onClick={() => onApproveLeave(leave.id, 'Đã phê duyệt')}
+                                      onClick={() => triggerQuickApprove(leave)}
                                       className="flex-1 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded text-[11px] font-semibold transition-colors cursor-pointer"
                                     >
                                       Duyệt
@@ -1216,10 +1748,10 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
                             key={`roster-h-${cell.iso}`}
                             onClick={() => handleSelectDay(cell.iso)}
                             className={`min-w-[30px] py-1.5 px-0.5 text-center border-r last:border-r-0 border-[#DFE7F0] dark:border-slate-700 cursor-pointer tabular-nums ${
-                              isToday
+                              isSelected
+                                ? 'bg-[#EA580C] text-white'
+                                : isToday
                                 ? 'bg-[#1976D2] text-white'
-                                : isSelected
-                                ? 'bg-[#DCEEFF] dark:bg-sky-900/60 text-[#155A9C] dark:text-sky-200'
                                 : cell.isWeekend
                                 ? 'bg-slate-200/60 dark:bg-slate-900/70 text-[#475569] dark:text-slate-300'
                                 : 'text-[#263445] dark:text-slate-200'
@@ -1264,7 +1796,8 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
                               const isToday = cell.iso === todayIso;
                               const isSelected = cell.iso === selectedDayIso;
                               if (matched) {
-                                const st = getStatusStyle(matched.status);
+                                const st = getLeaveVisualStyle(matched);
+                                const cellMeta = st.matrixCellForDate(cell.iso);
                                 return (
                                   <td
                                     key={`rc-${staff.userId}-${cell.iso}`}
@@ -1272,19 +1805,11 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
                                   >
                                     <button
                                       type="button"
-                                      onClick={() => setSelectedLeave(matched)}
-                                      title={`${staff.fullName} · ${matched.leaveType} (${st.label}) · ${formatDateShortVN(matched.startDate)} → ${formatDateShortVN(matched.endDate)}`}
-                                      className={`w-full h-7 rounded text-[10px] font-bold flex items-center justify-center transition-colors cursor-pointer ${st.matrixCell}`}
+                                      onClick={() => handleOpenDetailLeave(matched)}
+                                      title={`${staff.fullName} · ${matched.leaveType} (${cellMeta.isDateHalf ? st.durationMeta.periodFull : 'Cả ngày'} · ${st.label}) · ${formatDateShortVN(matched.startDate)} → ${formatDateShortVN(matched.endDate)}`}
+                                      className={`w-full h-7 rounded text-[10px] font-bold flex items-center justify-center transition-colors cursor-pointer ${cellMeta.className}`}
                                     >
-                                      {matched.leaveType === 'Phép năm'
-                                        ? 'P'
-                                        : matched.leaveType === 'Nghỉ ốm'
-                                        ? 'Ô'
-                                        : matched.leaveType === 'Nghỉ thai sản'
-                                        ? 'TS'
-                                        : matched.leaveType === 'Học tập'
-                                        ? 'HT'
-                                        : 'KL'}
+                                      {cellMeta.symbolText}
                                     </button>
                                   </td>
                                 );
@@ -1296,10 +1821,10 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
                                   onDoubleClick={() => onOpenCreateModal(cell.iso)}
                                   title={`${staff.fullName} · Ngày ${formatDateShortVN(cell.iso)} (Nhấn đúp để đăng ký nghỉ)`}
                                   className={`border-r last:border-r-0 border-[#DFE7F0] dark:border-slate-700 h-8 cursor-pointer ${
-                                    isToday
+                                    isSelected
+                                      ? 'bg-[#FFF3E0] dark:bg-orange-950/35'
+                                      : isToday
                                       ? 'bg-[#EAF4FF] dark:bg-sky-900/35'
-                                      : isSelected
-                                      ? 'bg-[#EAF4FF]/45 dark:bg-sky-900/20'
                                       : cell.isWeekend
                                       ? 'bg-[#F5F8FC] dark:bg-slate-800/50'
                                       : ''
@@ -1318,30 +1843,64 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
           )}
 
           {/* Compact Footer Legend */}
-          <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-[#475569] dark:text-slate-300 px-1">
-            <div className="flex flex-wrap items-center gap-4">
-              <span className="inline-flex items-center gap-1.5">
-                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                <span>Đã phê duyệt</span>
-              </span>
-              <span className="inline-flex items-center gap-1.5">
-                <Clock className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
-                <span>Chờ duyệt</span>
-              </span>
-              <span className="inline-flex items-center gap-1.5">
-                <XCircle className="w-3.5 h-3.5 text-rose-600 dark:text-rose-400" />
-                <span>Từ chối</span>
-              </span>
-              {calendarView === 'roster' && (
-                <span className="text-[#475569] dark:text-slate-300">
-                  Ký hiệu: P (Phép năm) · KL (Không lương) · Ô (Ốm) · HT (Học tập) · TS (Thai sản)
+          <div className="flex flex-col gap-2 text-xs text-[#475569] dark:text-slate-300 px-1 pt-0.5">
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
+              <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1.5">
+                <span className="font-semibold text-[#263445] dark:text-slate-200">Loại nghỉ:</span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-2.5 h-2.5 rounded-xs bg-emerald-500 border border-emerald-600" />
+                  <span>Phép năm (P)</span>
                 </span>
-              )}
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-2.5 h-2.5 rounded-xs bg-sky-500 border border-sky-600" />
+                  <span>Học tập / CME (HT)</span>
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-2.5 h-2.5 rounded-xs bg-amber-500 border border-amber-600" />
+                  <span>Nghỉ ốm (Ô)</span>
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-2.5 h-2.5 rounded-xs bg-purple-500 border border-purple-600" />
+                  <span>Thai sản (TS)</span>
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-2.5 h-2.5 rounded-xs bg-[#1976D2] border border-[#155A9C]" />
+                  <span>Không lương (KL)</span>
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-3">
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-3.5 h-2.5 rounded-xs bg-emerald-100 border border-emerald-500" />
+                  <span>Cả ngày (viền liền)</span>
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-3.5 h-2.5 rounded-xs bg-indigo-50 border border-dashed border-indigo-500" />
+                  <span>Nửa ngày (nét đứt · ½ Sáng / ½ Chiều)</span>
+                </span>
+              </div>
             </div>
 
-            <span className="text-[11px] text-[#475569] dark:text-slate-300">
-              Nhấn ngày để xem chi tiết bên phải · Nhấn đúp hoặc nút + để đăng ký nhanh
-            </span>
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <div className="flex flex-wrap items-center gap-4">
+                <span className="inline-flex items-center gap-1.5">
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                  <span>Đã phê duyệt</span>
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <Clock className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                  <span>Chờ duyệt</span>
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <XCircle className="w-3.5 h-3.5 text-rose-600 dark:text-rose-400" />
+                  <span>Từ chối</span>
+                </span>
+              </div>
+
+              <span className="text-[#475569] dark:text-slate-300">
+                Nhấn biểu tượng bút cạnh tên để sửa nhanh · Nhấn ngày xem chi tiết · Nhấn đúp hoặc + để đăng ký
+              </span>
+            </div>
           </div>
         </div>
 
@@ -1409,9 +1968,11 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
             ) : (
               <div className="space-y-2 max-h-[380px] overflow-y-auto custom-scrollbar pr-0.5">
                 {selectedDayLeaves.map((leave) => {
-                  const st = getStatusStyle(leave.status);
+                  const st = getLeaveVisualStyle(leave);
+                  const dur = st.durationMeta;
                   const StatusIcon = st.icon;
                   const staff = profileByUserId.get(leave.userId);
+                  const canEdit = canEditLeave(leave);
                   const activeSub = filterActiveStaffDisplayName(
                     leave.substituteUserName,
                     inactiveStaff.names
@@ -1420,8 +1981,8 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
                   return (
                     <div
                       key={`insp-${leave.id}`}
-                      onClick={() => setSelectedLeave(leave)}
-                      className="p-3 rounded-lg border border-[#DFE7F0] dark:border-slate-800 hover:border-[#1976D2] dark:hover:border-blue-700 bg-[#F4F7FB]/60 dark:bg-slate-800/35 space-y-2 cursor-pointer transition-colors"
+                      onClick={() => handleOpenDetailLeave(leave)}
+                      className={`p-3 rounded-lg border space-y-2 cursor-pointer transition-colors ${st.bar}`}
                     >
                       <div className="flex items-start justify-between gap-2">
                         <div className="flex items-center gap-2.5 min-w-0">
@@ -1431,10 +1992,26 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
                             {getInitials(leave.userName)}
                           </span>
                           <div className="min-w-0">
-                            <div className="text-xs font-bold text-slate-900 dark:text-white truncate">
-                              {leave.userName}
+                            <div className="flex items-center gap-1 min-w-0">
+                              <span className={`text-xs font-bold truncate ${st.isRejected ? 'line-through' : ''}`}>
+                                {leave.userName}
+                              </span>
+                              {canEdit && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onOpenEditModal?.(leave);
+                                  }}
+                                  title={`Chỉnh sửa đơn nghỉ của ${leave.userName}`}
+                                  aria-label={`Chỉnh sửa đơn nghỉ của ${leave.userName}`}
+                                  className="shrink-0 p-1 rounded hover:bg-black/10 dark:hover:bg-white/15 opacity-75 hover:opacity-100 transition-opacity cursor-pointer"
+                                >
+                                  <Pencil className="w-3 h-3" />
+                                </button>
+                              )}
                             </div>
-                            <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                            <div className={`text-[11px] truncate ${st.subText}`}>
                               {formatUniqueUnitLabel([staff?.room || staff?.departmentSection, leave.userRole])}
                             </div>
                           </div>
@@ -1446,23 +2023,28 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
                         </span>
                       </div>
 
-                      <div className="text-[11px] text-slate-600 dark:text-slate-300 space-y-1">
-                        <div>
-                          <span className="font-semibold text-slate-800 dark:text-slate-100">
+                      <div className="text-[11px] space-y-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-semibold">
                             {leave.leaveType}
                           </span>
-                          <span className="text-slate-400 mx-1" aria-hidden="true">·</span>
+                          <span className="opacity-50" aria-hidden="true">·</span>
                           <span className="tabular-nums">
                             {formatDateCompactVN(leave.startDate)} → {formatDateCompactVN(leave.endDate)} ({leave.totalDays} ngày)
                           </span>
+                          {dur.isHalfDay && (
+                            <span className={`px-1.5 py-0 rounded font-bold text-[10px] ${dur.badgeClass}`}>
+                              {dur.periodShort}
+                            </span>
+                          )}
                         </div>
                         {activeSub && (
-                          <div className="text-slate-500 dark:text-slate-400">
-                            Trực thay: <span className="font-medium text-slate-700 dark:text-slate-200">{activeSub}</span>
+                          <div className={st.subText}>
+                            Trực thay: <span className="font-medium">{activeSub}</span>
                           </div>
                         )}
                         {leave.reason && (
-                          <div className="text-slate-500 dark:text-slate-400 line-clamp-2">
+                          <div className={`line-clamp-2 ${st.subText}`}>
                             Lý do: {leave.reason}
                           </div>
                         )}
@@ -1470,12 +2052,12 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
 
                       {canApproveLeave && leave.status === 'Chờ duyệt' && (
                         <div
-                          className="flex items-center gap-1.5 pt-1.5 border-t border-slate-200 dark:border-slate-700"
+                          className="flex items-center gap-1.5 pt-1.5 border-t border-slate-200/70 dark:border-slate-700/70"
                           onClick={(e) => e.stopPropagation()}
                         >
                           <button
                             type="button"
-                            onClick={() => onApproveLeave(leave.id, 'Đã phê duyệt')}
+                            onClick={() => triggerQuickApprove(leave)}
                             className="flex-1 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-[11px] font-semibold transition-colors flex items-center justify-center gap-1 cursor-pointer"
                           >
                             <Check className="w-3 h-3" /> Duyệt
@@ -1510,50 +2092,78 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
               </div>
 
               <div className="space-y-2 max-h-60 overflow-y-auto custom-scrollbar">
-                {pendingQueue.map((leave) => (
-                  <div
-                    key={`pq-${leave.id}`}
-                    onClick={() => {
-                      const range = toRangeIso(leave);
-                      if (range) setSelectedDayIso(range.startIso);
-                      setSelectedLeave(leave);
-                    }}
-                    className="p-2.5 rounded-lg border border-amber-200/80 dark:border-amber-800/70 bg-white dark:bg-slate-900 space-y-1.5 cursor-pointer hover:border-amber-400 transition-colors"
-                  >
-                    <div className="flex items-center justify-between gap-2 text-xs">
-                      <span className="font-bold text-slate-900 dark:text-white truncate">
-                        {leave.userName}
-                      </span>
-                      <span className="text-[11px] text-amber-700 dark:text-amber-300 font-medium shrink-0">
-                        {leave.leaveType}
-                      </span>
-                    </div>
-                    <div className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-                      {formatDateShortVN(leave.startDate)} → {formatDateShortVN(leave.endDate)} ({leave.totalDays}N)
-                    </div>
-                    {canApproveLeave && (
-                      <div
-                        className="flex items-center gap-1.5 pt-1"
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        <button
-                          type="button"
-                          onClick={() => onApproveLeave(leave.id, 'Đã phê duyệt')}
-                          className="flex-1 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded text-[11px] font-semibold cursor-pointer"
-                        >
-                          Duyệt
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onApproveLeave(leave.id, 'Từ chối')}
-                          className="flex-1 py-1 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded text-[11px] font-semibold cursor-pointer"
-                        >
-                          Từ chối
-                        </button>
+                {pendingQueue.map((leave) => {
+                  const st = getLeaveVisualStyle(leave);
+                  const dur = st.durationMeta;
+                  const canEdit = canEditLeave(leave);
+                  return (
+                    <div
+                      key={`pq-${leave.id}`}
+                      onClick={() => {
+                        const range = toRangeIso(leave);
+                        if (range) setSelectedDayIso(range.startIso);
+                        handleOpenDetailLeave(leave);
+                      }}
+                      className={`p-2.5 rounded-lg border space-y-1.5 cursor-pointer transition-colors ${st.bar}`}
+                    >
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <div className="flex items-center gap-1 min-w-0">
+                          <span className="font-bold truncate">
+                            {leave.userName}
+                          </span>
+                          {canEdit && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onOpenEditModal?.(leave);
+                              }}
+                              title={`Chỉnh sửa đơn nghỉ của ${leave.userName}`}
+                              aria-label={`Chỉnh sửa đơn nghỉ của ${leave.userName}`}
+                              className="shrink-0 p-0.5 rounded hover:bg-black/10 dark:hover:bg-white/15 opacity-75 hover:opacity-100 cursor-pointer"
+                            >
+                              <Pencil className="w-3 h-3" />
+                            </button>
+                          )}
+                        </div>
+                        <span className={`text-[11px] font-semibold shrink-0 ${st.subText}`}>
+                          {leave.leaveType}
+                        </span>
                       </div>
-                    )}
-                  </div>
-                ))}
+                      <div className={`flex flex-wrap items-center gap-1.5 text-[11px] tabular-nums ${st.subText}`}>
+                        <span>
+                          {formatDateShortVN(leave.startDate)} → {formatDateShortVN(leave.endDate)} ({leave.totalDays}N)
+                        </span>
+                        {dur.isHalfDay && (
+                          <span className={`px-1.5 py-0 rounded font-bold text-[10px] ${dur.badgeClass}`}>
+                            {dur.periodShort}
+                          </span>
+                        )}
+                      </div>
+                      {canApproveLeave && (
+                        <div
+                          className="flex items-center gap-1.5 pt-1"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => triggerQuickApprove(leave)}
+                            className="flex-1 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded text-[11px] font-semibold cursor-pointer"
+                          >
+                            Duyệt
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onApproveLeave(leave.id, 'Từ chối')}
+                            className="flex-1 py-1 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 rounded text-[11px] font-semibold cursor-pointer"
+                          >
+                            Từ chối
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             </div>
           )}
@@ -1590,28 +2200,64 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
 
             <div className="p-4 space-y-2 max-h-80 overflow-y-auto custom-scrollbar">
               {expandedDayLeaves.map((leave) => {
-                const st = getStatusStyle(leave.status);
+                const st = getLeaveVisualStyle(leave);
+                const dur = st.durationMeta;
                 const staff = profileByUserId.get(leave.userId);
+                const canEdit = canEditLeave(leave);
                 return (
-                  <button
+                  <div
                     key={leave.id}
-                    type="button"
+                    role="button"
+                    tabIndex={0}
                     onClick={() => {
                       setExpandedDayIso(null);
-                      setSelectedLeave(leave);
+                      handleOpenDetailLeave(leave);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        setExpandedDayIso(null);
+                        handleOpenDetailLeave(leave);
+                      }
                     }}
                     className={`w-full text-left p-3 rounded-xl border text-xs space-y-1 transition-colors cursor-pointer ${st.bar}`}
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="font-bold">{leave.userName}</span>
-                      <span className={`font-semibold ${st.textClass}`}>{st.label}</span>
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className={`font-bold truncate ${st.isRejected ? 'line-through' : ''}`}>
+                          {leave.userName}
+                        </span>
+                        {canEdit && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setExpandedDayIso(null);
+                              onOpenEditModal?.(leave);
+                            }}
+                            title={`Chỉnh sửa đơn nghỉ của ${leave.userName}`}
+                            aria-label={`Chỉnh sửa đơn nghỉ của ${leave.userName}`}
+                            className="shrink-0 p-1 rounded hover:bg-black/10 dark:hover:bg-white/15 opacity-75 hover:opacity-100 cursor-pointer"
+                          >
+                            <Pencil className="w-3 h-3" />
+                          </button>
+                        )}
+                      </div>
+                      <span className={`font-semibold shrink-0 ${st.textClass}`}>{st.label}</span>
                     </div>
-                    <div className="opacity-85">
-                      {[staff?.room, leave.leaveType, `${formatDateShortVN(leave.startDate)} → ${formatDateShortVN(leave.endDate)}`]
-                        .filter(Boolean)
-                        .join(' · ')}
+                    <div className="flex flex-wrap items-center gap-1.5 opacity-90">
+                      <span>
+                        {[staff?.room, leave.leaveType, `${formatDateShortVN(leave.startDate)} → ${formatDateShortVN(leave.endDate)} (${leave.totalDays}N)`]
+                          .filter(Boolean)
+                          .join(' · ')}
+                      </span>
+                      {dur.isHalfDay && (
+                        <span className={`px-1.5 py-0 rounded font-bold text-[10px] ${dur.badgeClass}`}>
+                          {dur.periodShort}
+                        </span>
+                      )}
                     </div>
-                  </button>
+                  </div>
                 );
               })}
             </div>
@@ -1700,14 +2346,22 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
 
               <div className="flex items-start justify-between gap-3 py-1.5 border-b border-[#DFE7F0] dark:border-slate-800">
                 <span className="text-[#718096] dark:text-slate-400">Thời gian nghỉ:</span>
-                <span className="font-bold text-[#263445] dark:text-white tabular-nums text-right">
-                  {formatDateShortVN(selectedLeave.startDate)} → {formatDateShortVN(selectedLeave.endDate)} ({selectedLeave.totalDays} ngày)
-                </span>
+                <div className="text-right space-y-1">
+                  <span className="font-bold text-[#263445] dark:text-white tabular-nums block">
+                    {formatDateShortVN(selectedLeave.startDate)} → {formatDateShortVN(selectedLeave.endDate)} ({selectedLeave.totalDays} ngày)
+                  </span>
+                  {getLeaveDurationMeta(selectedLeave).isHalfDay && (
+                    <span className={`inline-block px-1.5 py-0.5 rounded font-bold text-[10px] ${getLeaveDurationMeta(selectedLeave).badgeClass}`}>
+                      {getLeaveDurationMeta(selectedLeave).periodFull}
+                    </span>
+                  )}
+                </div>
               </div>
 
               <div className="flex items-start justify-between gap-3 py-1.5 border-b border-[#DFE7F0] dark:border-slate-800">
                 <span className="text-[#718096] dark:text-slate-400">Hình thức nghỉ:</span>
-                <span className="font-semibold text-[#155A9C] dark:text-blue-300 text-right">
+                <span className="inline-flex items-center gap-1.5 font-semibold text-[#155A9C] dark:text-blue-300 text-right">
+                  <span className={`w-2.5 h-2.5 rounded-full ${getLeaveTypePalette(selectedLeave.leaveType).dotClass}`} />
                   {selectedLeave.leaveType}
                 </span>
               </div>
@@ -1728,6 +2382,47 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
                 </p>
               </div>
 
+              {canApproveLeave && selectedLeave.status === 'Chờ duyệt' && (
+                <div className="pt-2 space-y-2">
+                  <label className="flex items-start gap-2 p-2.5 rounded-lg bg-[#F4F7FB] dark:bg-slate-800/70 border border-[#DFE7F0] dark:border-slate-700 text-[11px] text-[#263445] dark:text-slate-200 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={detailSyncGoogleSheet}
+                      onChange={(e) => setDetailSyncGoogleSheet(e.target.checked)}
+                      className="mt-0.5 w-3.5 h-3.5 rounded border-slate-300 text-[#1976D2] cursor-pointer"
+                    />
+                    <span>
+                      Đồng bộ lên sheet <strong>&ldquo;Lịch đăng ký nghỉ&rdquo;</strong> trong file{' '}
+                      <strong>&ldquo;Báo Cáo Giao Ban Khoa Cận Lâm Sàng Năm {selectedLeave.startDate?.slice(0, 4) || anchorDate.getFullYear()}&rdquo;</strong>{' '}
+                      (tự động xóa lịch cũ và cập nhật lịch mới, chia sẻ công khai có link).
+                    </span>
+                  </label>
+                  {detailSyncGoogleSheet && !hasSyncChannelReady && (
+                    <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 space-y-2 text-[11px] text-amber-800 dark:text-amber-200">
+                      <div className="font-semibold">
+                        Chưa gắn Apps Script Web App và chưa đăng nhập Google. Hãy chọn một trong hai cách để đồng bộ:
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setAppsScriptModalOpen(true)}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#1976D2] hover:bg-[#155A9C] text-white font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          <Code2 className="w-3.5 h-3.5" />
+                          <span>Cài Apps Script (Không cần ĐN Google)</span>
+                        </button>
+                        <GoogleSignInButton
+                          compact
+                          onClick={() => void onGoogleSignIn()}
+                          loading={googleAuthState.isSigningIn}
+                          label="Đăng nhập Google"
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
               {selectedLeave.approvedBy && (
                 <div className="text-[11px] text-slate-500 dark:text-slate-400">
                   Người xử lý: <strong className="text-slate-700 dark:text-slate-300">{selectedLeave.approvedBy}</strong>
@@ -1736,23 +2431,26 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
             </div>
 
             <div className="px-5 py-3.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/40 flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 {canApproveLeave && selectedLeave.status === 'Chờ duyệt' && (
                   <>
                     <button
                       type="button"
+                      disabled={detailSyncGoogleSheet && !hasSyncChannelReady}
                       onClick={() => {
-                        onApproveLeave(selectedLeave.id, 'Đã phê duyệt');
+                        void onApproveLeave(selectedLeave.id, 'Đã phê duyệt', {
+                          syncGoogleSheet: detailSyncGoogleSheet,
+                        });
                         setSelectedLeave(null);
                       }}
-                      className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                      className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-xl text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
                     >
                       <Check className="w-3.5 h-3.5" /> Duyệt
                     </button>
                     <button
                       type="button"
                       onClick={() => {
-                        onApproveLeave(selectedLeave.id, 'Từ chối');
+                        void onApproveLeave(selectedLeave.id, 'Từ chối');
                         setSelectedLeave(null);
                       }}
                       className="px-3.5 py-2 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
@@ -1762,12 +2460,31 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
                   </>
                 )}
 
+                {canEditLeave(selectedLeave) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = selectedLeave;
+                      setSelectedLeave(null);
+                      onOpenEditModal?.(target);
+                    }}
+                    className="px-3 py-2 bg-[#EAF4FF] dark:bg-blue-950/60 hover:bg-blue-100 dark:hover:bg-blue-900/70 text-[#155A9C] dark:text-blue-300 rounded-xl text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Pencil className="w-3.5 h-3.5" /> Chỉnh sửa
+                  </button>
+                )}
+
                 {(isAdmin || selectedLeave.userId === currentUserId) && (
                   <button
                     type="button"
                     onClick={() => {
-                      onDeleteLeave(selectedLeave.id);
+                      const target = selectedLeave;
                       setSelectedLeave(null);
+                      setPendingDeleteConfirm({
+                        leave: target,
+                        syncGoogleSheet:
+                          autoSyncGoogleSheet && target.status === 'Đã phê duyệt',
+                      });
                     }}
                     className="px-3 py-2 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50 rounded-xl text-xs font-semibold flex items-center gap-1 cursor-pointer"
                   >
@@ -1787,6 +2504,342 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
           </div>
         </div>
       )}
+
+      {/* Modal: Confirmation for Manual Google Sheet Overwrite Sync */}
+      {confirmManualSyncOpen && (
+        <div
+          className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs z-50 flex items-center justify-center p-4"
+          onClick={() => setConfirmManualSyncOpen(false)}
+        >
+          <div
+            className="bg-white dark:bg-slate-900 rounded-xl border border-[#DFE7F0] dark:border-slate-800 w-full max-w-md shadow-xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-3.5 border-b border-[#DFE7F0] dark:border-slate-800 bg-[#F4F7FB] dark:bg-slate-800/60 flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-lg bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 flex items-center justify-center">
+                  <FileSpreadsheet className="w-4 h-4" />
+                </div>
+                <div>
+                  <h4 className="text-sm font-bold text-[#263445] dark:text-white">
+                    Xác nhận cập nhật Google Sheet
+                  </h4>
+                  <p className="text-xs text-[#718096] dark:text-slate-400 tabular-nums">
+                    Tháng {String(anchorDate.getMonth() + 1).padStart(2, '0')}/{anchorDate.getFullYear()}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setConfirmManualSyncOpen(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-3 text-xs text-[#263445] dark:text-slate-200 leading-relaxed">
+              <p>
+                Hệ thống sẽ mở file Google Sheet{' '}
+                <strong>
+                  &ldquo;Báo Cáo Giao Ban Khoa Cận Lâm Sàng Năm {anchorDate.getFullYear()}&rdquo;
+                </strong>{' '}
+                (tự tạo nếu chưa có) và xử lý sheet{' '}
+                <strong>&ldquo;Lịch đăng ký nghỉ&rdquo;</strong>:
+              </p>
+              <ul className="space-y-1.5 text-[#475569] dark:text-slate-300 list-disc pl-4">
+                <li>
+                  Tạo mới sheet <strong>&ldquo;Lịch đăng ký nghỉ&rdquo;</strong> nếu chưa có, hoặc giữ nguyên các sheet báo cáo tháng hiện tại.
+                </li>
+                <li>Bật chia sẻ công khai ở chế độ xem và đính kèm đường dẫn mở thẳng tới sheet.</li>
+                <li>
+                  <strong>Xóa lịch nghỉ cũ</strong> trên sheet này và{' '}
+                  <strong>cập nhật lịch nghỉ đã duyệt</strong>{' '}
+                  <strong>từ ngày hiện tại đến ngày nghỉ sau cùng đã đăng ký</strong>, với danh sách{' '}
+                  <strong>Tên nhân viên theo cột dọc</strong> (Phòng/Bộ phận rút gọn) và thanh tiêu đề ngang{' '}
+                  <strong>dd/mm (Thứ bên dưới)</strong>.
+                </li>
+              </ul>
+
+              {!hasSyncChannelReady && (
+                <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 space-y-2">
+                  <div className="text-amber-900 dark:text-amber-200 font-semibold">
+                    Chưa có kênh ghi Google Sheet. Bạn có thể cài Apps Script (dùng cho mọi tài khoản, không cần đăng nhập Google) hoặc đăng nhập Google:
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setAppsScriptModalOpen(true)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#1976D2] hover:bg-[#155A9C] text-white text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <Code2 className="w-3.5 h-3.5" />
+                      <span>Cài Apps Script (Không cần ĐN Google)</span>
+                    </button>
+                    <GoogleSignInButton
+                      compact
+                      onClick={() => void onGoogleSignIn()}
+                      loading={googleAuthState.isSigningIn}
+                      label="Đăng nhập Google"
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="px-5 py-3.5 border-t border-[#DFE7F0] dark:border-slate-800 bg-slate-50 dark:bg-slate-950/40 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmManualSyncOpen(false)}
+                className="px-3.5 py-2 rounded-lg border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-semibold text-[#263445] dark:text-slate-200 cursor-pointer"
+              >
+                Hủy
+              </button>
+              <button
+                type="button"
+                disabled={effectiveIsSyncingGoogleSheet || !hasSyncChannelReady}
+                onClick={async () => {
+                  const y = anchorDate.getFullYear();
+                  const m = anchorDate.getMonth() + 1;
+                  setConfirmManualSyncOpen(false);
+                  await onSyncGoogleSheetNow(y, m);
+                }}
+                className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>Xác nhận xóa lịch cũ &amp; đồng bộ</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Confirmation when Approving while Auto-Sync Google Sheet is Enabled */}
+      {pendingApproveConfirm && (
+        <div
+          className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs z-50 flex items-center justify-center p-4"
+          onClick={() => setPendingApproveConfirm(null)}
+        >
+          <div
+            className="bg-white dark:bg-slate-900 rounded-xl border border-[#DFE7F0] dark:border-slate-800 w-full max-w-md shadow-xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-3.5 border-b border-[#DFE7F0] dark:border-slate-800 bg-[#F4F7FB] dark:bg-slate-800/60 flex items-center justify-between">
+              <h4 className="text-sm font-bold text-[#263445] dark:text-white">
+                Xác nhận phê duyệt &amp; đồng bộ Google Sheet
+              </h4>
+              <button
+                type="button"
+                onClick={() => setPendingApproveConfirm(null)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-3 text-xs text-[#263445] dark:text-slate-200">
+              <p>
+                Phê duyệt đơn nghỉ của <strong>{pendingApproveConfirm.leave.userName}</strong> (
+                <span className="tabular-nums">
+                  {formatDateShortVN(pendingApproveConfirm.leave.startDate)} →{' '}
+                  {formatDateShortVN(pendingApproveConfirm.leave.endDate)} ·{' '}
+                  {pendingApproveConfirm.leave.totalDays} ngày
+                </span>
+                ).
+              </p>
+
+              <label className="flex items-start gap-2 p-2.5 rounded-lg bg-[#F4F7FB] dark:bg-slate-800/70 border border-[#DFE7F0] dark:border-slate-700 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={pendingApproveConfirm.syncGoogleSheet}
+                  onChange={(e) =>
+                    setPendingApproveConfirm((prev) =>
+                      prev ? { ...prev, syncGoogleSheet: e.target.checked } : prev
+                    )
+                  }
+                  className="mt-0.5 w-3.5 h-3.5 rounded border-slate-300 text-[#1976D2] cursor-pointer"
+                />
+                <span>
+                  Tự động xóa lịch cũ và cập nhật lịch mới lên sheet{' '}
+                  <strong>&ldquo;Lịch đăng ký nghỉ&rdquo;</strong> trong file{' '}
+                  <strong>&ldquo;Báo Cáo Giao Ban Khoa Cận Lâm Sàng Năm {pendingApproveConfirm.leave.startDate?.slice(0, 4) || anchorDate.getFullYear()}&rdquo;</strong>.
+                </span>
+              </label>
+
+              {pendingApproveConfirm.syncGoogleSheet && !hasSyncChannelReady && (
+                <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 space-y-2">
+                  <div className="text-amber-900 dark:text-amber-200 font-semibold">
+                    Chưa cài Apps Script và chưa đăng nhập Google. Vui lòng chọn một cách hoặc bỏ tích để chỉ duyệt nội bộ:
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setAppsScriptModalOpen(true)}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#1976D2] hover:bg-[#155A9C] text-white text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <Code2 className="w-3.5 h-3.5" />
+                      <span>Cài Apps Script (Không cần ĐN Google)</span>
+                    </button>
+                    <GoogleSignInButton
+                      compact
+                      onClick={() => void onGoogleSignIn()}
+                      loading={googleAuthState.isSigningIn}
+                      label="Đăng nhập Google"
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="px-5 py-3.5 border-t border-[#DFE7F0] dark:border-slate-800 bg-slate-50 dark:bg-slate-950/40 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingApproveConfirm(null)}
+                className="px-3.5 py-2 rounded-lg border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-semibold cursor-pointer"
+              >
+                Hủy
+              </button>
+              <button
+                type="button"
+                disabled={pendingApproveConfirm.syncGoogleSheet && !hasSyncChannelReady}
+                onClick={() => {
+                  const target = pendingApproveConfirm;
+                  setPendingApproveConfirm(null);
+                  void onApproveLeave(target.leave.id, 'Đã phê duyệt', {
+                    syncGoogleSheet: target.syncGoogleSheet,
+                  });
+                }}
+                className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Check className="w-3.5 h-3.5" />
+                <span>Xác nhận duyệt</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Confirmation for Deleting Leave Request (and updating Google Sheet if approved) */}
+      {pendingDeleteConfirm && (
+        <div
+          className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs z-50 flex items-center justify-center p-4"
+          onClick={() => setPendingDeleteConfirm(null)}
+        >
+          <div
+            className="bg-white dark:bg-slate-900 rounded-xl border border-[#DFE7F0] dark:border-slate-800 w-full max-w-md shadow-xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-3.5 border-b border-[#DFE7F0] dark:border-slate-800 bg-[#F4F7FB] dark:bg-slate-800/60 flex items-center justify-between">
+              <h4 className="text-sm font-bold text-[#263445] dark:text-white">
+                Xác nhận xóa đơn đăng ký nghỉ
+              </h4>
+              <button
+                type="button"
+                onClick={() => setPendingDeleteConfirm(null)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-3 text-xs text-[#263445] dark:text-slate-200">
+              <p>
+                Bạn có chắc chắn muốn xóa đơn nghỉ phép của{' '}
+                <strong>{pendingDeleteConfirm.leave.userName}</strong> (
+                <span className="tabular-nums">
+                  {formatDateShortVN(pendingDeleteConfirm.leave.startDate)} →{' '}
+                  {formatDateShortVN(pendingDeleteConfirm.leave.endDate)} ·{' '}
+                  {pendingDeleteConfirm.leave.totalDays} ngày
+                </span>
+                )? Thao tác này sẽ gỡ bỏ khỏi lịch nghỉ và bảng chấm công nội bộ.
+              </p>
+
+              {pendingDeleteConfirm.leave.status === 'Đã phê duyệt' && (
+                <label className="flex items-start gap-2 p-2.5 rounded-lg bg-[#F4F7FB] dark:bg-slate-800/70 border border-[#DFE7F0] dark:border-slate-700 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={pendingDeleteConfirm.syncGoogleSheet}
+                    onChange={(e) =>
+                      setPendingDeleteConfirm((prev) =>
+                        prev ? { ...prev, syncGoogleSheet: e.target.checked } : prev
+                      )
+                    }
+                    className="mt-0.5 w-3.5 h-3.5 rounded border-slate-300 text-[#1976D2] cursor-pointer"
+                  />
+                  <span>
+                    Đồng thời xóa lịch cũ và cập nhật lại sheet{' '}
+                    <strong>&ldquo;Lịch đăng ký nghỉ&rdquo;</strong> trên Google Sheet.
+                  </span>
+                </label>
+              )}
+
+              {pendingDeleteConfirm.syncGoogleSheet && !hasSyncChannelReady && (
+                <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 space-y-2">
+                  <div className="text-amber-900 dark:text-amber-200 font-semibold">
+                    Chưa cài Apps Script và chưa đăng nhập Google. Vui lòng chọn một cách hoặc bỏ tích để chỉ xóa nội bộ:
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setAppsScriptModalOpen(true)}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#1976D2] hover:bg-[#155A9C] text-white text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <Code2 className="w-3.5 h-3.5" />
+                      <span>Cài Apps Script (Không cần ĐN Google)</span>
+                    </button>
+                    <GoogleSignInButton
+                      compact
+                      onClick={() => void onGoogleSignIn()}
+                      loading={googleAuthState.isSigningIn}
+                      label="Đăng nhập Google"
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="px-5 py-3.5 border-t border-[#DFE7F0] dark:border-slate-800 bg-slate-50 dark:bg-slate-950/40 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingDeleteConfirm(null)}
+                className="px-3.5 py-2 rounded-lg border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-semibold cursor-pointer"
+              >
+                Hủy
+              </button>
+              <button
+                type="button"
+                disabled={pendingDeleteConfirm.syncGoogleSheet && !hasSyncChannelReady}
+                onClick={() => {
+                  const target = pendingDeleteConfirm;
+                  setPendingDeleteConfirm(null);
+                  void onDeleteLeave(target.leave.id, {
+                    syncGoogleSheet: target.syncGoogleSheet,
+                  });
+                }}
+                className="px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Xác nhận xóa</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Google Apps Script Setup (No Google Login Sync) */}
+      <LeaveSheetAppsScriptModal
+        isOpen={appsScriptModalOpen}
+        config={effectiveAppsScriptConfig}
+        targetSpreadsheetUrl={safeGoogleSheetUrl}
+        onClose={() => setAppsScriptModalOpen(false)}
+        onSaveUrl={async (url) => {
+          if (onSaveAppsScriptUrl) {
+            await onSaveAppsScriptUrl(url);
+          } else {
+            const saved = await googleLeaveSheetService.saveAppsScriptUrl(url);
+            setLocalAppsScriptConfig(saved);
+          }
+        }}
+      />
     </div>
   );
 };
