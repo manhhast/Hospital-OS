@@ -1,6 +1,13 @@
-import { GoogleGenAI, ThinkingLevel } from "@google/genai";
+import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
 import { isValidServiceName } from "../src/utils/caseReportParser";
 import { formatUniqueUnitLabel } from "../src/utils/roomDisplay";
+import {
+  aggregateTechniqueStatsForPlan,
+  detectMeetingReportPlan,
+  makeYearMonthKey,
+  type MeetingTechniqueStatsBundle,
+} from "../src/utils/meetingReportStats";
+import type { AIDetailedMeetingMinutesReport } from "../src/types/hospital";
 import {
   isPostgresConfigured,
   loadCloudBucketsForServer,
@@ -55,7 +62,7 @@ export interface CallerIdentityResolution {
 }
 
 export const VALID_PRIMARY_MODEL = "gemini-4-hydrogen";
-export const VALID_FALLBACK_MODEL = "gemini-3.1-flash-lite";
+export const VALID_FALLBACK_MODEL = "gemini-3.5-flash-lite";
 
 let cachedClient: GoogleGenAI | null = null;
 let cachedKeyUsed = "";
@@ -139,6 +146,8 @@ function isTransientGeminiError(err: any): boolean {
     lower.includes("resource_exhausted") ||
     lower.includes("rate limit") ||
     lower.includes("timeout") ||
+    lower.includes("quá thời gian") ||
+    lower.includes("qua thoi gian") ||
     lower.includes("econnreset") ||
     lower.includes("etimedout") ||
     lower.includes("fetch failed")
@@ -5517,3 +5526,503 @@ Trả về JSON theo schema:
 
   return { data: fallbackBrief, source: "live-data-engine" };
 }
+
+function buildMeetingStatsDigestText(
+  stats: MeetingTechniqueStatsBundle,
+  maxTechniquesForPrompt = 40
+): string {
+  const lines: string[] = [];
+  lines.push(`- Kỳ thống kê: ${stats.periodLabel}`);
+  lines.push(`- Lý do chọn kỳ: ${stats.periodReason}`);
+  lines.push(
+    `- Tổng số lượt kỹ thuật thực hiện: ${stats.totalCases.toLocaleString("vi-VN")} lượt (Bảo hiểm y tế: ${stats.bhytCases.toLocaleString("vi-VN")} lượt; Nhân dân/Viện phí: ${stats.nhanDanCases.toLocaleString("vi-VN")} lượt; Số ngày có phát sinh số liệu: ${stats.activeDaysCount} ngày)`
+  );
+
+  if (typeof stats.comparisonTotalCases === "number" && stats.comparisonLabel) {
+    const diffStr =
+      typeof stats.diffPercentage === "number"
+        ? ` (${stats.diffPercentage >= 0 ? "+" : ""}${stats.diffPercentage}%)`
+        : "";
+    lines.push(
+      `- So với kỳ trước (${stats.comparisonLabel}): ${stats.comparisonTotalCases.toLocaleString("vi-VN")} lượt${diffStr}`
+    );
+  }
+
+  if (stats.byCategory.length > 0) {
+    lines.push("\nTỔNG HỢP THEO TỪNG BỘ PHẬN / NHÓM KỸ THUẬT:");
+    stats.byCategory.forEach((c, idx) => {
+      lines.push(
+        `  ${idx + 1}. ${c.category}: ${c.total.toLocaleString("vi-VN")} lượt (${c.sharePct}%) — BHYT: ${c.bh.toLocaleString("vi-VN")}, Nhân dân: ${c.nd.toLocaleString("vi-VN")} (${c.techniqueCount} loại kỹ thuật)`
+      );
+    });
+  }
+
+  if (stats.techniques.length > 0) {
+    const topSlice = stats.techniques.slice(0, maxTechniquesForPrompt);
+    lines.push(
+      `\nCÁC KỸ THUẬT THỰC HIỆN TRỌNG TÂM (${topSlice.length}/${stats.techniques.length} kỹ thuật theo sản lượng):`
+    );
+    const grouped = new Map<string, typeof stats.techniques>();
+    for (const tech of topSlice) {
+      const arr = grouped.get(tech.category) || [];
+      arr.push(tech);
+      grouped.set(tech.category, arr);
+    }
+    grouped.forEach((techList, cat) => {
+      lines.push(`  [${cat}]`);
+      techList.forEach((t) => {
+        lines.push(
+          `    • ${t.name}: Tổng ${t.total.toLocaleString("vi-VN")} (BHYT: ${t.bh.toLocaleString("vi-VN")}, ND: ${t.nd.toLocaleString("vi-VN")}, ${t.sharePct}%)`
+        );
+      });
+    });
+    if (stats.techniques.length > topSlice.length) {
+      lines.push(
+        `  ... và ${stats.techniques.length - topSlice.length} kỹ thuật khác (đã tổng hợp đầy đủ trong bảng tổng kết bộ phận).`
+      );
+    }
+  } else {
+    lines.push("\nCHI TIẾT CÁC KỸ THUẬT THỰC HIỆN: Không ghi nhận lượt kỹ thuật phát sinh trong khoảng thời gian này.");
+  }
+
+  if (stats.dailyBreakdown.length > 1) {
+    lines.push("\nDIỄN BIẾN SỐ CA THEO NGÀY TRONG KỲ:");
+    stats.dailyBreakdown.slice(0, 15).forEach((d) => {
+      lines.push(
+        `  • ${d.dayOfWeek} ${d.dateLabel}: ${d.total.toLocaleString("vi-VN")} lượt (BH: ${d.bh.toLocaleString("vi-VN")}, ND: ${d.nd.toLocaleString("vi-VN")})`
+      );
+    });
+  }
+
+  return lines.join("\n");
+}
+
+function cleanMinuteBulletText(raw: unknown): string {
+  return String(raw ?? "")
+    .replace(/^[\s•●▪◦\-–—*]+/u, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function parseMeetingDatePartsVN(rawDate?: string): { dd: string; mm: string; yyyy: string; formatted: string } {
+  const iso = normalizeIsoDateStr(rawDate);
+  if (iso) {
+    const [yyyy, mm, dd] = iso.split("-");
+    return { dd, mm, yyyy, formatted: `${dd}/${mm}/${yyyy}` };
+  }
+  const clean = String(rawDate || "").trim();
+  const vnMatch = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(clean);
+  if (vnMatch) {
+    const dd = vnMatch[1].padStart(2, "0");
+    const mm = vnMatch[2].padStart(2, "0");
+    const yyyy = vnMatch[3];
+    return { dd, mm, yyyy, formatted: `${dd}/${mm}/${yyyy}` };
+  }
+  const now = new Date();
+  const dd = String(now.getDate()).padStart(2, "0");
+  const mm = String(now.getMonth() + 1).padStart(2, "0");
+  const yyyy = String(now.getFullYear());
+  return { dd, mm, yyyy, formatted: clean || `${dd}/${mm}/${yyyy}` };
+}
+
+function formatDetailedMeetingDocumentText(params: {
+  meeting: any;
+  stats: MeetingTechniqueStatsBundle;
+  documentTitle: string;
+  executiveOverview: string;
+  professionalStatsAnalysis: string;
+  discussionSynthesis: string[];
+  leadershipConclusions: string[];
+  actionItems: any[];
+  attendees: string[];
+  secretary: string;
+}): string {
+  const {
+    meeting,
+    stats,
+    documentTitle,
+    executiveOverview,
+    professionalStatsAnalysis,
+    discussionSynthesis,
+    leadershipConclusions,
+    actionItems,
+    attendees,
+    secretary,
+  } = params;
+
+  const dateParts = parseMeetingDatePartsVN(String(meeting.date || stats.meetingDateIso || ""));
+  const attendeesCount = attendees.length;
+  const attendeesSummary =
+    attendeesCount > 0
+      ? `Tổng số ${attendeesCount} nhân sự Khoa Cận Lâm Sàng (vắng: 0; có danh sách điểm danh lưu hồ sơ).`
+      : "Cán bộ, nhân viên Khoa Cận Lâm Sàng theo lịch phân công.";
+
+  const lines: string[] = [];
+  lines.push("BỆNH VIỆN ĐA KHOA SÔNG THƯƠNG               CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM");
+  lines.push("KHOA CẬN LÂM SÀNG                          Độc lập - Tự do - Hạnh phúc");
+  lines.push("─────────────────────────────────────────  ────────────────────────────────────");
+  lines.push(`                                           Bắc Giang, ngày ${dateParts.dd} tháng ${dateParts.mm} năm ${dateParts.yyyy}`);
+  lines.push("");
+  lines.push(documentTitle.toUpperCase());
+  lines.push(`(${meeting.title} — Ngày ${dateParts.formatted})`);
+  lines.push("");
+  lines.push("I. THÔNG TIN CHUNG & THÀNH PHẦN THAM DỰ");
+  lines.push(`• Cuộc họp: ${meeting.title}`);
+  if (meeting.category) lines.push(`• Phân loại: ${meeting.category}`);
+  lines.push(`• Thời gian: ${meeting.time || "Theo lịch khoa"} — Ngày ${dateParts.formatted}`);
+  if (meeting.location) lines.push(`• Địa điểm: ${meeting.location}`);
+  lines.push(`• Chủ trì cuộc họp: ${meeting.chairperson || "Lãnh đạo Khoa"}`);
+  lines.push(`• Thư ký ghi biên bản: ${secretary || "Thư ký Khoa"}`);
+  lines.push(`• Thành phần tham dự: ${attendeesSummary}`);
+
+  lines.push("");
+  lines.push("II. TỔNG QUAN & TÌNH HÌNH THỰC HIỆN CHUYÊN MÔN");
+  lines.push(`1. Kỳ đối soát số liệu kỹ thuật: ${stats.periodLabel}`);
+  lines.push(`   Căn cứ xác định kỳ: ${stats.periodReason}`);
+  if (executiveOverview) {
+    lines.push("");
+    lines.push("2. Tóm tắt tổng quan:");
+    lines.push(`   ${executiveOverview}`);
+  }
+  lines.push("");
+  lines.push("3. Phân tích số liệu chuyên môn:");
+  if (professionalStatsAnalysis) {
+    lines.push(`   ${professionalStatsAnalysis}`);
+  }
+  lines.push(
+    `   - Tổng số lượt kỹ thuật thực hiện: ${stats.totalCases.toLocaleString("vi-VN")} lượt (BHYT: ${stats.bhytCases.toLocaleString("vi-VN")} lượt; Nhân dân/Viện phí: ${stats.nhanDanCases.toLocaleString("vi-VN")} lượt).`
+  );
+  if (typeof stats.comparisonTotalCases === "number" && stats.comparisonLabel) {
+    const diffStr =
+      typeof stats.diffPercentage === "number"
+        ? ` (${stats.diffPercentage >= 0 ? "+" : ""}${stats.diffPercentage}%)`
+        : "";
+    lines.push(
+      `   - So với kỳ trước (${stats.comparisonLabel}): ${stats.comparisonTotalCases.toLocaleString("vi-VN")} lượt${diffStr}.`
+    );
+  }
+
+  if (stats.byCategory.length > 0) {
+    lines.push("");
+    lines.push("4. Tổng hợp theo từng bộ phận / nhóm kỹ thuật:");
+    stats.byCategory.forEach((c, idx) => {
+      lines.push(
+        `   ${idx + 1}. ${c.category}: ${c.total.toLocaleString("vi-VN")} lượt (${c.sharePct}%) — BHYT: ${c.bh.toLocaleString("vi-VN")}, Nhân dân: ${c.nd.toLocaleString("vi-VN")} (${c.techniqueCount} kỹ thuật)`
+      );
+    });
+  }
+
+  lines.push("");
+  lines.push(`5. Chi tiết các kỹ thuật thực hiện (${stats.techniques.length} kỹ thuật phát sinh):`);
+  if (stats.techniques.length === 0) {
+    lines.push("   Chưa phát sinh dữ liệu kỹ thuật được đồng bộ trong kỳ thống kê này.");
+  } else {
+    const grouped = new Map<string, typeof stats.techniques>();
+    for (const tech of stats.techniques) {
+      const arr = grouped.get(tech.category) || [];
+      arr.push(tech);
+      grouped.set(tech.category, arr);
+    }
+    grouped.forEach((techList, cat) => {
+      lines.push(`   [${cat}]`);
+      techList.forEach((t, idx) => {
+        lines.push(
+          `     ${idx + 1}. ${t.name}: Tổng ${t.total.toLocaleString("vi-VN")} lượt (BHYT: ${t.bh.toLocaleString("vi-VN")}, Nhân dân: ${t.nd.toLocaleString("vi-VN")}, tỷ trọng ${t.sharePct}%)`
+        );
+      });
+    });
+  }
+
+  lines.push("");
+  lines.push("III. NỘI DUNG THẢO LUẬN CHI TIẾT");
+  if (discussionSynthesis.length > 0) {
+    discussionSynthesis.forEach((item, idx) => {
+      const cleaned = cleanMinuteBulletText(item);
+      if (cleaned) lines.push(`   ${idx + 1}. ${cleaned}`);
+    });
+  } else {
+    lines.push("   Không có nội dung thảo luận bổ sung.");
+  }
+
+  lines.push("");
+  lines.push("IV. KẾT LUẬN CHỈ ĐẠO CỦA CHỦ TRÌ");
+  if (leadershipConclusions.length > 0) {
+    leadershipConclusions.forEach((item, idx) => {
+      const cleaned = cleanMinuteBulletText(item);
+      if (cleaned) lines.push(`   ${idx + 1}. ${cleaned}`);
+    });
+  } else {
+    lines.push("   Chủ trì thống nhất tiếp tục duy trì chất lượng chuyên môn theo kế hoạch khoa.");
+  }
+
+  lines.push("");
+  lines.push("V. PHÂN CÔNG NHIỆM VỤ TRIỂN KHAI SAU HỌP");
+  if (actionItems.length > 0) {
+    actionItems.forEach((a, idx) => {
+      lines.push(
+        `   ${idx + 1}. ${a.taskTitle || "Nhiệm vụ"} — Phụ trách: ${a.assigneeName || "Chưa phân công"} | Hạn: ${a.dueDate ? formatIsoToVN(a.dueDate) || a.dueDate : "Theo tiến độ"} | Trạng thái: ${a.status || "Chưa giao"}`
+      );
+    });
+  } else {
+    lines.push("   Cuộc họp không phát sinh nhiệm vụ giao việc riêng ngoài phân công thường quy.");
+  }
+
+  lines.push("");
+  lines.push("VI. XÁC NHẬN BIÊN BẢN");
+  lines.push("   Biên bản đã được thông qua toàn thể thành viên tham dự và thống nhất ký xác nhận.");
+  lines.push(
+    `   Thư ký ghi biên bản: ${secretary || "........................"}          Chủ trì cuộc họp: ${meeting.chairperson || "........................"}`
+  );
+
+  return lines.join("\n");
+}
+
+export async function generateDetailedMeetingMinutes(params: {
+  meeting: any;
+  clientStats?: MeetingTechniqueStatsBundle | null;
+}): Promise<{ report: AIDetailedMeetingMinutesReport; modelUsed: string }> {
+  const { meeting, clientStats } = params;
+  if (!meeting || !meeting.title) {
+    throw new Error("Thiếu thông tin cuộc họp để tạo biên bản chi tiết.");
+  }
+
+  const ai = getGeminiClient();
+  if (!ai) {
+    throw new Error(
+      "Chưa cấu hình khóa GEMINI_API_KEY trên máy chủ. Vui lòng thiết lập trong phần Settings > Secrets."
+    );
+  }
+
+  const plan = detectMeetingReportPlan(String(meeting.title || ""), String(meeting.date || ""));
+
+  // Load authoritative monthly archive from PostgreSQL when configured (bounded to 5s so DB stalls cannot block AI)
+  let effectiveStats: MeetingTechniqueStatsBundle | null = null;
+  if (isPostgresConfigured()) {
+    try {
+      const itemsByYearMonth: Record<string, any[]> = {};
+      await withTimeout(
+        Promise.all(
+          plan.monthsToLoad.map(async (target) => {
+            const items = await loadReportArchiveMonthForServer(target.year, target.monthNumber);
+            itemsByYearMonth[makeYearMonthKey(target.year, target.monthNumber)] = Array.isArray(items)
+              ? items
+              : [];
+          })
+        ),
+        5000,
+        "PostgreSQL archive timeout"
+      );
+      const serverStats = aggregateTechniqueStatsForPlan(itemsByYearMonth, plan);
+      if (serverStats.totalCases > 0 || !clientStats || clientStats.totalCases === 0) {
+        effectiveStats = serverStats;
+      }
+    } catch (err) {
+      console.warn("[MeetingAI] PostgreSQL report archive lookup warning:", err);
+    }
+  }
+
+  if (!effectiveStats) {
+    effectiveStats =
+      clientStats && typeof clientStats.totalCases === "number"
+        ? clientStats
+        : aggregateTechniqueStatsForPlan({}, plan);
+  }
+
+  const minutesObj = meeting.minutes || {};
+  const discussions: string[] = Array.isArray(minutesObj.keyDiscussions)
+    ? minutesObj.keyDiscussions.map((x: any) => cleanMinuteBulletText(x)).filter(Boolean)
+    : [];
+  const conclusions: string[] = Array.isArray(minutesObj.conclusions)
+    ? minutesObj.conclusions.map((x: any) => cleanMinuteBulletText(x)).filter(Boolean)
+    : [];
+  const actionItems: any[] = Array.isArray(minutesObj.actionItems) ? minutesObj.actionItems : [];
+  const attendees: string[] = Array.isArray(meeting.attendees) ? meeting.attendees : [];
+  const secretaryName = String(meeting.secretary || minutesObj.recordedBy || "").trim();
+
+  const statsDigest = buildMeetingStatsDigestText(effectiveStats, 40);
+
+  const systemInstruction = `Bạn là Thư ký chuyên môn cao cấp của Khoa Cận Lâm Sàng trong bệnh viện Việt Nam, soạn thảo biên bản & báo cáo chuẩn văn bản hành chính nhà nước (Nghị định 30/2020/NĐ-CP) sẵn sàng trình lãnh đạo.
+
+NHIỆM VỤ:
+Biên tập nội dung hoàn chỉnh, trang trọng bằng tiếng Việt hành chính y tế, kết hợp chặt chẽ giữa:
+1) Nội dung ghi chép từ cuộc họp (thảo luận chính, kết luận chỉ đạo của chủ trì, nhiệm vụ giao sau họp, agenda).
+2) Số liệu THỰC TẾ "CHI TIẾT CÁC KỸ THUẬT THỰC HIỆN" trong kỳ thống kê tương ứng với cuộc họp.
+
+QUY TẮC BẮT BUỘC:
+- TUYỆT ĐỐI trung thực với dữ liệu đầu vào: không tự bịa đặt số liệu ca bệnh, tên kỹ thuật, tên nhân sự, thời gian hay kết luận không có căn cứ.
+- Về thành phần tham dự: chỉ nêu tổng số nhân sự tham dự (${attendees.length} nhân sự), KHÔNG liệt kê danh sách tên toàn bộ người tham dự trong phần tóm tắt.
+- Về discussionSynthesis (NỘI DUNG THẢO LUẬN CHI TIẾT): Với TỪNG ý trong recordedMinutes.keyDiscussions (kể cả khi người dùng chỉ ghi vắn tắt hoặc gạch đầu dòng thô), hãy VIẾT LẠI thành đoạn văn/mục báo cáo hành chính y tế hoàn chỉnh, mạch lạc, chuyên nghiệp, chuẩn ngữ pháp và dấu câu (bắt đầu bằng cụm chủ đề rõ ràng theo mẫu "Về công tác ...: ...", ví dụ: "Về công tác trang thiết bị y tế: ...", "Về công tác đào tạo và luân chuyển chuyên môn: ...", "Về công tác nhân sự: ..."). BẮT BUỘC giữ nguyên 100% các sự kiện, tên người, năm sinh, trình độ, thiết bị, mốc ngày tháng đã nhập, KHÔNG bỏ sót ý nào và KHÔNG tự bịa thêm thông tin.
+- Về leadershipConclusions: viết lại từng kết luận chỉ đạo ngắn gọn, dứt khoát, trang trọng theo văn phong chỉ đạo của Trưởng khoa/Chủ trì, không để ký tự gạch đầu dòng thừa.
+- Về professionalStatsAnalysis (1-2 đoạn văn súc tích): phân tích tổng số lượt, tỷ trọng BHYT / Nhân dân, biến động so với kỳ trước (nếu có), đóng góp từng bộ phận và các kỹ thuật có số lượng cao nhất theo đúng số liệu thực tế. Nếu tổng = 0, ghi rõ "Chưa phát sinh dữ liệu kỹ thuật được đồng bộ trong kỳ này".`;
+
+  const promptPayload = {
+    meetingInfo: {
+      title: meeting.title,
+      category: meeting.category,
+      date: meeting.date,
+      time: meeting.time,
+      location: meeting.location,
+      chairperson: meeting.chairperson,
+      secretary: secretaryName,
+      attendeesCount: attendees.length,
+      agenda: meeting.agenda || "",
+    },
+    recordedMinutes: {
+      summary: minutesObj.summary || "",
+      keyDiscussions: discussions,
+      conclusions,
+      actionItems: actionItems.map((a) => ({
+        taskTitle: a.taskTitle,
+        assigneeName: a.assigneeName,
+        dueDate: a.dueDate,
+        priority: a.priority,
+        status: a.status,
+      })),
+    },
+    techniqueStatsDigest: statsDigest,
+  };
+
+  const responseSchema = {
+    type: Type.OBJECT,
+    properties: {
+      documentTitle: {
+        type: Type.STRING,
+        description: "Tiêu đề hành chính chính thức ngắn gọn của biên bản báo cáo (VD: BIÊN BẢN HỌP GIAO BAN CHUYÊN MÔN HẰNG NGÀY).",
+      },
+      executiveOverview: {
+        type: Type.STRING,
+        description: "Đoạn tóm tắt tổng quan 2-4 câu về bối cảnh cuộc họp (chỉ nêu tổng số người dự, không liệt kê tên) và bức tranh chuyên môn của kỳ báo cáo.",
+      },
+      professionalStatsAnalysis: {
+        type: Type.STRING,
+        description: "Đoạn phân tích chi tiết số liệu các kỹ thuật thực hiện theo bộ phận, BHYT/Nhân dân, so sánh kỳ trước và các kỹ thuật trọng tâm.",
+      },
+      discussionSynthesis: {
+        type: Type.ARRAY,
+        items: { type: Type.STRING },
+        description: "Danh sách các mục thảo luận đã được viết lại thành văn phong báo cáo hành chính y tế hoàn chỉnh, chuyên nghiệp từ các ý keyDiscussions đã nhập (theo dạng 'Chủ đề: Nội dung diễn đạt đầy đủ, trang trọng'), không còn gạch đầu dòng thô và giữ nguyên 100% tên người, thiết bị, mốc thời gian.",
+      },
+      leadershipConclusions: {
+        type: Type.ARRAY,
+        items: { type: Type.STRING },
+        description: "Danh sách các kết luận chỉ đạo của Chủ trì được biên tập chuẩn văn phong chỉ đạo hành chính, rõ ràng, không ký tự gạch đầu dòng thừa.",
+      },
+    },
+    required: [
+      "documentTitle",
+      "executiveOverview",
+      "professionalStatsAnalysis",
+      "discussionSynthesis",
+      "leadershipConclusions",
+    ],
+  };
+
+  const attempts: Array<{ model: string; thinkingLevel: ThinkingLevel; timeoutMs: number }> = [
+    { model: VALID_PRIMARY_MODEL, thinkingLevel: ThinkingLevel.LOW, timeoutMs: 35000 },
+    { model: VALID_FALLBACK_MODEL, thinkingLevel: ThinkingLevel.MINIMAL, timeoutMs: 25000 },
+  ];
+
+  let lastError: any = null;
+
+  for (let idx = 0; idx < attempts.length; idx++) {
+    const attempt = attempts[idx];
+    if (idx > 0) {
+      await sleep(500);
+    }
+    try {
+      const response = await withTimeout(
+        ai.models.generateContent({
+          model: attempt.model,
+          contents: `Hãy biên tập nội dung Biên bản chi tiết cuộc họp chuẩn hành chính dựa trên dữ liệu sau:\n\n${JSON.stringify(promptPayload)}`,
+          config: {
+            systemInstruction,
+            responseMimeType: "application/json",
+            responseSchema,
+            thinkingConfig: { thinkingLevel: attempt.thinkingLevel },
+          },
+        }),
+        attempt.timeoutMs,
+        "Máy chủ AI phản hồi quá thời gian chờ khi tạo biên bản chi tiết."
+      );
+
+      const rawText = (response.text || "").trim();
+      if (!rawText) {
+        throw new Error("Mô hình AI trả về nội dung trống.");
+      }
+
+      const parsed = JSON.parse(rawText);
+      const documentTitle = String(parsed.documentTitle || `BIÊN BẢN HỌP: ${meeting.title}`).trim();
+      const executiveOverview = String(parsed.executiveOverview || "").trim();
+      const professionalStatsAnalysis = String(parsed.professionalStatsAnalysis || "").trim();
+      const discussionSynthesis = Array.isArray(parsed.discussionSynthesis)
+        ? parsed.discussionSynthesis.map((x: any) => cleanMinuteBulletText(x)).filter(Boolean)
+        : discussions;
+      const leadershipConclusions = Array.isArray(parsed.leadershipConclusions)
+        ? parsed.leadershipConclusions.map((x: any) => cleanMinuteBulletText(x)).filter(Boolean)
+        : conclusions;
+
+      const fullDocumentText = formatDetailedMeetingDocumentText({
+        meeting,
+        stats: effectiveStats,
+        documentTitle,
+        executiveOverview,
+        professionalStatsAnalysis,
+        discussionSynthesis: discussionSynthesis.length > 0 ? discussionSynthesis : discussions,
+        leadershipConclusions: leadershipConclusions.length > 0 ? leadershipConclusions : conclusions,
+        actionItems,
+        attendees,
+        secretary: secretaryName,
+      });
+
+      const report: AIDetailedMeetingMinutesReport = {
+        generatedAt: new Date().toISOString(),
+        modelUsed: attempt.model,
+        granularity: effectiveStats.granularity,
+        periodLabel: effectiveStats.periodLabel,
+        periodReason: effectiveStats.periodReason,
+        startDateIso: effectiveStats.startDateIso,
+        endDateIso: effectiveStats.endDateIso,
+        documentTitle,
+        executiveOverview,
+        professionalStatsAnalysis,
+        discussionSynthesis,
+        leadershipConclusions,
+        fullDocumentText,
+        statsSnapshot: {
+          totalCases: effectiveStats.totalCases,
+          bhytCases: effectiveStats.bhytCases,
+          nhanDanCases: effectiveStats.nhanDanCases,
+          activeDaysCount: effectiveStats.activeDaysCount,
+          comparisonLabel: effectiveStats.comparisonLabel,
+          comparisonTotalCases: effectiveStats.comparisonTotalCases,
+          diffPercentage: effectiveStats.diffPercentage,
+          byCategory: effectiveStats.byCategory,
+          techniques: effectiveStats.techniques,
+        },
+      };
+
+      return { report, modelUsed: attempt.model };
+    } catch (err: any) {
+      lastError = err;
+      if (!isTransientGeminiError(err)) {
+        break;
+      }
+    }
+  }
+
+  const code = extractErrorStatusCode(lastError);
+  if (code === 403 || code === 400 || String(lastError?.message || "").toLowerCase().includes("api key")) {
+    throw new Error(
+      "Khóa API Gemini chưa hợp lệ hoặc chưa có quyền truy cập. Vui lòng kiểm tra trong mục Settings > Secrets."
+    );
+  }
+  if (code === 429) {
+    throw new Error(
+      "Hệ thống AI đang chạm giới hạn lưu lượng (429). Vui lòng thử lại sau ít phút."
+    );
+  }
+  throw new Error(
+    String(lastError?.message || "Không thể kết nối mô hình AI để tạo biên bản chi tiết.")
+  );
+}
+

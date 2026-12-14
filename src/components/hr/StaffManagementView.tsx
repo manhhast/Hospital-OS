@@ -2514,7 +2514,7 @@ export const StaffManagementView: React.FC = () => {
 
       {/* Main Container */}
       <div className="bg-white dark:bg-slate-900 rounded-xl border border-[#DFE7F0] dark:border-slate-800 shadow-xs overflow-x-clip">
-        <div className="sticky top-0 z-30 rounded-t-xl bg-white dark:bg-slate-900 shadow-[0_2px_8px_-2px_rgba(15,23,42,0.06)]">
+        <div className="rounded-t-xl bg-white dark:bg-slate-900">
           {/* Dòng 1: Thanh Menu / Tabs Chuyên Mục */}
           <div className="px-3.5 py-2.5 border-b border-[#DFE7F0] dark:border-slate-800 bg-[#F4F7FB] dark:bg-slate-800/95 rounded-t-xl">
             <div className="flex items-center gap-1.5 overflow-x-auto custom-scrollbar">

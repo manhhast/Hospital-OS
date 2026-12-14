@@ -3838,6 +3838,17 @@ class HospitalStorageService {
     return meeting;
   }
 
+  public deleteMeetingItem(id: string): boolean {
+    const list = this.getMeetingItems();
+    const target = list.find(m => m.id === id);
+    if (!target) return false;
+    const filtered = list.filter(m => m.id !== id);
+    this.writeBucketRaw(STORAGE_KEYS.MEETING_ITEMS, JSON.stringify(filtered));
+    this.logAudit('DELETE_MEETING', 'Meeting', target, undefined);
+    this.notify();
+    return true;
+  }
+
   // --- Integration Hub ---
   public getIntegrationEndpoints(): IntegrationEndpoint[] {
     try {

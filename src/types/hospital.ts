@@ -549,6 +549,49 @@ export interface MeetingActionItem {
   createdTaskId?: string;
 }
 
+export type MeetingReportGranularity = 'day' | 'week' | 'month' | 'year';
+
+export interface AIDetailedMeetingMinutesReport {
+  generatedAt: string;
+  modelUsed: string;
+  granularity: MeetingReportGranularity;
+  periodLabel: string;
+  periodReason: string;
+  startDateIso: string;
+  endDateIso: string;
+  documentTitle: string;
+  executiveOverview: string;
+  professionalStatsAnalysis: string;
+  discussionSynthesis: string[];
+  leadershipConclusions: string[];
+  fullDocumentText: string;
+  statsSnapshot?: {
+    totalCases: number;
+    bhytCases: number;
+    nhanDanCases: number;
+    activeDaysCount: number;
+    comparisonLabel?: string;
+    comparisonTotalCases?: number;
+    diffPercentage?: number;
+    byCategory: Array<{
+      category: string;
+      total: number;
+      bh: number;
+      nd: number;
+      sharePct: number;
+      techniqueCount?: number;
+    }>;
+    techniques: Array<{
+      category: string;
+      name: string;
+      total: number;
+      bh: number;
+      nd: number;
+      sharePct?: number;
+    }>;
+  };
+}
+
 export interface MeetingMinutes {
   id: string;
   summary: string;
@@ -557,6 +600,7 @@ export interface MeetingMinutes {
   actionItems: MeetingActionItem[];
   recordedBy: string;
   approvedBy: string;
+  aiDetailedReport?: AIDetailedMeetingMinutesReport;
 }
 
 export interface MeetingItem {

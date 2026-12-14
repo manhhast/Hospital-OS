@@ -21,6 +21,7 @@ interface SearchableComboboxProps {
   inputClassName?: string;
   badgePosition?: 'left' | 'right';
   allowEmpty?: boolean;
+  dropdownPlacement?: 'bottom' | 'top' | 'auto';
 }
 
 export const SearchableCombobox: React.FC<SearchableComboboxProps> = ({
@@ -33,11 +34,13 @@ export const SearchableCombobox: React.FC<SearchableComboboxProps> = ({
   className = '',
   inputClassName = '',
   badgePosition = 'right',
-  allowEmpty = true
+  allowEmpty = true,
+  dropdownPlacement = 'bottom'
 }) => {
   const [isOpen, setIsOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [highlightedIndex, setHighlightedIndex] = useState(0);
+  const [openUpward, setOpenUpward] = useState(dropdownPlacement === 'top');
   const containerRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -79,6 +82,26 @@ export const SearchableCombobox: React.FC<SearchableComboboxProps> = ({
   useEffect(() => {
     setHighlightedIndex(0);
   }, [searchQuery, isOpen]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    if (dropdownPlacement === 'top') {
+      setOpenUpward(true);
+      return;
+    }
+    if (dropdownPlacement === 'bottom') {
+      setOpenUpward(false);
+      return;
+    }
+    const rect = containerRef.current?.getBoundingClientRect();
+    if (!rect || typeof window === 'undefined') {
+      setOpenUpward(false);
+      return;
+    }
+    const spaceBelow = window.innerHeight - rect.bottom;
+    const spaceAbove = rect.top;
+    setOpenUpward(spaceBelow < 240 && spaceAbove > spaceBelow);
+  }, [isOpen, dropdownPlacement]);
 
   const handleSelectOption = (nextValue: string) => {
     onChange(nextValue);
@@ -145,7 +168,7 @@ export const SearchableCombobox: React.FC<SearchableComboboxProps> = ({
       e.preventDefault();
       if (filteredOptions.length > 0 && filteredOptions[highlightedIndex]) {
         handleSelectOption(filteredOptions[highlightedIndex].value);
-      } else if (searchQuery.trim() === '') {
+      } else if (allowEmpty && searchQuery.trim() === '') {
         handleSelectOption('');
       }
     }
@@ -212,7 +235,11 @@ export const SearchableCombobox: React.FC<SearchableComboboxProps> = ({
       </div>
 
       {isOpen && (
-        <div className="absolute left-0 right-0 mt-1.5 z-50 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-xl shadow-xl overflow-hidden">
+        <div
+          className={`absolute left-0 right-0 z-50 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-xl shadow-xl overflow-hidden ${
+            openUpward ? 'bottom-full mb-1.5' : 'top-full mt-1.5'
+          }`}
+        >
           <div className="max-h-56 overflow-y-auto custom-scrollbar divide-y divide-slate-100 dark:divide-slate-800/80">
             {/* Option to leave blank */}
             {allowEmpty && (

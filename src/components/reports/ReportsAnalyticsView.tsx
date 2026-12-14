@@ -216,6 +216,55 @@ const monthToFirstWeekMap: { [m: string]: number } = {
   'Tháng 12': 49
 };
 
+const MAX_CUSTOM_RANGE_DAYS = 1096;
+
+const toIsoDateStr = (year: number, monthNum: number, dayNum: number): string => {
+  const pad2 = (n: number) => String(n).padStart(2, '0');
+  return `${year}-${pad2(monthNum)}-${pad2(dayNum)}`;
+};
+
+const parseIsoDateLocal = (iso: string): Date | null => {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(iso || '').trim());
+  if (!match) return null;
+  const y = Number(match[1]);
+  const m = Number(match[2]);
+  const d = Number(match[3]);
+  const dt = new Date(y, m - 1, d);
+  if (
+    Number.isNaN(dt.getTime()) ||
+    dt.getFullYear() !== y ||
+    dt.getMonth() !== m - 1 ||
+    dt.getDate() !== d
+  ) {
+    return null;
+  }
+  return dt;
+};
+
+const formatDateObjToIso = (dt: Date): string =>
+  toIsoDateStr(dt.getFullYear(), dt.getMonth() + 1, dt.getDate());
+
+const shiftIsoDateStr = (iso: string, deltaDays: number): string => {
+  const dt = parseIsoDateLocal(iso);
+  if (!dt) return iso;
+  dt.setDate(dt.getDate() + deltaDays);
+  return formatDateObjToIso(dt);
+};
+
+const formatIsoToVN = (iso: string): string => {
+  const dt = parseIsoDateLocal(iso);
+  if (!dt) return iso;
+  return `${String(dt.getDate()).padStart(2, '0')}/${String(dt.getMonth() + 1).padStart(2, '0')}/${dt.getFullYear()}`;
+};
+
+const parseCaseNum = (val: unknown): number => {
+  if (typeof val === 'number' && Number.isFinite(val)) return val;
+  const str = String(val ?? '').trim();
+  if (!str || str.toUpperCase() === 'LT') return 0;
+  const parsed = parseInt(str.replace(/[^0-9]/g, ''), 10);
+  return Number.isFinite(parsed) ? parsed : 0;
+};
+
 export const ReportsAnalyticsView: React.FC<ReportsAnalyticsViewProps> = ({
   pendingAuditRequest,
   onClearPendingAuditRequest,
@@ -240,6 +289,19 @@ export const ReportsAnalyticsView: React.FC<ReportsAnalyticsViewProps> = ({
   const [selectedReportDay, setSelectedReportDay] = useState<number>(initialLatest.day);
   const [selectedReportWeek, setSelectedReportWeek] = useState<number>(initialLatest.week);
   const [annualViewMode, setAnnualViewMode] = useState<'full' | 'actual_only'>('full');
+
+  const initialLatestIso = toIsoDateStr(
+    initialYear,
+    getMonthNumber(initialLatest.month),
+    initialLatest.day
+  );
+  const [customStartDate, setCustomStartDate] = useState<string>(() =>
+    shiftIsoDateStr(initialLatestIso, -6)
+  );
+  const [customEndDate, setCustomEndDate] = useState<string>(initialLatestIso);
+  const [customYearArchives, setCustomYearArchives] = useState<
+    Record<number, { [monthKey: string]: CaseReportItem[] }>
+  >(() => ({ [initialYear]: initialStore }));
 
   // Multi-month data cache store (scoped to selectedYear and backed by System Archive)
   const [monthlyDataStore, setMonthlyDataStore] = useState<{ [monthKey: string]: CaseReportItem[] }>(initialStore);
@@ -652,22 +714,38 @@ export const ReportsAnalyticsView: React.FC<ReportsAnalyticsViewProps> = ({
     const nextStore = reportArchiveService.loadYearArchiveSync(nextYear);
     const latest = findLatestDataDate(nextStore, undefined, nextYear);
     setMonthlyDataStore(nextStore);
+    setCustomYearArchives(prev => ({ ...prev, [nextYear]: nextStore }));
     setSelectedReportMonth(latest.month);
     setSelectedReportDay(latest.day);
     setSelectedReportWeek(latest.week);
     setTimePeriod(`${latest.month}/${nextYear}`);
     setCaseReports(nextStore[latest.month] || []);
     setSheetUrl(getEffectiveSheetTarget(nextYear));
+    if (sheetTab !== 'Báo cáo tùy chọn') {
+      const nextLatestIso = toIsoDateStr(nextYear, getMonthNumber(latest.month), latest.day);
+      setCustomStartDate(shiftIsoDateStr(nextLatestIso, -6));
+      setCustomEndDate(nextLatestIso);
+    }
 
     void reportArchiveService.hydrateYearArchiveFromIDB(nextYear).then((hydrated) => {
       if (Object.keys(hydrated).length > 0) {
         const latestHydrated = findLatestDataDate(hydrated, undefined, nextYear);
         setMonthlyDataStore(hydrated);
+        setCustomYearArchives(prev => ({ ...prev, [nextYear]: hydrated }));
         setSelectedReportMonth(latestHydrated.month);
         setSelectedReportDay(latestHydrated.day);
         setSelectedReportWeek(latestHydrated.week);
         setTimePeriod(`${latestHydrated.month}/${nextYear}`);
         setCaseReports(hydrated[latestHydrated.month] || []);
+        if (sheetTab !== 'Báo cáo tùy chọn') {
+          const nextHydratedIso = toIsoDateStr(
+            nextYear,
+            getMonthNumber(latestHydrated.month),
+            latestHydrated.day
+          );
+          setCustomStartDate(shiftIsoDateStr(nextHydratedIso, -6));
+          setCustomEndDate(nextHydratedIso);
+        }
       }
     });
   };
@@ -707,8 +785,17 @@ export const ReportsAnalyticsView: React.FC<ReportsAnalyticsViewProps> = ({
     startDate?: string;
     endDate?: string;
   }) => {
+    const customStartParsed = parseIsoDateLocal(customStartDate);
+    const inferredCustomYear =
+      !options?.year && sheetTab === 'Báo cáo tùy chọn' && customStartParsed
+        ? customStartParsed.getFullYear()
+        : selectedYear;
     const targetYear =
-      options?.year && isValidReportYear(options.year) ? options.year : selectedYear;
+      options?.year && isValidReportYear(options.year)
+        ? options.year
+        : isValidReportYear(inferredCustomYear)
+          ? inferredCustomYear
+          : selectedYear;
     setResyncYear(targetYear);
     setResyncYearInput(String(targetYear));
     setAuditStep('select');
@@ -723,6 +810,9 @@ export const ReportsAnalyticsView: React.FC<ReportsAnalyticsViewProps> = ({
     if (options?.startDate && options?.endDate) {
       setResyncStartDate(options.startDate);
       setResyncEndDate(options.endDate);
+    } else if (sheetTab === 'Báo cáo tùy chọn' && customStartDate && customEndDate) {
+      setResyncStartDate(customStartDate);
+      setResyncEndDate(customEndDate);
     } else if (sheetTab === 'Báo cáo ngày') {
       applyResyncPreset('day', targetYear);
     } else if (sheetTab === 'Báo cáo tuần') {
@@ -1045,6 +1135,10 @@ export const ReportsAnalyticsView: React.FC<ReportsAnalyticsViewProps> = ({
   useEffect(() => {
     const handleCloudArchiveUpdated = (ev: Event) => {
       const detail = (ev as CustomEvent<{ year?: number; monthKey?: string }>).detail;
+      if (detail?.year) {
+        const updatedYearStore = reportArchiveService.loadYearArchiveSync(detail.year);
+        setCustomYearArchives(prev => ({ ...prev, [detail.year!]: updatedYearStore }));
+      }
       if (detail && detail.year !== selectedYear) return;
       const refreshed = reportArchiveService.loadYearArchiveSync(selectedYear);
       setMonthlyDataStore(refreshed);
@@ -1053,6 +1147,44 @@ export const ReportsAnalyticsView: React.FC<ReportsAnalyticsViewProps> = ({
     window.addEventListener(REPORT_ARCHIVE_UPDATED_EVENT, handleCloudArchiveUpdated);
     return () => window.removeEventListener(REPORT_ARCHIVE_UPDATED_EVENT, handleCloudArchiveUpdated);
   }, [selectedYear, selectedReportMonth]);
+
+  // Hydrate all distinct years touched by custom range (+ equal-length comparison window)
+  useEffect(() => {
+    if (sheetTab !== 'Báo cáo tùy chọn') return;
+    const sDate = parseIsoDateLocal(customStartDate);
+    const eDate = parseIsoDateLocal(customEndDate);
+    if (!sDate || !eDate || sDate > eDate) return;
+
+    const spanDays = Math.min(
+      MAX_CUSTOM_RANGE_DAYS,
+      Math.floor((eDate.getTime() - sDate.getTime()) / (1000 * 60 * 60 * 24)) + 1
+    );
+    const prevStart = new Date(sDate);
+    prevStart.setDate(prevStart.getDate() - spanDays);
+
+    const yearsNeeded = new Set<number>();
+    for (let yr = prevStart.getFullYear(); yr <= eDate.getFullYear(); yr++) {
+      if (isValidReportYear(yr)) yearsNeeded.add(yr);
+    }
+
+    let active = true;
+    const syncUpdates: Record<number, { [monthKey: string]: CaseReportItem[] }> = {};
+    yearsNeeded.forEach((yr) => {
+      syncUpdates[yr] = reportArchiveService.loadYearArchiveSync(yr);
+    });
+    setCustomYearArchives(prev => ({ ...prev, ...syncUpdates }));
+
+    yearsNeeded.forEach((yr) => {
+      void reportArchiveService.hydrateYearArchiveFromIDB(yr).then((hydrated) => {
+        if (!active || Object.keys(hydrated).length === 0) return;
+        setCustomYearArchives(prev => ({ ...prev, [yr]: hydrated }));
+      });
+    });
+
+    return () => {
+      active = false;
+    };
+  }, [sheetTab, customStartDate, customEndDate]);
 
   // When sheetTab changes for monthly tabs, load saved data from archive store (multi-day fetch requires manual Range Audit)
   useEffect(() => {
@@ -2704,6 +2836,701 @@ export const ReportsAnalyticsView: React.FC<ReportsAnalyticsViewProps> = ({
     );
   };
 
+  interface CustomRangeItemStat {
+    id: string;
+    category: string;
+    name: string;
+    itemRangeBH: number;
+    itemRangeND: number;
+    itemRangeTotal: number;
+    avgPerDay: number;
+    itemPrevTotal: number;
+    diffPct: number;
+  }
+
+  const buildCustomRangeReportData = () => {
+    const startObj = parseIsoDateLocal(customStartDate);
+    const endObj = parseIsoDateLocal(customEndDate);
+
+    if (!startObj || !endObj) {
+      return {
+        isValid: false as const,
+        error: 'Vui lòng chọn đầy đủ Từ ngày và Đến ngày hợp lệ.'
+      };
+    }
+
+    if (startObj > endObj) {
+      return {
+        isValid: false as const,
+        error: 'Ngày bắt đầu (Từ ngày) phải nhỏ hơn hoặc bằng Ngày kết thúc (Đến ngày).'
+      };
+    }
+
+    const dayCount =
+      Math.floor((endObj.getTime() - startObj.getTime()) / (1000 * 60 * 60 * 24)) + 1;
+
+    if (dayCount > MAX_CUSTOM_RANGE_DAYS) {
+      return {
+        isValid: false as const,
+        error: `Khoảng thời gian tùy chọn tối đa là ${MAX_CUSTOM_RANGE_DAYS} ngày (khoảng 3 năm). Hiện đang chọn ${dayCount.toLocaleString('vi-VN')} ngày.`
+      };
+    }
+
+    interface RangeDateEntry {
+      iso: string;
+      year: number;
+      monthNum: number;
+      monthKey: string;
+      day: number;
+      label: string;
+    }
+
+    const enumerateRange = (from: Date, count: number): RangeDateEntry[] => {
+      const result: RangeDateEntry[] = [];
+      const cur = new Date(from);
+      const showYear = from.getFullYear() !== endObj.getFullYear();
+      for (let i = 0; i < count; i++) {
+        const y = cur.getFullYear();
+        const mNum = cur.getMonth() + 1;
+        const dNum = cur.getDate();
+        result.push({
+          iso: formatDateObjToIso(cur),
+          year: y,
+          monthNum: mNum,
+          monthKey: `Tháng ${mNum}`,
+          day: dNum,
+          label: showYear ? `${dNum}/${mNum}/${String(y).slice(-2)}` : `${dNum}/${mNum}`
+        });
+        cur.setDate(cur.getDate() + 1);
+      }
+      return result;
+    };
+
+    const rangeDates = enumerateRange(startObj, dayCount);
+    const prevStartObj = new Date(startObj);
+    prevStartObj.setDate(prevStartObj.getDate() - dayCount);
+    const prevEndObj = new Date(startObj);
+    prevEndObj.setDate(prevEndObj.getDate() - 1);
+    const prevDates = enumerateRange(prevStartObj, dayCount);
+
+    const getItemsForYearMonth = (yr: number, monthKey: string): CaseReportItem[] => {
+      if (yr === selectedYear && monthlyDataStore[monthKey]?.length) {
+        return monthlyDataStore[monthKey];
+      }
+      const cached = customYearArchives[yr]?.[monthKey];
+      if (cached && cached.length > 0) return cached;
+      const syncLoaded = reportArchiveService.loadYearArchiveSync(yr)?.[monthKey];
+      if (syncLoaded && syncLoaded.length > 0) return syncLoaded;
+      if (yr === 2026 && monthKey === 'Tháng 2' && caseReports.length > 0) {
+        return caseReports;
+      }
+      return [];
+    };
+
+    const touchedMonthsMap = new Map<string, { year: number; monthKey: string; hasData: boolean }>();
+    const monthItemsCache = new Map<string, CaseReportItem[]>();
+    const getCachedMonthItems = (yr: number, monthKey: string): CaseReportItem[] => {
+      const key = `${yr}__${monthKey}`;
+      if (!monthItemsCache.has(key)) {
+        monthItemsCache.set(key, getItemsForYearMonth(yr, monthKey));
+      }
+      return monthItemsCache.get(key) || [];
+    };
+
+    for (const d of rangeDates) {
+      const mKey = `${d.year}__${d.monthKey}`;
+      if (!touchedMonthsMap.has(mKey)) {
+        const items = getCachedMonthItems(d.year, d.monthKey);
+        touchedMonthsMap.set(mKey, {
+          year: d.year,
+          monthKey: d.monthKey,
+          hasData: items.length > 0
+        });
+      }
+    }
+
+    const touchedMonths = Array.from(touchedMonthsMap.values());
+    const missingMonths = touchedMonths.filter(m => !m.hasData);
+
+    // Master deduplicated service list preserving caseReports order first, then any additional services across the range
+    const serviceMap = new Map<string, { id: string; category: string; name: string }>();
+    const registerItems = (items: CaseReportItem[]) => {
+      for (const item of items) {
+        if (!isValidServiceName(item.name)) continue;
+        const cat = (item.category || 'Siêu Âm').trim();
+        const name = item.name.trim();
+        const normKey = `${cat.toLowerCase()}___${name.toLowerCase()}`;
+        if (!serviceMap.has(normKey)) {
+          serviceMap.set(normKey, { id: item.id, category: cat, name });
+        }
+      }
+    };
+    registerItems(caseReports);
+    for (const m of touchedMonths) {
+      registerItems(getCachedMonthItems(m.year, m.monthKey));
+    }
+    for (const d of prevDates) {
+      registerItems(getCachedMonthItems(d.year, d.monthKey));
+    }
+
+    // Build per-(year, monthKey) lookup index by lowercase name and id for fast O(1) cell lookup
+    const monthLookupCache = new Map<string, Map<string, CaseReportItem>>();
+    const getMonthLookup = (yr: number, monthKey: string): Map<string, CaseReportItem> => {
+      const cacheKey = `${yr}__${monthKey}`;
+      const existing = monthLookupCache.get(cacheKey);
+      if (existing) return existing;
+      const map = new Map<string, CaseReportItem>();
+      const items = getCachedMonthItems(yr, monthKey);
+      for (const item of items) {
+        if (!isValidServiceName(item.name)) continue;
+        const cat = (item.category || 'Siêu Âm').trim().toLowerCase();
+        const name = item.name.trim().toLowerCase();
+        map.set(`${cat}___${name}`, item);
+        if (!map.has(`name___${name}`)) {
+          map.set(`name___${name}`, item);
+        }
+      }
+      monthLookupCache.set(cacheKey, map);
+      return map;
+    };
+
+    // Apply Band 3 filters cleanly
+    const searchLower = searchTerm.trim().toLowerCase();
+    const allMasterServices = Array.from(serviceMap.values());
+    const filteredServices = allMasterServices.filter(srv => {
+      const isPinned = pinnedServiceNames.some(
+        p => p.trim().toLowerCase() === srv.name.toLowerCase()
+      );
+      if (showPinnedOnly && !isPinned) return false;
+      if (selectedCategory !== 'Tất cả' && srv.category !== selectedCategory) return false;
+      if (
+        searchLower &&
+        !srv.name.toLowerCase().includes(searchLower) &&
+        !srv.category.toLowerCase().includes(searchLower)
+      ) {
+        return false;
+      }
+      return true;
+    });
+
+    // Active working days (excluding LT holiday days)
+    let activeWorkDaysCount = 0;
+    let holidayDaysCount = 0;
+    const dailyBreakdown: {
+      iso: string;
+      dayLabel: string;
+      fullDate: string;
+      bh: number;
+      nd: number;
+      total: number;
+      isLT: boolean;
+    }[] = [];
+
+    for (const d of rangeDates) {
+      const items = getCachedMonthItems(d.year, d.monthKey);
+      let dayBH = 0;
+      let dayND = 0;
+      let isLT = false;
+
+      for (const item of items) {
+        if (!isValidServiceName(item.name)) continue;
+        if (selectedCategory !== 'Tất cả' && (item.category || '').trim() !== selectedCategory) continue;
+        if (showPinnedOnly) {
+          const isPinned = pinnedServiceNames.some(
+            p => p.trim().toLowerCase() === item.name.trim().toLowerCase()
+          );
+          if (!isPinned) continue;
+        }
+        if (
+          searchLower &&
+          !item.name.toLowerCase().includes(searchLower) &&
+          !(item.category || '').toLowerCase().includes(searchLower)
+        ) {
+          continue;
+        }
+
+        const entry = item.dailyData?.[d.day];
+        if (entry) {
+          if (entry.bh === 'LT' || entry.nd === 'LT') isLT = true;
+          dayBH += parseCaseNum(entry.bh);
+          dayND += parseCaseNum(entry.nd);
+        }
+      }
+
+      if (isLT && dayBH === 0 && dayND === 0) {
+        holidayDaysCount += 1;
+      } else {
+        activeWorkDaysCount += 1;
+      }
+
+      dailyBreakdown.push({
+        iso: d.iso,
+        dayLabel: d.label,
+        fullDate: formatIsoToVN(d.iso),
+        bh: dayBH,
+        nd: dayND,
+        total: dayBH + dayND,
+        isLT: isLT && dayBH === 0 && dayND === 0
+      });
+    }
+
+    const effectiveActiveDays = activeWorkDaysCount > 0 ? activeWorkDaysCount : dayCount;
+
+    let totalBH = 0;
+    let totalND = 0;
+    let prevPeriodTotal = 0;
+
+    const itemStats: CustomRangeItemStat[] = filteredServices.map((srv) => {
+      const exactKey = `${srv.category.toLowerCase()}___${srv.name.toLowerCase()}`;
+      const nameFallbackKey = `name___${srv.name.toLowerCase()}`;
+
+      let itemRangeBH = 0;
+      let itemRangeND = 0;
+      for (const d of rangeDates) {
+        const lookup = getMonthLookup(d.year, d.monthKey);
+        const found = lookup.get(exactKey) || lookup.get(nameFallbackKey);
+        const entry = found?.dailyData?.[d.day];
+        if (entry) {
+          itemRangeBH += parseCaseNum(entry.bh);
+          itemRangeND += parseCaseNum(entry.nd);
+        }
+      }
+
+      let itemPrevTotal = 0;
+      for (const pd of prevDates) {
+        const lookup = getMonthLookup(pd.year, pd.monthKey);
+        const found = lookup.get(exactKey) || lookup.get(nameFallbackKey);
+        const entry = found?.dailyData?.[pd.day];
+        if (entry) {
+          itemPrevTotal += parseCaseNum(entry.bh) + parseCaseNum(entry.nd);
+        }
+      }
+
+      const itemRangeTotal = itemRangeBH + itemRangeND;
+      totalBH += itemRangeBH;
+      totalND += itemRangeND;
+      prevPeriodTotal += itemPrevTotal;
+
+      const avgPerDay = effectiveActiveDays > 0 ? itemRangeTotal / effectiveActiveDays : 0;
+      const diffPct =
+        itemPrevTotal > 0 ? ((itemRangeTotal - itemPrevTotal) / itemPrevTotal) * 100 : 0;
+
+      return {
+        id: srv.id,
+        category: srv.category,
+        name: srv.name,
+        itemRangeBH,
+        itemRangeND,
+        itemRangeTotal,
+        avgPerDay,
+        itemPrevTotal,
+        diffPct
+      };
+    });
+
+    const totalAll = totalBH + totalND;
+    const avgPerDayOverall = effectiveActiveDays > 0 ? totalAll / effectiveActiveDays : 0;
+    const growthPct =
+      prevPeriodTotal > 0 ? ((totalAll - prevPeriodTotal) / prevPeriodTotal) * 100 : 0;
+
+    const orderedCategories = Array.from(new Set(itemStats.map(i => i.category)));
+    const catGrouped = orderedCategories
+      .map(cat => {
+        const items = itemStats.filter(i => i.category === cat);
+        const catBH = items.reduce((s, x) => s + x.itemRangeBH, 0);
+        const catND = items.reduce((s, x) => s + x.itemRangeND, 0);
+        const catPrev = items.reduce((s, x) => s + x.itemPrevTotal, 0);
+        return {
+          category: cat,
+          items,
+          catBH,
+          catND,
+          catTotal: catBH + catND,
+          catPrev
+        };
+      })
+      .filter(g => g.items.length > 0);
+
+    return {
+      isValid: true as const,
+      startIso: customStartDate,
+      endIso: customEndDate,
+      startLabel: formatIsoToVN(customStartDate),
+      endLabel: formatIsoToVN(customEndDate),
+      prevStartLabel: formatIsoToVN(formatDateObjToIso(prevStartObj)),
+      prevEndLabel: formatIsoToVN(formatDateObjToIso(prevEndObj)),
+      dayCount,
+      activeWorkDaysCount: effectiveActiveDays,
+      holidayDaysCount,
+      touchedMonths,
+      missingMonths,
+      dailyBreakdown,
+      itemStats,
+      catGrouped,
+      totalBH,
+      totalND,
+      totalAll,
+      avgPerDayOverall,
+      prevPeriodTotal,
+      growthPct
+    };
+  };
+
+  // SMART CUSTOM DATE RANGE REPORT RENDERER
+  const renderCustomRangeReport = () => {
+    const data = buildCustomRangeReportData();
+
+    if (!data.isValid) {
+      return (
+        <div className="bg-rose-50 dark:bg-rose-950/30 border border-rose-300 dark:border-rose-800 rounded-xl p-5 flex items-start gap-3">
+          <AlertTriangle className="w-5 h-5 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+          <div className="space-y-1">
+            <h4 className="text-sm font-extrabold text-rose-900 dark:text-rose-200">
+              Khoảng thời gian báo cáo chưa hợp lệ
+            </h4>
+            <p className="text-xs text-rose-800 dark:text-rose-300">{data.error}</p>
+          </div>
+        </div>
+      );
+    }
+
+    const startParsed = parseIsoDateLocal(data.startIso);
+    const auditTargetYear =
+      startParsed && isValidReportYear(startParsed.getFullYear())
+        ? startParsed.getFullYear()
+        : selectedYear;
+
+    const activeCatBreakdown = data.catGrouped.filter(c => c.catTotal > 0);
+    const missingMonthLabels = data.missingMonths.map(
+      m => `${m.monthKey}/${m.year}`
+    );
+
+    return (
+      <div className="space-y-4">
+        {/* Header Card */}
+        <div className="bg-white dark:bg-slate-900 p-4 rounded-xl border border-[#DFE7F0] dark:border-slate-700 shadow-xs flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-3">
+            <div className="w-9 h-9 rounded-lg bg-[#EAF4FF] dark:bg-blue-950 text-[#1976D2] dark:text-blue-300 border border-[#1976D2]/25 dark:border-blue-800 flex items-center justify-center font-bold">
+              <SlidersHorizontal className="w-5 h-5" />
+            </div>
+            <div>
+              <h3 className="text-base font-extrabold text-[#263445] dark:text-slate-100 flex items-center gap-2 flex-wrap">
+                <span>BÁO CÁO THỐNG KÊ THEO KHOẢNG THỜI GIAN TÙY CHỌN</span>
+                <span className="px-2.5 py-0.5 text-xs font-bold bg-[#EAF4FF] text-[#155A9C] dark:bg-blue-950 dark:text-blue-300 rounded-md border border-[#1976D2]/30 dark:border-blue-700 tabular-nums">
+                  {data.startLabel} → {data.endLabel} ({data.dayCount} ngày)
+                </span>
+              </h3>
+              <p className="text-xs text-[#718096]">
+                Tổng hợp {data.dayCount} ngày trên {data.touchedMonths.length} tháng &middot; Đối chiếu kỳ {data.dayCount} ngày liền trước ({data.prevStartLabel} – {data.prevEndLabel})
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() =>
+              openResyncModalWithOptions({
+                year: auditTargetYear,
+                startDate: data.startIso,
+                endDate: data.endIso
+              })
+            }
+            disabled={isSyncing}
+            className="px-3.5 py-1.5 bg-amber-50 dark:bg-amber-950/60 hover:bg-amber-100 text-amber-800 dark:text-amber-200 rounded-lg text-xs font-bold border border-amber-300 dark:border-amber-700 inline-flex items-center gap-1.5 transition-all cursor-pointer shadow-2xs disabled:opacity-50"
+          >
+            <Search className="w-3.5 h-3.5" />
+            <span>Rà soát số liệu khoảng này</span>
+          </button>
+        </div>
+
+        {/* Warning banner when one or more months in the range have no local/cloud synced data */}
+        {data.missingMonths.length > 0 && (
+          <div className="bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/70 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <AlertTriangle className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <h4 className="text-xs sm:text-sm font-extrabold text-amber-900 dark:text-amber-200">
+                  Chưa có dữ liệu lưu cho: {missingMonthLabels.join(', ')}
+                </h4>
+                <p className="text-xs text-amber-800/90 dark:text-amber-300/90">
+                  Hệ thống chỉ tự đồng bộ 3 ngày gần nhất khi khởi động. Bấm <strong>Rà soát số liệu</strong> để tải và đối chiếu toàn bộ khoảng <strong>{data.startLabel} – {data.endLabel}</strong> từ Google Sheet.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() =>
+                openResyncModalWithOptions({
+                  year: auditTargetYear,
+                  startDate: data.startIso,
+                  endDate: data.endIso
+                })
+              }
+              disabled={isSyncing}
+              className="px-4 py-2 bg-amber-500 hover:bg-amber-600 disabled:opacity-50 text-white rounded-lg text-xs font-extrabold inline-flex items-center gap-1.5 shrink-0 cursor-pointer shadow-2xs"
+            >
+              <Search className="w-3.5 h-3.5" />
+              <span>Rà soát khoảng ngày này</span>
+            </button>
+          </div>
+        )}
+
+        {/* KPI Cards */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5 tabular-nums">
+          <div className="p-4 bg-white dark:bg-slate-900 rounded-xl border border-[#DFE7F0] dark:border-slate-700 shadow-xs space-y-1">
+            <span className="text-xs font-bold text-[#718096] uppercase tracking-wider">Tổng Ca Trong Khoảng</span>
+            <div className="flex items-baseline justify-between gap-2">
+              <h4 className="text-2xl font-black text-[#155A9C] dark:text-blue-200">{data.totalAll.toLocaleString()} ca</h4>
+              <span className="text-xs font-extrabold text-[#1976D2] bg-[#EAF4FF] dark:bg-blue-950 dark:text-blue-300 px-2 py-0.5 rounded-md">
+                {data.dayCount} ngày
+              </span>
+            </div>
+            <p className="text-xs text-[#718096]">
+              TB {data.avgPerDayOverall.toFixed(1)} ca/ngày ({data.activeWorkDaysCount} ngày làm việc)
+            </p>
+          </div>
+
+          <div className="p-4 bg-white dark:bg-slate-900 rounded-xl border border-[#DFE7F0] dark:border-slate-700 shadow-xs space-y-1">
+            <span className="text-xs font-bold text-[#718096] uppercase tracking-wider">Lượt Bảo Hiểm (BHYT)</span>
+            <div className="flex items-baseline justify-between">
+              <h4 className="text-2xl font-black text-[#1976D2] dark:text-blue-400">{data.totalBH.toLocaleString()} ca</h4>
+              <span className="text-xs font-extrabold text-[#1976D2]">
+                {data.totalAll > 0 ? ((data.totalBH / data.totalAll) * 100).toFixed(1) : '0'}%
+              </span>
+            </div>
+            <p className="text-xs text-[#718096]">Tỷ trọng khám bảo hiểm y tế</p>
+          </div>
+
+          <div className="p-4 bg-white dark:bg-slate-900 rounded-xl border border-[#DFE7F0] dark:border-slate-700 shadow-xs space-y-1">
+            <span className="text-xs font-bold text-[#718096] uppercase tracking-wider">Lượt Nhân Dân / Dịch Vụ</span>
+            <div className="flex items-baseline justify-between">
+              <h4 className="text-2xl font-black text-emerald-700 dark:text-emerald-400">{data.totalND.toLocaleString()} ca</h4>
+              <span className="text-xs font-extrabold text-emerald-600">
+                {data.totalAll > 0 ? ((data.totalND / data.totalAll) * 100).toFixed(1) : '0'}%
+              </span>
+            </div>
+            <p className="text-xs text-[#718096]">Tỷ trọng thu phí trực tiếp</p>
+          </div>
+
+          <div className="p-4 bg-white dark:bg-slate-900 rounded-xl border border-[#DFE7F0] dark:border-slate-700 shadow-xs space-y-1">
+            <span className="text-xs font-bold text-[#718096] uppercase tracking-wider">So {data.dayCount} Ngày Liền Trước</span>
+            <div className="flex items-baseline justify-between">
+              <h4 className={`text-2xl font-black ${data.prevPeriodTotal === 0 ? 'text-slate-500' : data.growthPct >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>
+                {data.prevPeriodTotal > 0 ? `${data.growthPct >= 0 ? '+' : ''}${data.growthPct.toFixed(1)}%` : 'N/A'}
+              </h4>
+              <span className="text-xs font-bold text-[#718096]">
+                {data.prevPeriodTotal.toLocaleString()} ca
+              </span>
+            </div>
+            <p className="text-xs text-[#718096]">
+              Kỳ trước: {data.prevStartLabel} – {data.prevEndLabel}
+            </p>
+          </div>
+        </div>
+
+        {/* Department share breakdown */}
+        {activeCatBreakdown.length > 0 && (
+          <div className="bg-white dark:bg-slate-900 rounded-xl border border-[#DFE7F0] dark:border-slate-700 shadow-xs p-4 space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-2 border-b border-[#DFE7F0] dark:border-slate-800">
+              <h4 className="text-xs font-extrabold uppercase tracking-wider text-[#263445] dark:text-slate-200">
+                Cơ Cấu Thực Hiện Theo Bộ Phận &mdash; {data.startLabel} đến {data.endLabel}
+              </h4>
+              <span className="text-[11px] text-[#718096] dark:text-slate-400 tabular-nums">
+                {activeCatBreakdown.length} bộ phận có phát sinh ca &middot; BH/ND: {data.totalAll > 0 ? Math.round((data.totalBH / data.totalAll) * 100) : 0}% / {data.totalAll > 0 ? Math.round((data.totalND / data.totalAll) * 100) : 0}%
+              </span>
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 tabular-nums">
+              {activeCatBreakdown.map((c) => {
+                const share = data.totalAll > 0 ? (c.catTotal / data.totalAll) * 100 : 0;
+                return (
+                  <div key={c.category} className="p-3 rounded-lg bg-[#F4F7FB] dark:bg-slate-800/60 border border-[#DFE7F0] dark:border-slate-700">
+                    <div className="text-[11px] font-bold text-[#718096] dark:text-slate-300 truncate" title={c.category}>
+                      {c.category}
+                    </div>
+                    <div className="flex items-baseline justify-between mt-1">
+                      <span className="text-base font-black text-[#263445] dark:text-white">{c.catTotal.toLocaleString()}</span>
+                      <span className="text-[11px] font-bold text-[#1976D2] dark:text-blue-400">{share.toFixed(1)}%</span>
+                    </div>
+                    <div className="text-[10px] text-[#718096] dark:text-slate-400 mt-0.5">
+                      BH {c.catBH.toLocaleString()} &middot; ND {c.catND.toLocaleString()}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* Daily Breakdown Chart */}
+        {data.dailyBreakdown.length > 0 && (
+          <div className="bg-white dark:bg-slate-900 p-5 rounded-xl border border-[#DFE7F0] dark:border-slate-700 shadow-xs space-y-3">
+            <h4 className="text-sm font-extrabold text-[#263445] dark:text-slate-100 flex items-center gap-2">
+              <TrendingUp className="w-4 h-4 text-[#1976D2]" /> DIỄN BIẾN SỐ CA THEO TỪNG NGÀY ({data.startLabel} → {data.endLabel})
+            </h4>
+            <div className="h-60 w-full">
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={data.dailyBreakdown}>
+                  <CartesianGrid strokeDasharray="3 3" stroke="#f1f5f9" />
+                  <XAxis
+                    dataKey="dayLabel"
+                    fontSize={11}
+                    stroke="#64748b"
+                    interval={data.dayCount > 35 ? 'preserveStartEnd' : 0}
+                  />
+                  <YAxis fontSize={11} stroke="#64748b" />
+                  <Tooltip
+                    labelFormatter={(_label, payload) => {
+                      const first = payload?.[0]?.payload as { fullDate?: string; isLT?: boolean } | undefined;
+                      if (!first?.fullDate) return String(_label ?? '');
+                      return first.isLT ? `${first.fullDate} (Nghỉ Lễ Tết - LT)` : `Ngày ${first.fullDate}`;
+                    }}
+                    formatter={(value: unknown, name: unknown) => [
+                      `${Number(value || 0).toLocaleString('vi-VN')} ca`,
+                      String(name ?? '')
+                    ]}
+                  />
+                  <Legend />
+                  <Bar dataKey="bh" name="Ca Bảo Hiểm (BH)" fill="#1976D2" radius={[4, 4, 0, 0]} stackId="a" />
+                  <Bar dataKey="nd" name="Ca Nhân Dân (ND)" fill="#10b981" radius={[4, 4, 0, 0]} stackId="a" />
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          </div>
+        )}
+
+        {/* Detailed Custom Range Table */}
+        <div className="bg-white dark:bg-slate-900 rounded-xl border border-[#DFE7F0] dark:border-slate-700 shadow-xs overflow-hidden">
+          <div className="bg-[#F4F7FB] dark:bg-slate-800/90 px-5 py-3.5 border-b border-[#DFE7F0] dark:border-slate-700 flex flex-wrap items-center justify-between gap-2">
+            <h4 className="text-sm font-extrabold text-[#263445] dark:text-slate-100 uppercase tracking-wide">
+              BẢNG TỔNG HỢP SỐ CA TỪ {data.startLabel} ĐẾN {data.endLabel}
+            </h4>
+            <span className="text-xs font-bold text-[#718096] dark:text-slate-300 tabular-nums">
+              {data.itemStats.length} kỹ thuật
+            </span>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm text-left border-collapse min-w-[760px]">
+              <thead>
+                <tr className="bg-[#F4F7FB] dark:bg-slate-800 text-[#263445] dark:text-slate-100 text-[13px] font-extrabold leading-tight border-b-2 border-[#DFE7F0] dark:border-slate-500">
+                  <th className="px-1.5 py-2.5 w-11 text-center border-r border-[#DFE7F0] dark:border-slate-600">STT</th>
+                  <th className="px-2.5 py-2.5 w-[96px] border-r border-[#DFE7F0] dark:border-slate-600">Bộ<br />Phận</th>
+                  <th className="px-3 py-2.5 min-w-[180px] border-r border-[#DFE7F0] dark:border-slate-600">Kỹ Thuật /<br />Dịch Vụ</th>
+                  <th className="px-2.5 py-2.5 w-[78px] text-right border-r border-[#DFE7F0] dark:border-slate-600">BH</th>
+                  <th className="px-2.5 py-2.5 w-[78px] text-right border-r border-[#DFE7F0] dark:border-slate-600">ND</th>
+                  <th className="px-2.5 py-2.5 w-[84px] text-right bg-[#EAF4FF] dark:bg-blue-950 text-[#155A9C] dark:text-blue-100 border-r border-[#1976D2]/30 dark:border-blue-700">Tổng<br />Khoảng</th>
+                  <th className="px-2.5 py-2.5 w-[78px] text-right border-r border-[#DFE7F0] dark:border-slate-600">TB/Ngày</th>
+                  <th className="px-2.5 py-2.5 w-[86px] text-right border-r border-[#DFE7F0] dark:border-slate-600">Kỳ Trước<br />({data.dayCount}n)</th>
+                  <th className="px-2.5 py-2.5 w-[86px] text-right">Tăng<br />Trưởng</th>
+                </tr>
+              </thead>
+              <tbody>
+                {data.catGrouped.length === 0 ? (
+                  <tr>
+                    <td colSpan={9} className="px-4 py-8 text-center text-xs text-slate-500 dark:text-slate-400">
+                      Không có kỹ thuật nào phù hợp với bộ lọc hiện tại trong khoảng thời gian {data.startLabel} – {data.endLabel}.
+                    </td>
+                  </tr>
+                ) : (
+                  data.catGrouped.map((group) => (
+                    <React.Fragment key={group.category}>
+                      <tr className="bg-[#EAF4FF] dark:bg-slate-800/95 font-black text-[#155A9C] dark:text-blue-200 border-y border-[#DFE7F0] dark:border-slate-600 text-sm">
+                        <td colSpan={3} className="px-3 py-2.5 uppercase tracking-wide border-r border-[#DFE7F0] dark:border-slate-600">
+                          📌 {group.category} <span className="font-semibold text-xs text-[#1976D2] dark:text-blue-300 ml-1">({group.items.length} kỹ thuật)</span>
+                        </td>
+                        <td className="px-2.5 py-2.5 text-right font-extrabold tabular-nums text-[15px] border-r border-slate-300 dark:border-slate-600">
+                          {group.catBH.toLocaleString()}
+                        </td>
+                        <td className="px-2.5 py-2.5 text-right font-extrabold tabular-nums text-[15px] border-r border-slate-300 dark:border-slate-600">
+                          {group.catND.toLocaleString()}
+                        </td>
+                        <td className="px-2.5 py-2.5 text-right font-black tabular-nums text-[15px] text-indigo-950 dark:text-indigo-100 bg-indigo-100/80 dark:bg-indigo-950/70 border-r border-indigo-300 dark:border-indigo-700">
+                          {group.catTotal.toLocaleString()}
+                        </td>
+                        <td className="px-2.5 py-2.5 text-right font-extrabold tabular-nums border-r border-slate-300 dark:border-slate-600">
+                          {(group.catTotal / data.activeWorkDaysCount).toFixed(1)}
+                        </td>
+                        <td className="px-2.5 py-2.5 text-right font-bold tabular-nums text-slate-700 dark:text-slate-300 border-r border-slate-300 dark:border-slate-600">
+                          {group.catPrev > 0 ? group.catPrev.toLocaleString() : '-'}
+                        </td>
+                        <td className="px-2.5 py-2.5 text-right font-bold tabular-nums text-slate-600 dark:text-slate-300">
+                          {group.catPrev > 0
+                            ? `${(((group.catTotal - group.catPrev) / group.catPrev) * 100) >= 0 ? '+' : ''}${(((group.catTotal - group.catPrev) / group.catPrev) * 100).toFixed(0)}%`
+                            : '-'}
+                        </td>
+                      </tr>
+                      {group.items.map((item, itemIdx) => (
+                        <tr
+                          key={`${item.id}-${item.name}-${itemIdx}`}
+                          className="odd:bg-white even:bg-slate-50/70 dark:odd:bg-slate-900 dark:even:bg-slate-800/35 hover:bg-indigo-50/60 dark:hover:bg-slate-800/75 border-b border-slate-300 dark:border-slate-700 transition-colors"
+                        >
+                          <td className="px-1.5 py-2.5 text-center text-slate-500 dark:text-slate-400 font-bold tabular-nums border-r border-slate-300 dark:border-slate-700">
+                            {itemIdx + 1}
+                          </td>
+                          <td className="px-2.5 py-2.5 font-medium text-slate-600 dark:text-slate-300 leading-snug border-r border-slate-300 dark:border-slate-700">
+                            {item.category}
+                          </td>
+                          <td className="px-3 py-2.5 font-bold text-slate-900 dark:text-slate-100 leading-snug border-r border-slate-300 dark:border-slate-700">
+                            {item.name}
+                          </td>
+                          <td className="px-2.5 py-2.5 text-right font-bold text-[15px] tabular-nums text-indigo-700 dark:text-indigo-300 border-r border-slate-300 dark:border-slate-700">
+                            {item.itemRangeBH ? item.itemRangeBH.toLocaleString() : '-'}
+                          </td>
+                          <td className="px-2.5 py-2.5 text-right font-bold text-[15px] tabular-nums text-slate-800 dark:text-slate-200 border-r border-slate-300 dark:border-slate-700">
+                            {item.itemRangeND ? item.itemRangeND.toLocaleString() : '-'}
+                          </td>
+                          <td className="px-2.5 py-2.5 text-right font-black text-[15px] tabular-nums text-indigo-950 dark:text-indigo-100 bg-indigo-50/70 dark:bg-indigo-950/35 border-r border-indigo-300 dark:border-indigo-700">
+                            {item.itemRangeTotal.toLocaleString()}
+                          </td>
+                          <td className="px-2.5 py-2.5 text-right font-semibold tabular-nums text-slate-700 dark:text-slate-300 border-r border-slate-300 dark:border-slate-700">
+                            {item.avgPerDay.toFixed(1)}
+                          </td>
+                          <td className="px-2.5 py-2.5 text-right font-semibold tabular-nums text-slate-700 dark:text-slate-300 border-r border-slate-300 dark:border-slate-700">
+                            {item.itemPrevTotal > 0 ? item.itemPrevTotal.toLocaleString() : '-'}
+                          </td>
+                          <td className={`px-2.5 py-2.5 text-right font-extrabold tabular-nums ${item.diffPct >= 0 ? 'text-emerald-700 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
+                            {item.itemPrevTotal > 0 ? `${item.diffPct >= 0 ? '+' : ''}${item.diffPct.toFixed(0)}%` : '-'}
+                          </td>
+                        </tr>
+                      ))}
+                    </React.Fragment>
+                  ))
+                )}
+              </tbody>
+              {data.catGrouped.length > 0 && (
+                <tfoot>
+                  <tr className="bg-slate-200/90 dark:bg-slate-800 font-black text-slate-950 dark:text-slate-100 border-t-2 border-slate-300 dark:border-slate-600 text-[15px]">
+                    <td colSpan={3} className="px-3 py-3 uppercase tracking-wide border-r border-slate-300 dark:border-slate-600">
+                      🏆 TỔNG CỘNG ({data.startLabel} → {data.endLabel})
+                    </td>
+                    <td className="px-2.5 py-3 text-right tabular-nums text-indigo-900 dark:text-indigo-200 border-r border-slate-300 dark:border-slate-600">
+                      {data.totalBH.toLocaleString()}
+                    </td>
+                    <td className="px-2.5 py-3 text-right tabular-nums text-slate-900 dark:text-slate-100 border-r border-slate-300 dark:border-slate-600">
+                      {data.totalND.toLocaleString()}
+                    </td>
+                    <td className="px-2.5 py-3 text-right tabular-nums text-indigo-950 dark:text-indigo-100 bg-indigo-200/80 dark:bg-indigo-900/70 border-r border-indigo-300 dark:border-indigo-700">
+                      {data.totalAll.toLocaleString()}
+                    </td>
+                    <td className="px-2.5 py-3 text-right tabular-nums border-r border-slate-300 dark:border-slate-600">
+                      {data.avgPerDayOverall.toFixed(1)}
+                    </td>
+                    <td className="px-2.5 py-3 text-right tabular-nums border-r border-slate-300 dark:border-slate-600">
+                      {data.prevPeriodTotal > 0 ? data.prevPeriodTotal.toLocaleString() : '-'}
+                    </td>
+                    <td className={`px-2.5 py-3 text-right tabular-nums ${data.growthPct >= 0 ? 'text-emerald-700 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
+                      {data.prevPeriodTotal > 0 ? `${data.growthPct >= 0 ? '+' : ''}${data.growthPct.toFixed(1)}%` : '-'}
+                    </td>
+                  </tr>
+                </tfoot>
+              )}
+            </table>
+          </div>
+        </div>
+      </div>
+    );
+  };
+
   // Manual cell editing logic (persists directly to year-scoped immutable system archive)
   const handleSaveCell = () => {
     if (!editingCell) return;
@@ -3151,6 +3978,31 @@ export const ReportsAnalyticsView: React.FC<ReportsAnalyticsViewProps> = ({
         await exportObjectsToXlsxFile(annualRows, {
           sheetName: `Báo Cáo Năm ${selectedYear}`,
           fileName: `Bao_Cao_Nam_${selectedYear}_${annualViewMode}.xlsx`
+        });
+      } else if (sheetTab === 'Báo cáo tùy chọn') {
+        const rangeData = buildCustomRangeReportData();
+        if (!rangeData.isValid) {
+          onShowToast?.('Khoảng thời gian chưa hợp lệ', rangeData.error, 'warning');
+          setSyncToast(`⚠️ ${rangeData.error}`);
+          setTimeout(() => setSyncToast(null), 4000);
+          return;
+        }
+
+        const customRows = rangeData.itemStats.map((item, idx) => ({
+          'STT': idx + 1,
+          'Bộ Phận / Danh Mục': item.category,
+          'Kỹ Thuật / Dịch Vụ': item.name,
+          'Số Ca BH': item.itemRangeBH,
+          'Số Ca ND': item.itemRangeND,
+          'Tổng Ca': item.itemRangeTotal,
+          'TB/Ngày': Number(item.avgPerDay.toFixed(1)),
+          [`Kỳ Trước (${rangeData.dayCount} ngày)`]: item.itemPrevTotal,
+          'Tăng Trưởng': item.itemPrevTotal > 0 ? `${item.diffPct >= 0 ? '+' : ''}${item.diffPct.toFixed(1)}%` : '-'
+        }));
+
+        await exportObjectsToXlsxFile(customRows, {
+          sheetName: `${rangeData.startLabel.replace(/\//g, '-')}_den_${rangeData.endLabel.replace(/\//g, '-')}`.slice(0, 31),
+          fileName: `Bao_Cao_Tuy_Chon_${rangeData.startIso}_den_${rangeData.endIso}.xlsx`
         });
       } else {
         // Monthly matrix tab (e.g., Tháng 1 .. Tháng 12)
@@ -3607,6 +4459,97 @@ export const ReportsAnalyticsView: React.FC<ReportsAnalyticsViewProps> = ({
             </tr>
           </table>
         </div>
+      `;
+
+    } else if (sheetTab === 'Báo cáo tùy chọn') {
+      const rangeData = buildCustomRangeReportData();
+      if (!rangeData.isValid) {
+        onShowToast?.('Khoảng thời gian chưa hợp lệ', rangeData.error, 'warning');
+        setSyncToast(`⚠️ ${rangeData.error}`);
+        setTimeout(() => setSyncToast(null), 4000);
+        return;
+      }
+
+      titleText = `BÁO CÁO THỐNG KÊ HOẠT ĐỘNG KHOA CẬN LÂM SÀNG THEO KHOẢNG THỜI GIAN`;
+      periodText = `Từ ngày ${rangeData.startLabel} đến ngày ${rangeData.endLabel} (${rangeData.dayCount} ngày)`;
+      fileName = `Bao_Cao_Tuy_Chon_${rangeData.startIso}_den_${rangeData.endIso}.doc`;
+
+      const growthTextGlobal =
+        rangeData.prevPeriodTotal > 0
+          ? `${rangeData.growthPct >= 0 ? '+' : ''}${rangeData.growthPct.toFixed(1)}%`
+          : '-';
+
+      summaryCardsHtml = `
+        <div class="summary-box">
+          <div class="summary-title">TỔNG QUAN SỐ LIỆU (${escapeHtml(rangeData.startLabel)} – ${escapeHtml(rangeData.endLabel)})</div>
+          <table style="width: 100%; border: none;">
+            <tr>
+              <td style="border: none; padding: 4px 8px;">• <b>Tổng ca thực hiện:</b> <span style="color: #1e40af; font-size: 13pt;">${rangeData.totalAll.toLocaleString('vi-VN')}</span> ca</td>
+              <td style="border: none; padding: 4px 8px;">• <b>Bảo hiểm (BHYT):</b> <span style="color: #047857;">${rangeData.totalBH.toLocaleString('vi-VN')}</span> ca</td>
+              <td style="border: none; padding: 4px 8px;">• <b>Nhân dân (Dịch vụ):</b> <span style="color: #b45309;">${rangeData.totalND.toLocaleString('vi-VN')}</span> ca</td>
+              <td style="border: none; padding: 4px 8px;">• <b>So ${rangeData.dayCount} ngày trước:</b> <span style="color: #4f46e5;">${escapeHtml(growthTextGlobal)}</span></td>
+            </tr>
+          </table>
+        </div>
+      `;
+
+      tableHeaderHtml = `
+        <tr>
+          <th style="width: 6%;">STT</th>
+          <th style="width: 34%;">Tên Dịch Vụ / Kỹ Thuật</th>
+          <th style="width: 10%;">Ca BH</th>
+          <th style="width: 10%;">Ca ND</th>
+          <th style="width: 12%;">Tổng Ca</th>
+          <th style="width: 10%;">TB/Ngày</th>
+          <th style="width: 10%;">Kỳ Trước</th>
+          <th style="width: 8%;">T.Trưởng</th>
+        </tr>
+      `;
+
+      let globalIdx = 1;
+      rangeData.catGrouped.forEach((group) => {
+        let rowsHtml = '';
+        group.items.forEach((item) => {
+          const itemDiffText =
+            item.itemPrevTotal > 0
+              ? `${item.diffPct >= 0 ? '+' : ''}${item.diffPct.toFixed(1)}%`
+              : '-';
+          rowsHtml += `
+            <tr>
+              <td style="text-align: center;">${globalIdx++}</td>
+              <td>${escapeHtml(item.name)}</td>
+              <td style="text-align: right;">${item.itemRangeBH.toLocaleString('vi-VN')}</td>
+              <td style="text-align: right;">${item.itemRangeND.toLocaleString('vi-VN')}</td>
+              <td style="text-align: right; font-weight: bold;">${item.itemRangeTotal.toLocaleString('vi-VN')}</td>
+              <td style="text-align: right;">${item.avgPerDay.toFixed(1)}</td>
+              <td style="text-align: right;">${item.itemPrevTotal.toLocaleString('vi-VN')}</td>
+              <td style="text-align: right; font-weight: bold;">${escapeHtml(itemDiffText)}</td>
+            </tr>
+          `;
+        });
+
+        tableBodyHtml += `
+          <tr class="category-row">
+            <td colspan="2">📌 ${escapeHtml(group.category.toUpperCase())} (${group.items.length} dịch vụ)</td>
+            <td style="text-align: right;">${group.catBH.toLocaleString('vi-VN')}</td>
+            <td style="text-align: right;">${group.catND.toLocaleString('vi-VN')}</td>
+            <td style="text-align: right;">${group.catTotal.toLocaleString('vi-VN')}</td>
+            <td colspan="2" style="text-align: right;">Kỳ trước: ${group.catPrev.toLocaleString('vi-VN')}</td>
+            <td></td>
+          </tr>
+          ${rowsHtml}
+        `;
+      });
+
+      tableBodyHtml += `
+        <tr class="grand-total-row">
+          <td colspan="2" style="text-align: center; text-transform: uppercase;">TỔNG CỘNG (${escapeHtml(rangeData.startLabel)} – ${escapeHtml(rangeData.endLabel)})</td>
+          <td style="text-align: right;">${rangeData.totalBH.toLocaleString('vi-VN')}</td>
+          <td style="text-align: right;">${rangeData.totalND.toLocaleString('vi-VN')}</td>
+          <td style="text-align: right;">${rangeData.totalAll.toLocaleString('vi-VN')}</td>
+          <td colspan="2" style="text-align: right;">Kỳ trước: ${rangeData.prevPeriodTotal.toLocaleString('vi-VN')}</td>
+          <td style="text-align: right;">${escapeHtml(growthTextGlobal)}</td>
+        </tr>
       `;
 
     } else {
@@ -4098,7 +5041,7 @@ export const ReportsAnalyticsView: React.FC<ReportsAnalyticsViewProps> = ({
               <div className="flex flex-wrap items-center justify-between gap-2.5">
                 {/* Left: Time Granularity + Numeric Year + Annual Scope */}
                 <div className="flex flex-wrap items-center gap-2">
-                  <div className="inline-flex items-center gap-0.5 bg-[#F4F7FB] dark:bg-slate-800/90 p-1 rounded-lg border border-[#DFE7F0] dark:border-slate-600">
+                  <div className="inline-flex flex-wrap items-center gap-0.5 bg-[#F4F7FB] dark:bg-slate-800/90 p-1 rounded-lg border border-[#DFE7F0] dark:border-slate-600">
                     <button
                       type="button"
                       onClick={() => setSheetTab('Báo cáo ngày')}
@@ -4150,72 +5093,87 @@ export const ReportsAnalyticsView: React.FC<ReportsAnalyticsViewProps> = ({
                       <BarChart3 className="w-3.5 h-3.5 shrink-0" />
                       <span>Theo Năm</span>
                     </button>
-                  </div>
 
-                  {/* Direct Numeric Year Picker */}
-                  <div className="inline-flex items-center gap-1 bg-slate-50 dark:bg-slate-800 p-1 rounded-xl border border-slate-300 dark:border-slate-600 text-xs font-bold">
-                    <span className="text-slate-500 pl-2 text-[11px]">Năm:</span>
                     <button
                       type="button"
-                      onClick={() => handleChangeReportYear(selectedYear - 1)}
-                      disabled={selectedYear <= MIN_REPORT_YEAR}
-                      className="px-2 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 text-slate-600 dark:text-slate-300 hover:bg-slate-100 disabled:opacity-40 cursor-pointer"
-                      title="Năm trước"
+                      onClick={() => setSheetTab('Báo cáo tùy chọn')}
+                      className={`px-3 py-1.5 rounded-md text-xs font-bold transition-all inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
+                        sheetTab === 'Báo cáo tùy chọn'
+                          ? 'bg-[#1976D2] text-white shadow-2xs'
+                          : 'text-[#718096] dark:text-slate-300 hover:text-[#263445] dark:hover:text-white'
+                      }`}
                     >
-                      −
+                      <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
+                      <span>Tùy chọn</span>
                     </button>
-                    <input
-                      type="text"
-                      inputMode="numeric"
-                      maxLength={4}
-                      list="cls-known-report-years"
-                      value={yearInputStr}
-                      onChange={(e) => {
-                        const clean = e.target.value.replace(/[^0-9]/g, '').slice(0, 4);
-                        setYearInputStr(clean);
-                        if (clean.length === 4) {
-                          const y = parseInt(clean, 10);
-                          if (isValidReportYear(y)) {
-                            handleChangeReportYear(y);
+                  </div>
+
+                  {/* Direct Numeric Year Picker (Hidden in custom date range where dates carry years directly) */}
+                  {sheetTab !== 'Báo cáo tùy chọn' && (
+                    <div className="inline-flex items-center gap-1 bg-slate-50 dark:bg-slate-800 p-1 rounded-xl border border-slate-300 dark:border-slate-600 text-xs font-bold">
+                      <span className="text-slate-500 pl-2 text-[11px]">Năm:</span>
+                      <button
+                        type="button"
+                        onClick={() => handleChangeReportYear(selectedYear - 1)}
+                        disabled={selectedYear <= MIN_REPORT_YEAR}
+                        className="px-2 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 text-slate-600 dark:text-slate-300 hover:bg-slate-100 disabled:opacity-40 cursor-pointer"
+                        title="Năm trước"
+                      >
+                        −
+                      </button>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        maxLength={4}
+                        list="cls-known-report-years"
+                        value={yearInputStr}
+                        onChange={(e) => {
+                          const clean = e.target.value.replace(/[^0-9]/g, '').slice(0, 4);
+                          setYearInputStr(clean);
+                          if (clean.length === 4) {
+                            const y = parseInt(clean, 10);
+                            if (isValidReportYear(y)) {
+                              handleChangeReportYear(y);
+                            }
                           }
-                        }
-                      }}
-                      onBlur={() => {
-                        const y = parseInt(yearInputStr, 10);
-                        if (isValidReportYear(y)) {
-                          if (y !== selectedYear) handleChangeReportYear(y);
-                        } else {
-                          setYearInputStr(String(selectedYear));
-                        }
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') {
+                        }}
+                        onBlur={() => {
                           const y = parseInt(yearInputStr, 10);
                           if (isValidReportYear(y)) {
-                            handleChangeReportYear(y);
+                            if (y !== selectedYear) handleChangeReportYear(y);
                           } else {
                             setYearInputStr(String(selectedYear));
                           }
-                        }
-                      }}
-                      className="w-16 bg-white dark:bg-slate-900 text-emerald-700 dark:text-emerald-300 font-black px-2 py-1 rounded-lg border border-slate-300 dark:border-slate-600 outline-none text-center text-xs tabular-nums focus:ring-2 focus:ring-emerald-500"
-                      title="Nhập trực tiếp bất kỳ năm nào (vd: 2022, 2026, 2035)"
-                    />
-                    <datalist id="cls-known-report-years">
-                      {getKnownReportYears(storageService.getSettings(), [selectedYear]).map((y) => (
-                        <option key={y} value={y} />
-                      ))}
-                    </datalist>
-                    <button
-                      type="button"
-                      onClick={() => handleChangeReportYear(selectedYear + 1)}
-                      disabled={selectedYear >= MAX_REPORT_YEAR}
-                      className="px-2 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 text-slate-600 dark:text-slate-300 hover:bg-slate-100 disabled:opacity-40 cursor-pointer"
-                      title="Năm sau"
-                    >
-                      +
-                    </button>
-                  </div>
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            const y = parseInt(yearInputStr, 10);
+                            if (isValidReportYear(y)) {
+                              handleChangeReportYear(y);
+                            } else {
+                              setYearInputStr(String(selectedYear));
+                            }
+                          }
+                        }}
+                        className="w-16 bg-white dark:bg-slate-900 text-emerald-700 dark:text-emerald-300 font-black px-2 py-1 rounded-lg border border-slate-300 dark:border-slate-600 outline-none text-center text-xs tabular-nums focus:ring-2 focus:ring-emerald-500"
+                        title="Nhập trực tiếp bất kỳ năm nào (vd: 2022, 2026, 2035)"
+                      />
+                      <datalist id="cls-known-report-years">
+                        {getKnownReportYears(storageService.getSettings(), [selectedYear]).map((y) => (
+                          <option key={y} value={y} />
+                        ))}
+                      </datalist>
+                      <button
+                        type="button"
+                        onClick={() => handleChangeReportYear(selectedYear + 1)}
+                        disabled={selectedYear >= MAX_REPORT_YEAR}
+                        className="px-2 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 text-slate-600 dark:text-slate-300 hover:bg-slate-100 disabled:opacity-40 cursor-pointer"
+                        title="Năm sau"
+                      >
+                        +
+                      </button>
+                    </div>
+                  )}
 
                   {/* Annual Scope Toggle inline when "Theo Năm" is active */}
                   {sheetTab === 'Báo cáo năm' && (
@@ -4256,6 +5214,13 @@ export const ReportsAnalyticsView: React.FC<ReportsAnalyticsViewProps> = ({
                       {sheetTab === 'Báo cáo tuần' && `Tuần ${selectedReportWeek} (${getWeekDateRange(selectedReportWeek, selectedYear).dateRangeLabel})`}
                       {sheetTab.startsWith('Tháng') && `Tổng hợp ${sheetTab}/${selectedYear}`}
                       {sheetTab === 'Báo cáo năm' && `Năm ${selectedYear} (${annualViewMode === 'full' ? '12 Tháng' : `${syncedMonthKeys.length || 1} Tháng thực tế`})`}
+                      {sheetTab === 'Báo cáo tùy chọn' && (() => {
+                        const s = parseIsoDateLocal(customStartDate);
+                        const e = parseIsoDateLocal(customEndDate);
+                        if (!s || !e || s > e) return 'Chọn khoảng ngày hợp lệ';
+                        const cnt = Math.floor((e.getTime() - s.getTime()) / (1000 * 60 * 60 * 24)) + 1;
+                        return `${formatIsoToVN(customStartDate)} → ${formatIsoToVN(customEndDate)} (${cnt} ngày)`;
+                      })()}
                     </span>
                   </span>
 
@@ -4281,7 +5246,138 @@ export const ReportsAnalyticsView: React.FC<ReportsAnalyticsViewProps> = ({
                 </div>
               </div>
 
-              {/* Contextual Row 2: Month Picker + Day/Week Fine Controls (Hidden in Annual Mode) */}
+              {/* Contextual Row 2: Custom Date Range Controls */}
+              {sheetTab === 'Báo cáo tùy chọn' && (() => {
+                const latestInSelectedYear = findLatestDataDate(monthlyDataStore, undefined, selectedYear);
+                const anchorIso = toIsoDateStr(
+                  selectedYear,
+                  getMonthNumber(latestInSelectedYear.month),
+                  latestInSelectedYear.day
+                );
+                const anchorDateObj = parseIsoDateLocal(anchorIso) || new Date();
+                const anchorMonthStartIso = toIsoDateStr(
+                  anchorDateObj.getFullYear(),
+                  anchorDateObj.getMonth() + 1,
+                  1
+                );
+                const prevMonthLastObj = new Date(anchorDateObj.getFullYear(), anchorDateObj.getMonth(), 0);
+                const prevMonthStartIso = toIsoDateStr(
+                  prevMonthLastObj.getFullYear(),
+                  prevMonthLastObj.getMonth() + 1,
+                  1
+                );
+                const prevMonthEndIso = formatDateObjToIso(prevMonthLastObj);
+
+                const applyCustomPreset = (startIso: string, endIso: string) => {
+                  setCustomStartDate(startIso);
+                  setCustomEndDate(endIso);
+                };
+
+                const startObj = parseIsoDateLocal(customStartDate);
+                const endObj = parseIsoDateLocal(customEndDate);
+                const isRangeOrderInvalid = Boolean(startObj && endObj && startObj > endObj);
+
+                return (
+                  <div className="flex flex-wrap items-center justify-between gap-2.5 pt-1.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <div className="inline-flex items-center gap-1.5 bg-slate-50 dark:bg-slate-800 px-2.5 py-1.5 rounded-xl border border-slate-300 dark:border-slate-600 text-xs font-bold">
+                        <label htmlFor="cls-custom-start-date" className="text-slate-600 dark:text-slate-300 text-[11px] whitespace-nowrap">
+                          Từ ngày:
+                        </label>
+                        <input
+                          id="cls-custom-start-date"
+                          type="date"
+                          value={customStartDate}
+                          onChange={(e) => setCustomStartDate(e.target.value)}
+                          className="bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 font-bold px-2 py-1 rounded-lg border border-slate-300 dark:border-slate-600 outline-none text-xs tabular-nums focus:ring-2 focus:ring-[#1976D2]"
+                        />
+                      </div>
+
+                      <div className="inline-flex items-center gap-1.5 bg-slate-50 dark:bg-slate-800 px-2.5 py-1.5 rounded-xl border border-slate-300 dark:border-slate-600 text-xs font-bold">
+                        <label htmlFor="cls-custom-end-date" className="text-slate-600 dark:text-slate-300 text-[11px] whitespace-nowrap">
+                          Đến ngày:
+                        </label>
+                        <input
+                          id="cls-custom-end-date"
+                          type="date"
+                          value={customEndDate}
+                          onChange={(e) => setCustomEndDate(e.target.value)}
+                          className="bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 font-bold px-2 py-1 rounded-lg border border-slate-300 dark:border-slate-600 outline-none text-xs tabular-nums focus:ring-2 focus:ring-[#1976D2]"
+                        />
+                      </div>
+
+                      {isRangeOrderInvalid && (
+                        <span className="text-xs font-bold text-rose-600 dark:text-rose-400">
+                          Từ ngày phải &le; Đến ngày
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400 mr-0.5">
+                        Chọn nhanh:
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => applyCustomPreset(shiftIsoDateStr(anchorIso, -6), anchorIso)}
+                        className={`px-2.5 py-1.5 rounded-lg text-xs font-bold border transition-colors cursor-pointer whitespace-nowrap ${
+                          customStartDate === shiftIsoDateStr(anchorIso, -6) && customEndDate === anchorIso
+                            ? 'bg-[#1976D2] text-white border-[#1976D2]'
+                            : 'bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-300 dark:border-slate-600 hover:bg-[#EAF4FF]'
+                        }`}
+                      >
+                        7 ngày
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => applyCustomPreset(shiftIsoDateStr(anchorIso, -13), anchorIso)}
+                        className={`px-2.5 py-1.5 rounded-lg text-xs font-bold border transition-colors cursor-pointer whitespace-nowrap ${
+                          customStartDate === shiftIsoDateStr(anchorIso, -13) && customEndDate === anchorIso
+                            ? 'bg-[#1976D2] text-white border-[#1976D2]'
+                            : 'bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-300 dark:border-slate-600 hover:bg-[#EAF4FF]'
+                        }`}
+                      >
+                        14 ngày
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => applyCustomPreset(shiftIsoDateStr(anchorIso, -29), anchorIso)}
+                        className={`px-2.5 py-1.5 rounded-lg text-xs font-bold border transition-colors cursor-pointer whitespace-nowrap ${
+                          customStartDate === shiftIsoDateStr(anchorIso, -29) && customEndDate === anchorIso
+                            ? 'bg-[#1976D2] text-white border-[#1976D2]'
+                            : 'bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-300 dark:border-slate-600 hover:bg-[#EAF4FF]'
+                        }`}
+                      >
+                        30 ngày
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => applyCustomPreset(anchorMonthStartIso, anchorIso)}
+                        className={`px-2.5 py-1.5 rounded-lg text-xs font-bold border transition-colors cursor-pointer whitespace-nowrap ${
+                          customStartDate === anchorMonthStartIso && customEndDate === anchorIso
+                            ? 'bg-[#1976D2] text-white border-[#1976D2]'
+                            : 'bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-300 dark:border-slate-600 hover:bg-[#EAF4FF]'
+                        }`}
+                      >
+                        Từ đầu tháng
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => applyCustomPreset(prevMonthStartIso, prevMonthEndIso)}
+                        className={`px-2.5 py-1.5 rounded-lg text-xs font-bold border transition-colors cursor-pointer whitespace-nowrap ${
+                          customStartDate === prevMonthStartIso && customEndDate === prevMonthEndIso
+                            ? 'bg-[#1976D2] text-white border-[#1976D2]'
+                            : 'bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-300 dark:border-slate-600 hover:bg-[#EAF4FF]'
+                        }`}
+                      >
+                        Tháng trước
+                      </button>
+                    </div>
+                  </div>
+                );
+              })()}
+
+              {/* Contextual Row 2: Month Picker + Day/Week Fine Controls (Hidden in Annual & Custom Range Modes) */}
               {(sheetTab === 'Báo cáo ngày' || sheetTab === 'Báo cáo tuần' || sheetTab.startsWith('Tháng')) && (
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                   {/* 12 Months Bar */}
@@ -4513,6 +5609,7 @@ export const ReportsAnalyticsView: React.FC<ReportsAnalyticsViewProps> = ({
           {sheetTab === 'Báo cáo ngày' && renderDailyReport()}
           {sheetTab === 'Báo cáo tuần' && renderWeeklyReport()}
           {sheetTab === 'Báo cáo năm' && renderAnnualReport()}
+          {sheetTab === 'Báo cáo tùy chọn' && renderCustomRangeReport()}
 
           {sheetTab.startsWith('Tháng') && (
             <div className="bg-white dark:bg-slate-900 rounded-xl border border-[#DFE7F0] dark:border-slate-700 shadow-xs overflow-hidden">

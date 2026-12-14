@@ -8,12 +8,15 @@ import {
   TelegramExclusivityReport
 } from '../types/aiEcosystem';
 import type {
+  AIDetailedMeetingMinutesReport,
+  MeetingItem,
   ScheduledAlertChannel,
   ScheduledAlertHistoryItem,
   ScheduledAlertPreviewResult,
   ScheduledAlertRuleConfig,
   ScheduledAlertRuleId
 } from '../types/hospital';
+import type { MeetingTechniqueStatsBundle } from '../utils/meetingReportStats';
 import { buildLiveHospitalContext, syncLiveContextToServer } from './aiContextService';
 import { postgresSyncService } from './postgresSyncService';
 import { storageService } from './storageService';
@@ -357,6 +360,30 @@ export const aiService = {
       staffingRecommendations: d.staffingRecommendations || [],
       actionChecklist: d.actionChecklist || []
     };
+  },
+
+  /**
+   * Generate AI Detailed Meeting Minutes synthesizing minutes + period technique statistics
+   */
+  async generateDetailedMeetingMinutes(params: {
+    meeting: MeetingItem;
+    clientStats?: MeetingTechniqueStatsBundle | null;
+  }): Promise<AIDetailedMeetingMinutesReport> {
+    const response = await fetch('/api/ai/meeting-detailed-minutes', {
+      method: 'POST',
+      headers: postgresSyncService.getAuthHeaders({ 'Content-Type': 'application/json' }),
+      credentials: 'include',
+      body: JSON.stringify({
+        meeting: params.meeting,
+        clientStats: params.clientStats || null,
+      }),
+    });
+
+    const json = await response.json().catch(() => ({}));
+    if (!response.ok || !json?.success || !json?.data) {
+      throw new Error(json?.error || 'Không thể tạo biên bản chi tiết cuộc họp bằng AI.');
+    }
+    return json.data as AIDetailedMeetingMinutesReport;
   },
 
   /**

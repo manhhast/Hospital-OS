@@ -374,11 +374,18 @@ export function normalizeScheduledRules(raw?: unknown): ScheduledAlertRuleConfig
         ? Math.min(180, Math.max(1, Math.round(found.equipmentWarningDays)))
         : def.equipmentWarningDays;
 
+    const rawRuleName = typeof found.name === "string" ? found.name.trim() : "";
+    const isLegacyDefaultName =
+      (def.id === "noon_services_1245" &&
+        rawRuleName === "Báo cáo Dịch vụ Kỹ thuật Đợt 1 (11:30)") ||
+      (def.id === "noon_services_1302" &&
+        rawRuleName === "Báo cáo Dịch vụ Kỹ thuật Đợt 2 (13:02)");
+
     return {
       id: def.id,
       name:
-        typeof found.name === "string" && found.name.trim()
-          ? found.name.trim().slice(0, 120)
+        rawRuleName && !isLegacyDefaultName
+          ? rawRuleName.slice(0, 120)
           : def.name,
       description: def.description,
       enabled: typeof found.enabled === "boolean" ? found.enabled : def.enabled,
@@ -3182,31 +3189,19 @@ export async function generateRulePreview(params: {
     );
   }
 
-  if (params.ruleId === "noon_services_1245") {
-    const targetISO = params.targetDateVN || vnNow.dateISO;
-    return buildTechnicalServicesReport({
-      data,
-      targetDateISO: targetISO,
-      mode: "report_1_1130",
+  if (params.ruleId === "noon_services_1245" || params.ruleId === "noon_services_1302") {
+    const defaultTime = params.ruleId === "noon_services_1245" ? "11:30" : "13:02";
+    const scheduleTime = effectiveTimeHHmm || defaultTime;
+    return generateCompactSummaryReport({
+      liveContext: params.liveContext,
+      dataOverride: data,
+      explicitDateISO: params.targetDateVN,
       allowPersistSync: Boolean(params.allowPersistSheetSync),
-      saveSnapshot: Boolean(params.saveServiceSnapshot),
-      generatedAtVN: vnNow.dateTimeVN,
-      scheduleTimeHHmm: effectiveTimeHHmm || "11:30",
-      rule: matchedRule,
-    });
-  }
-
-  if (params.ruleId === "noon_services_1302") {
-    const targetISO = params.targetDateVN || vnNow.dateISO;
-    return buildTechnicalServicesReport({
-      data,
-      targetDateISO: targetISO,
-      mode: "report_2_1302",
-      allowPersistSync: Boolean(params.allowPersistSheetSync),
-      saveSnapshot: false,
-      generatedAtVN: vnNow.dateTimeVN,
-      scheduleTimeHHmm: effectiveTimeHHmm || "13:02",
-      rule: matchedRule,
+      scheduleTimeHHmm: scheduleTime,
+      syncModeLabel: `Đồng bộ Tự động ${scheduleTime}`,
+      ruleId: params.ruleId,
+      ruleName: matchedRule?.name,
+      contentFilters: matchedRule?.contentFilters,
     });
   }
 
@@ -3300,6 +3295,9 @@ function formatShortDM(dateISO?: string): string {
 async function resolveBestServiceReportBundle(params: {
   data: ResolvedHospitalDataset;
   queryText?: string;
+  explicitDateISO?: string;
+  allowPersistSync?: boolean;
+  scheduleTimeHHmm?: string;
   vnNow: ReturnType<typeof getVNNowParts>;
   syncModeLabel: string;
 }): Promise<{
@@ -3307,15 +3305,20 @@ async function resolveBestServiceReportBundle(params: {
   explicitISO: string | null;
 }> {
   const { data, queryText, vnNow, syncModeLabel } = params;
-  const explicitISO = parseExplicitBriefingDateISO(queryText || "", vnNow);
+  const allowSync = Boolean(params.allowPersistSync);
+  const schedTime = params.scheduleTimeHHmm || vnNow.timeHHmm;
+  const explicitISO =
+    (params.explicitDateISO && /^\d{4}-\d{2}-\d{2}$/.test(params.explicitDateISO)
+      ? params.explicitDateISO
+      : null) || parseExplicitBriefingDateISO(queryText || "", vnNow);
 
   if (explicitISO) {
     const bundle = await computeServiceReportBundle(
       data,
       explicitISO,
-      false,
+      allowSync,
       vnNow.dateTimeVN,
-      vnNow.timeHHmm,
+      schedTime,
       syncModeLabel
     );
     return { bundle, explicitISO };
@@ -3324,9 +3327,9 @@ async function resolveBestServiceReportBundle(params: {
   const todayBundle = await computeServiceReportBundle(
     data,
     vnNow.dateISO,
-    false,
+    allowSync,
     vnNow.dateTimeVN,
-    vnNow.timeHHmm,
+    schedTime,
     syncModeLabel
   );
   if (todayBundle.summary.totalCases > 0) {
@@ -3339,7 +3342,7 @@ async function resolveBestServiceReportBundle(params: {
     yesterdayISO,
     false,
     vnNow.dateTimeVN,
-    vnNow.timeHHmm,
+    schedTime,
     syncModeLabel
   );
   if (yesterdayBundle.summary.totalCases > 0) {
@@ -3353,7 +3356,7 @@ async function resolveBestServiceReportBundle(params: {
       latestLiveIso,
       false,
       vnNow.dateTimeVN,
-      vnNow.timeHHmm,
+      schedTime,
       syncModeLabel
     );
     return { bundle: latestBundle, explicitISO: null };
@@ -3368,17 +3371,32 @@ async function resolveBestServiceReportBundle(params: {
 export async function generateCompactSummaryReport(params: {
   queryText?: string;
   liveContext?: any;
+  dataOverride?: ResolvedHospitalDataset;
+  explicitDateISO?: string;
+  allowPersistSync?: boolean;
+  scheduleTimeHHmm?: string;
+  syncModeLabel?: string;
+  ruleId?: ScheduledAlertRuleId;
+  ruleName?: string;
+  contentFilters?: ScheduledAlertContentFilters;
 }): Promise<ScheduledAlertPreviewResult> {
   const vnNow = getVNNowParts();
-  const data = await resolveHospitalDataset(params.liveContext);
-  const syncModeLabel = `Đồng bộ trực tiếp ${vnNow.timeHHmm}`;
+  const data = params.dataOverride || (await resolveHospitalDataset(params.liveContext));
+  const syncModeLabel = params.syncModeLabel || `Đồng bộ trực tiếp ${vnNow.timeHHmm}`;
 
   const { bundle, explicitISO } = await resolveBestServiceReportBundle({
     data,
     queryText: params.queryText,
+    explicitDateISO: params.explicitDateISO,
+    allowPersistSync: params.allowPersistSync,
+    scheduleTimeHHmm: params.scheduleTimeHHmm,
     vnNow,
     syncModeLabel,
   });
+
+  const includeServices = params.contentFilters?.includeServices !== false;
+  const includeTasks = params.contentFilters?.includeTasks !== false;
+  const includeLeaves = params.contentFilters?.includeLeaves !== false;
 
   const opsDateISO = explicitISO || vnNow.dateISO;
   const opsDateVN = formatDateISOToVN(opsDateISO);
@@ -3413,61 +3431,87 @@ export async function generateCompactSummaryReport(params: {
   const pendingLeaveCount = activeLeaveRequests.filter((l) => l.status === "Chờ duyệt").length;
 
   const extraLines: string[] = [];
-  extraLines.push(`━━━━━━━━━━━━━━━━━━━━━━`);
 
-  const taskSummaryTags = [
-    `${openTasks.length} mở`,
-    ...(overdueCount > 0 ? [`${overdueCount} quá hạn`] : []),
-    ...(dueTodayCount > 0 ? [`${dueTodayCount} đến hạn`] : []),
-  ].join(" · ");
-  extraLines.push(`📋 **CÔNG VIỆC (${taskSummaryTags})**`);
+  if (includeTasks) {
+    const taskSummaryTags = [
+      `${openTasks.length} mở`,
+      ...(overdueCount > 0 ? [`${overdueCount} quá hạn`] : []),
+      ...(dueTodayCount > 0 ? [`${dueTodayCount} đến hạn`] : []),
+    ].join(" · ");
+    extraLines.push(`📋 **CÔNG VIỆC (${taskSummaryTags})**`);
 
-  if (sortedOpenTasks.length === 0) {
-    extraLines.push(`• ✅ Không có công việc tồn đọng.`);
-  } else {
-    sortedOpenTasks.slice(0, 5).forEach((t) => {
-      const dueISO = String(t.dueDate || "").trim().slice(0, 10);
-      const tag =
-        dueISO && dueISO < opsDateISO
-          ? "🔴 Quá hạn"
-          : dueISO === opsDateISO
-          ? "🟠 Hôm nay"
-          : t.priority;
-      const dueShort = dueISO ? ` · ${formatShortDM(dueISO)}` : "";
-      extraLines.push(
-        `• [${tag}] ${t.title} — _${t.assignee || "Chưa gán"}_${dueShort}`
-      );
-    });
-    if (sortedOpenTasks.length > 5) {
-      extraLines.push(`• _... và ${sortedOpenTasks.length - 5} việc khác._`);
+    if (sortedOpenTasks.length === 0) {
+      extraLines.push(`• ✅ Không có công việc tồn đọng.`);
+    } else {
+      sortedOpenTasks.slice(0, 5).forEach((t) => {
+        const dueISO = String(t.dueDate || "").trim().slice(0, 10);
+        const tag =
+          dueISO && dueISO < opsDateISO
+            ? "🔴 Quá hạn"
+            : dueISO === opsDateISO
+            ? "🟠 Hôm nay"
+            : t.priority;
+        const dueShort = dueISO ? ` · ${formatShortDM(dueISO)}` : "";
+        extraLines.push(
+          `• [${tag}] ${t.title} — _${t.assignee || "Chưa gán"}_${dueShort}`
+        );
+      });
+      if (sortedOpenTasks.length > 5) {
+        extraLines.push(`• _... và ${sortedOpenTasks.length - 5} việc khác._`);
+      }
     }
   }
 
-  extraLines.push("");
-  extraLines.push(
-    `🏖️ **NGƯỜI NGHỈ (${opsIsToday ? `Hôm nay ${opsDateVN}` : opsDateVN}: ${leaveList.length} người)**`
-  );
-  if (leaveList.length === 0) {
-    extraLines.push(`• ✅ Đủ quân số (không có người nghỉ).`);
-  } else {
-    leaveList.slice(0, 8).forEach((l) => {
-      const subTxt = l.substitute ? ` · Thay: ${l.substitute}` : "";
-      const pendTxt = l.statusLabel === "Chờ duyệt" ? " [Chờ duyệt]" : "";
-      extraLines.push(`• **${l.name}** — ${l.detail}${subTxt}${pendTxt}`);
-    });
-    if (leaveList.length > 8) {
-      extraLines.push(`• _... và ${leaveList.length - 8} người nghỉ khác._`);
+  if (includeLeaves) {
+    if (includeTasks) extraLines.push("");
+    extraLines.push(
+      `🏖️ **NGƯỜI NGHỈ (${opsIsToday ? `Hôm nay ${opsDateVN}` : opsDateVN}: ${leaveList.length} người)**`
+    );
+    if (leaveList.length === 0) {
+      extraLines.push(`• ✅ Đủ quân số (không có người nghỉ).`);
+    } else {
+      leaveList.slice(0, 8).forEach((l) => {
+        const subTxt = l.substitute ? ` · Thay: ${l.substitute}` : "";
+        const pendTxt = l.statusLabel === "Chờ duyệt" ? " [Chờ duyệt]" : "";
+        extraLines.push(`• **${l.name}** — ${l.detail}${subTxt}${pendTxt}`);
+      });
+      if (leaveList.length > 8) {
+        extraLines.push(`• _... và ${leaveList.length - 8} người nghỉ khác._`);
+      }
+    }
+    if (pendingLeaveCount > 0 && leaveList.every((l) => l.statusLabel !== "Chờ duyệt")) {
+      extraLines.push(`• _Có ${pendingLeaveCount} đơn xin nghỉ đang chờ duyệt._`);
     }
   }
-  if (pendingLeaveCount > 0 && leaveList.every((l) => l.statusLabel !== "Chờ duyệt")) {
-    extraLines.push(`• _Có ${pendingLeaveCount} đơn xin nghỉ đang chờ duyệt._`);
-  }
+
+  const baseMarkdown = includeServices
+    ? bundle.preview.telegramMarkdown
+    : [
+        `📊 **BÁO CÁO GIAO BAN SỐ LIỆU SỬ DỤNG AI**`,
+        `📅 Ngày báo cáo: **${bundle.dateVN}** (${bundle.weekday})`,
+        `👤 Đồng bộ từ: ${bundle.syncOriginLabel}`,
+      ].join("\n");
+
+  const finalMarkdown =
+    extraLines.length > 0
+      ? `${baseMarkdown}\n━━━━━━━━━━━━━━━━━━━━━━\n${extraLines.join("\n")}`
+      : baseMarkdown;
+
+  const summaryParts: string[] = [];
+  if (includeServices) summaryParts.push(bundle.preview.inAppSummary);
+  if (includeTasks) summaryParts.push(`Công việc mở: ${openTasks.length} (${overdueCount} quá hạn).`);
+  if (includeLeaves) summaryParts.push(`Người nghỉ ${opsDateVN}: ${leaveList.length}.`);
 
   return {
     ...bundle.preview,
-    title: `Tóm tắt số liệu ${bundle.dateVN}, công việc & người nghỉ (${opsDateVN})`,
-    telegramMarkdown: `${bundle.preview.telegramMarkdown}\n${extraLines.join("\n")}`,
-    inAppSummary: `${bundle.preview.inAppSummary} Công việc mở: ${openTasks.length} (${overdueCount} quá hạn). Người nghỉ ${opsDateVN}: ${leaveList.length}.`,
+    ruleId: params.ruleId || bundle.preview.ruleId,
+    ruleName: params.ruleName || bundle.preview.ruleName,
+    generatedAtVN: vnNow.dateTimeVN,
+    title: params.scheduleTimeHHmm
+      ? `Số liệu KT ${bundle.dateVN} (${params.scheduleTimeHHmm}) · Tương đương /tomtat`
+      : `Tóm tắt số liệu ${bundle.dateVN}, công việc & người nghỉ (${opsDateVN})`,
+    telegramMarkdown: finalMarkdown,
+    inAppSummary: summaryParts.join(" ") || bundle.preview.inAppSummary,
     stats: [
       ...bundle.preview.stats.slice(0, 2),
       {

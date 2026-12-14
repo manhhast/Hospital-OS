@@ -7,6 +7,7 @@ import { ThinkingLevel } from "@google/genai";
 import {
   BUILTIN_SOP_KB,
   askHospitalAssistant,
+  generateDetailedMeetingMinutes,
   generateGeminiResponse,
   generateLiveMorningBriefing,
   getGeminiClient,
@@ -533,6 +534,40 @@ app.post("/api/ai/morning-briefing", requireAppAuth, async (req, res) => {
   } catch (error: any) {
     console.error("Error in /api/ai/morning-briefing:", error);
     res.status(500).json({ success: false, error: sanitizePublicServerError(error, "Internal AI Error") });
+  }
+});
+
+// ==========================================
+// AI DETAILED MEETING MINUTES SYNTHESIS
+// ==========================================
+app.post("/api/ai/meeting-detailed-minutes", requireAppAuth, async (req, res) => {
+  try {
+    const { meeting, clientStats } = req.body || {};
+    if (!meeting || !meeting.title) {
+      return res.status(400).json({
+        success: false,
+        error: "Thiếu thông tin cuộc họp để tạo biên bản chi tiết.",
+      });
+    }
+
+    const result = await generateDetailedMeetingMinutes({
+      meeting,
+      clientStats: clientStats || null,
+    });
+
+    return res.json({
+      success: true,
+      source: result.modelUsed,
+      data: result.report,
+    });
+  } catch (error: any) {
+    console.error("Error in /api/ai/meeting-detailed-minutes:", error);
+    const msg = sanitizePublicServerError(error, "Không thể tạo biên bản chi tiết cuộc họp bằng AI.");
+    const status = msg.includes("429") ? 429 : msg.includes("GEMINI_API_KEY") ? 503 : 500;
+    return res.status(status).json({
+      success: false,
+      error: msg,
+    });
   }
 });
 

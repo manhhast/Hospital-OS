@@ -120,9 +120,17 @@ function mergeWithDefaults(input?: ScheduledAlertRuleConfig[]): ScheduledAlertRu
   return DEFAULT_SCHEDULED_ALERT_RULES.map((def) => {
     const matched = list.find((r) => r.id === def.id);
     if (!matched) return { ...def, contentFilters: { ...def.contentFilters } };
+    const matchedName = String(matched.name || '').trim();
+    const isLegacyDefaultName =
+      (def.id === 'noon_services_1245' &&
+        matchedName === 'Báo cáo Dịch vụ Kỹ thuật Đợt 1 (11:30)') ||
+      (def.id === 'noon_services_1302' &&
+        matchedName === 'Báo cáo Dịch vụ Kỹ thuật Đợt 2 (13:02)');
     return {
       ...def,
       ...matched,
+      name: matchedName && !isLegacyDefaultName ? matchedName : def.name,
+      description: def.description,
       frequency: matched.frequency || def.frequency || 'daily',
       weekdays: Array.isArray(matched.weekdays) && matched.weekdays.length > 0 ? matched.weekdays : def.weekdays,
       timezone: matched.timezone || def.timezone || DEFAULT_TIMEZONE,
@@ -888,34 +896,58 @@ export const ScheduledAlertsPanel: React.FC<ScheduledAlertsPanelProps> = ({
                       </>
                     )}
                     {(rule.id === 'noon_services_1245' || rule.id === 'noon_services_1302') && (
-                      <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={filters.includeServices !== false}
-                          onChange={(e) => updateRuleFilters(rule.id, { includeServices: e.target.checked })}
-                          className="rounded border-[#DFE7F0] text-[#1976D2]"
-                        />
-                        <span>Số liệu Dịch vụ Kỹ thuật</span>
-                      </label>
+                      <>
+                        <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={filters.includeServices !== false}
+                            onChange={(e) => updateRuleFilters(rule.id, { includeServices: e.target.checked })}
+                            className="rounded border-[#DFE7F0] text-[#1976D2]"
+                          />
+                          <span>Số liệu Dịch vụ Kỹ thuật</span>
+                        </label>
+                        <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={filters.includeTasks !== false}
+                            onChange={(e) => updateRuleFilters(rule.id, { includeTasks: e.target.checked })}
+                            className="rounded border-[#DFE7F0] text-[#1976D2]"
+                          />
+                          <span>Công việc mở</span>
+                        </label>
+                        <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={filters.includeLeaves !== false}
+                            onChange={(e) => updateRuleFilters(rule.id, { includeLeaves: e.target.checked })}
+                            className="rounded border-[#DFE7F0] text-[#1976D2]"
+                          />
+                          <span>Người nghỉ hôm nay</span>
+                        </label>
+                      </>
                     )}
-                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={filters.includeEquipment !== false}
-                        onChange={(e) => updateRuleFilters(rule.id, { includeEquipment: e.target.checked })}
-                        className="rounded border-[#DFE7F0] text-[#1976D2]"
-                      />
-                      <span>Thiết bị &amp; Sửa chữa</span>
-                    </label>
-                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={filters.includeOperationalAlerts !== false}
-                        onChange={(e) => updateRuleFilters(rule.id, { includeOperationalAlerts: e.target.checked })}
-                        className="rounded border-[#DFE7F0] text-[#1976D2]"
-                      />
-                      <span>Cảnh báo vận hành</span>
-                    </label>
+                    {(rule.id === 'morning_0700' || rule.id === 'evening_1700') && (
+                      <>
+                        <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={filters.includeEquipment !== false}
+                            onChange={(e) => updateRuleFilters(rule.id, { includeEquipment: e.target.checked })}
+                            className="rounded border-[#DFE7F0] text-[#1976D2]"
+                          />
+                          <span>Thiết bị &amp; Sửa chữa</span>
+                        </label>
+                        <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={filters.includeOperationalAlerts !== false}
+                            onChange={(e) => updateRuleFilters(rule.id, { includeOperationalAlerts: e.target.checked })}
+                            className="rounded border-[#DFE7F0] text-[#1976D2]"
+                          />
+                          <span>Cảnh báo vận hành</span>
+                        </label>
+                      </>
+                    )}
                   </div>
 
                   {/* Warning threshold & forecast days */}

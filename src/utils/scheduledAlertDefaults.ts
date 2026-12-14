@@ -30,9 +30,9 @@ export const DEFAULT_SCHEDULED_ALERT_RULES: ScheduledAlertRuleConfig[] = [
   },
   {
     id: 'noon_services_1245',
-    name: 'Báo cáo Dịch vụ Kỹ thuật Đợt 1 (11:30)',
+    name: 'Báo cáo Số liệu Dịch vụ Kỹ thuật Đợt 1 (11:30)',
     description:
-      'Tổng hợp số liệu dịch vụ kỹ thuật trong ngày theo nhóm/phòng/trạng thái (hoàn thành, đang thực hiện, chờ xử lý, sự cố kỹ thuật) và lưu mốc đối chiếu.',
+      'Tổng hợp báo cáo số liệu dịch vụ kỹ thuật chi tiết theo từng nhóm & từng kỹ thuật (BHYT, Nhân dân, so sánh kỳ trước), công việc mở và danh sách nhân sự nghỉ — tương đương lệnh /tomtat.',
     enabled: true,
     timeHHmm: '11:30',
     channel: 'telegram_and_inapp',
@@ -41,15 +41,15 @@ export const DEFAULT_SCHEDULED_ALERT_RULES: ScheduledAlertRuleConfig[] = [
     timezone: DEFAULT_TIMEZONE,
     contentFilters: {
       includeServices: true,
-      includeEquipment: true,
-      includeOperationalAlerts: true
+      includeTasks: true,
+      includeLeaves: true
     }
   },
   {
     id: 'noon_services_1302',
-    name: 'Báo cáo Dịch vụ Kỹ thuật Đợt 2 (13:02)',
+    name: 'Báo cáo Số liệu Dịch vụ Kỹ thuật Đợt 2 (13:02)',
     description:
-      'Truy xuất dữ liệu mới nhất lúc 13:02, đối chiếu biến động so với bản tin 11:30 (ca mới phát sinh, ca hoàn thành thêm, tồn đọng & sự cố kỹ thuật).',
+      'Cập nhật báo cáo số liệu dịch vụ kỹ thuật chi tiết theo từng nhóm & từng kỹ thuật (BHYT, Nhân dân, so sánh kỳ trước), công việc mở và danh sách nhân sự nghỉ lúc 13:02 — tương đương lệnh /tomtat.',
     enabled: true,
     timeHHmm: '13:02',
     channel: 'telegram_and_inapp',
@@ -58,8 +58,8 @@ export const DEFAULT_SCHEDULED_ALERT_RULES: ScheduledAlertRuleConfig[] = [
     timezone: DEFAULT_TIMEZONE,
     contentFilters: {
       includeServices: true,
-      includeEquipment: true,
-      includeOperationalAlerts: true
+      includeTasks: true,
+      includeLeaves: true
     }
   },
   {
