@@ -3197,21 +3197,6 @@ export function validatePreferenceValue(
     return { valid: false, error: "Giá trị giao diện (theme_mode) không hợp lệ." };
   }
 
-  if (prefKey === "auto_lock_idle") {
-    if (!rawValue || typeof rawValue !== "object" || Array.isArray(rawValue)) {
-      return { valid: false, error: "Cấu hình tự động khóa màn hình không hợp lệ." };
-    }
-    const obj = rawValue as Record<string, unknown>;
-    if (typeof obj.enabled !== "boolean") {
-      return { valid: false, error: "Trạng thái bật/tắt tự động khóa phải hợp lệ." };
-    }
-    const minutes = Number(obj.minutes);
-    if (minutes !== 5 && minutes !== 10) {
-      return { valid: false, error: "Thời gian tự động khóa chỉ hỗ trợ 5 phút hoặc 10 phút." };
-    }
-    return { valid: true, value: { enabled: obj.enabled, minutes } };
-  }
-
   if (prefKey === "known_report_years") {
     if (!Array.isArray(rawValue)) {
       return { valid: false, error: "Danh sách năm báo cáo không hợp lệ." };
@@ -5698,7 +5683,6 @@ export function registerPostgresSyncRoutes(app: Express): void {
     "recent_searches",
     "theme_mode",
     "known_report_years",
-    "auto_lock_idle",
   ]);
   const GLOBAL_PREF_KEYS = new Set<string>(["known_report_years"]);
 

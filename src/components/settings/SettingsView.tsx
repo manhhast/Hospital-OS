@@ -35,18 +35,12 @@ import {
   MAX_REPORT_YEAR,
   MIN_REPORT_YEAR
 } from '../../services/reportArchiveService';
-import {
-  DEFAULT_AUTO_LOCK_IDLE_SETTING,
-  type AutoLockIdleSetting
-} from '../../utils/screenLockSync';
 
 interface SettingsViewProps {
   onShowToast: (title: string, message: string, type: 'success' | 'error' | 'warning' | 'info') => void;
   onConfirmAction: (title: string, message: string, onConfirm: () => void, isDanger?: boolean) => void;
   themeMode?: 'light' | 'dark' | 'system';
   onChangeThemeMode?: (mode: 'light' | 'dark' | 'system') => void;
-  autoLockIdleSetting?: AutoLockIdleSetting;
-  onChangeAutoLockIdleSetting?: (next: AutoLockIdleSetting) => void;
   onNavigateConfigTab?: (tab: 'telegram') => void;
 }
 
@@ -55,8 +49,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onConfirmAction,
   themeMode = 'system',
   onChangeThemeMode,
-  autoLockIdleSetting = DEFAULT_AUTO_LOCK_IDLE_SETTING,
-  onChangeAutoLockIdleSetting,
   onNavigateConfigTab
 }) => {
   const [settings, setSettings] = useState<AppSettings>(() => {
@@ -495,94 +487,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <p className="text-[11px] text-[#718096] dark:text-slate-400 mt-0.5">Tự động đồng bộ với chế độ Sáng/Tối của hệ điều hành thiết bị</p>
               </div>
             </button>
-          </div>
-        </div>
-
-        {/* SCREEN AUTO-LOCK IDLE SETTING CARD */}
-        <div className="bg-white dark:bg-slate-900 rounded-xl p-5 border border-[#DFE7F0] dark:border-slate-800 shadow-xs space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#DFE7F0] dark:border-slate-800 pb-3">
-            <h3 className="text-sm font-bold text-[#263445] dark:text-slate-100 flex items-center">
-              <Lock className="w-4 h-4 text-amber-600 dark:text-amber-400 mr-2 shrink-0" />
-              Bảo Mật &amp; Tự Động Khóa Màn Hình
-            </h3>
-            <span
-              className={`text-[11px] font-bold px-2.5 py-0.5 rounded-md border tabular-nums ${
-                autoLockIdleSetting.enabled
-                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-800'
-                  : 'bg-slate-100 text-slate-600 border-slate-200 dark:bg-slate-800 dark:text-slate-400 dark:border-slate-700'
-              }`}
-            >
-              {autoLockIdleSetting.enabled
-                ? `Đang bật · Khóa sau ${autoLockIdleSetting.minutes} phút`
-                : 'Đang tắt'}
-            </span>
-          </div>
-
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div className="space-y-1">
-              <div className="text-xs font-bold text-[#263445] dark:text-slate-200">
-                Tự động khóa khi không sử dụng
-              </div>
-              <p className="text-xs text-[#718096] dark:text-slate-400 leading-relaxed">
-                Khi không có thao tác chuột, bàn phím hoặc cảm ứng trong khoảng thời gian đã chọn, hệ thống sẽ tự động khóa phiên làm việc và yêu cầu nhập lại mật khẩu.
-              </p>
-            </div>
-
-            <button
-              type="button"
-              role="switch"
-              aria-checked={autoLockIdleSetting.enabled}
-              aria-label="Bật hoặc tắt tự động khóa màn hình khi không sử dụng"
-              onClick={() =>
-                onChangeAutoLockIdleSetting?.({
-                  ...autoLockIdleSetting,
-                  enabled: !autoLockIdleSetting.enabled
-                })
-              }
-              className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition-colors cursor-pointer ${
-                autoLockIdleSetting.enabled
-                  ? 'bg-[#1976D2] border-[#1976D2]'
-                  : 'bg-slate-200 dark:bg-slate-700 border-slate-300 dark:border-slate-600'
-              }`}
-            >
-              <span
-                className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-xs transition-transform ${
-                  autoLockIdleSetting.enabled ? 'translate-x-6' : 'translate-x-1'
-                }`}
-              />
-            </button>
-          </div>
-
-          <div className="pt-1 flex flex-wrap items-center gap-2.5">
-            <span className="text-xs font-semibold text-[#718096] dark:text-slate-400">
-              Thời gian chờ không thao tác:
-            </span>
-            <div className="inline-flex items-center gap-2">
-              {([5, 10] as const).map((mins) => {
-                const isSelected = autoLockIdleSetting.minutes === mins;
-                return (
-                  <button
-                    key={mins}
-                    type="button"
-                    onClick={() =>
-                      onChangeAutoLockIdleSetting?.({
-                        ...autoLockIdleSetting,
-                        minutes: mins
-                      })
-                    }
-                    className={`px-3.5 py-1.5 rounded-lg text-xs font-bold border transition-colors cursor-pointer tabular-nums ${
-                      isSelected
-                        ? autoLockIdleSetting.enabled
-                          ? 'bg-[#1976D2] text-white border-[#1976D2] shadow-2xs'
-                          : 'bg-[#EAF4FF] text-[#155A9C] border-[#1976D2]/40 dark:bg-blue-950/50 dark:text-blue-300 dark:border-blue-800'
-                        : 'bg-[#F4F7FB] text-[#263445] border-[#DFE7F0] hover:border-[#1976D2]/50 dark:bg-slate-800/60 dark:text-slate-300 dark:border-slate-700'
-                    }`}
-                  >
-                    Sau {mins} phút
-                  </button>
-                );
-              })}
-            </div>
           </div>
         </div>
 

@@ -12,21 +12,14 @@ import {
   clearPersistedScreenLock,
   clearTabSessionUnlocked,
   computeProgressiveUnlockCooldown,
-  computeRemainingIdleMs,
   hasTabSessionUnlocked,
   markTabSessionUnlocked,
-  normalizeAutoLockIdleSetting,
-  readLocalAutoLockIdleSetting,
   readLocalUnlockGuard,
   readPendingActiveModule,
   readPersistedScreenLock,
-  readSharedLastActivityAtMs,
-  resolveEffectiveAutoLockIdleSetting,
   savePendingActiveModule,
-  writeLocalAutoLockIdleSetting,
   writeLocalUnlockGuard,
   writePersistedScreenLock,
-  writeSharedLastActivityAtMs,
   type StorageLike,
 } from '../src/utils/screenLockSync';
 import {
@@ -35,7 +28,6 @@ import {
   getActiveSessionLock,
   pruneSessionLockState,
   resolveSessionSid,
-  validatePreferenceValue,
   type SessionLockState,
 } from '../server/postgresSync';
 
@@ -357,95 +349,5 @@ describe('Active Module Preservation & Cross-Tab Auth Event Payloads', () => {
     // Khi bấm khóa nhanh hoặc đăng xuất -> xóa dấu xác thực tab
     clearTabSessionUnlocked(newTabSession);
     assert.equal(hasTabSessionUnlocked('sid-1', 'USR-1', newTabSession), false);
-  });
-});
-
-describe('Idle Auto-Lock Setting (5 / 10 Minutes) & Server Preference Validation', () => {
-  it('lưu, chuẩn hóa và đồng bộ cài đặt bật/tắt tự động khóa 5 phút hoặc 10 phút theo từng tài khoản', () => {
-    const local = createMemoryStorage();
-
-    // Mặc định tắt, 5 phút
-    assert.deepEqual(readLocalAutoLockIdleSetting('USR-1', local), {
-      enabled: false,
-      minutes: 5,
-    });
-
-    // Lưu bật 10 phút cho USR-1 và tắt 5 phút cho USR-2
-    writeLocalAutoLockIdleSetting({ enabled: true, minutes: 10 }, 'USR-1', local);
-    writeLocalAutoLockIdleSetting({ enabled: false, minutes: 5 }, 'USR-2', local);
-
-    assert.deepEqual(readLocalAutoLockIdleSetting('USR-1', local), {
-      enabled: true,
-      minutes: 10,
-    });
-    assert.deepEqual(readLocalAutoLockIdleSetting('USR-2', local), {
-      enabled: false,
-      minutes: 5,
-    });
-
-    // Chuẩn hóa giá trị ngoài phạm vi về 5 phút
-    assert.deepEqual(normalizeAutoLockIdleSetting({ enabled: true, minutes: 99 }), {
-      enabled: true,
-      minutes: 5,
-    });
-
-    // Ưu tiên preference từ server nếu hợp lệ, fallback local nếu chưa có
-    assert.deepEqual(
-      resolveEffectiveAutoLockIdleSetting({ enabled: true, minutes: 5 }, 'USR-1', local),
-      { enabled: true, minutes: 5 }
-    );
-    assert.deepEqual(
-      resolveEffectiveAutoLockIdleSetting(undefined, 'USR-1', local),
-      { enabled: true, minutes: 10 }
-    );
-  });
-
-  it('tính toán chính xác thời gian đếm ngược không thao tác 5 phút / 10 phút và ghi nhận hoạt động dùng chung', () => {
-    const local = createMemoryStorage();
-    const baseMs = 1797000000000;
-
-    // Khi tắt -> không bao giờ hết hạn
-    assert.equal(
-      computeRemainingIdleMs(baseMs, { enabled: false, minutes: 5 }, baseMs + 999_999),
-      Number.POSITIVE_INFINITY
-    );
-
-    // Khi bật 5 phút (300_000 ms)
-    assert.equal(
-      computeRemainingIdleMs(baseMs, { enabled: true, minutes: 5 }, baseMs + 299_000),
-      1_000
-    );
-    assert.equal(
-      computeRemainingIdleMs(baseMs, { enabled: true, minutes: 5 }, baseMs + 300_000),
-      0
-    );
-
-    // Khi bật 10 phút (600_000 ms)
-    assert.equal(
-      computeRemainingIdleMs(baseMs, { enabled: true, minutes: 10 }, baseMs + 300_000),
-      300_000
-    );
-    assert.equal(
-      computeRemainingIdleMs(baseMs, { enabled: true, minutes: 10 }, baseMs + 600_000),
-      0
-    );
-
-    writeSharedLastActivityAtMs(baseMs + 45_000, local);
-    assert.equal(readSharedLastActivityAtMs(local), baseMs + 45_000);
-  });
-
-  it('validatePreferenceValue kiểm tra chặt chẽ cấu hình auto_lock_idle trên server', () => {
-    assert.deepEqual(validatePreferenceValue('auto_lock_idle', { enabled: true, minutes: 5 }), {
-      valid: true,
-      value: { enabled: true, minutes: 5 },
-    });
-    assert.deepEqual(validatePreferenceValue('auto_lock_idle', { enabled: false, minutes: 10 }), {
-      valid: true,
-      value: { enabled: false, minutes: 10 },
-    });
-
-    assert.equal(validatePreferenceValue('auto_lock_idle', { enabled: true, minutes: 15 }).valid, false);
-    assert.equal(validatePreferenceValue('auto_lock_idle', { enabled: 'yes', minutes: 5 }).valid, false);
-    assert.equal(validatePreferenceValue('auto_lock_idle', null).valid, false);
   });
 });

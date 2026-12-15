@@ -3,22 +3,9 @@ export const AUTH_EVENT_STORAGE_KEY = 'cls_workhub_auth_event_v1';
 export const LOCAL_UNLOCK_GUARD_KEY = 'cls_workhub_local_unlock_guard_v1';
 export const ACTIVE_MODULE_SESSION_KEY = 'cls_workhub_active_module_v1';
 export const TAB_UNLOCK_SESSION_KEY = 'cls_workhub_tab_unlocked_v1';
-export const AUTO_LOCK_IDLE_STORAGE_KEY = 'cls_workhub_auto_lock_idle_v1';
-export const LAST_ACTIVITY_STORAGE_KEY = 'cls_workhub_last_activity_ms_v1';
 export const AUTH_BROADCAST_CHANNEL = 'cls_workhub_auth_sync_v1';
 
 export type ScreenLockMode = 'server' | 'local';
-export type AutoLockIdleMinutes = 5 | 10;
-
-export interface AutoLockIdleSetting {
-  enabled: boolean;
-  minutes: AutoLockIdleMinutes;
-}
-
-export const DEFAULT_AUTO_LOCK_IDLE_SETTING: AutoLockIdleSetting = {
-  enabled: false,
-  minutes: 5
-};
 
 export interface PersistedScreenLockRecord {
   version: 1;
@@ -507,126 +494,6 @@ export function clearTabSessionUnlocked(
   if (!storage) return;
   try {
     storage.removeItem(TAB_UNLOCK_SESSION_KEY);
-  } catch {
-    // ignore storage access errors
-  }
-}
-
-export function normalizeAutoLockIdleSetting(raw: unknown): AutoLockIdleSetting {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    return { ...DEFAULT_AUTO_LOCK_IDLE_SETTING };
-  }
-  const obj = raw as Record<string, unknown>;
-  const enabled = obj.enabled === true;
-  const minutes: AutoLockIdleMinutes = Number(obj.minutes) === 10 ? 10 : 5;
-  return { enabled, minutes };
-}
-
-export function readLocalAutoLockIdleSetting(
-  userId?: string | null,
-  storage: StorageLike | null = getDefaultLocalStorage()
-): AutoLockIdleSetting {
-  if (!storage) return { ...DEFAULT_AUTO_LOCK_IDLE_SETTING };
-  try {
-    const raw = storage.getItem(AUTO_LOCK_IDLE_STORAGE_KEY);
-    if (!raw) return { ...DEFAULT_AUTO_LOCK_IDLE_SETTING };
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return { ...DEFAULT_AUTO_LOCK_IDLE_SETTING };
-    }
-    const bucketKey = (userId || '').trim() || '__default__';
-    if (parsed[bucketKey] && typeof parsed[bucketKey] === 'object') {
-      return normalizeAutoLockIdleSetting(parsed[bucketKey]);
-    }
-    if ('enabled' in parsed || 'minutes' in parsed) {
-      return normalizeAutoLockIdleSetting(parsed);
-    }
-    if (parsed.__default__ && typeof parsed.__default__ === 'object') {
-      return normalizeAutoLockIdleSetting(parsed.__default__);
-    }
-    return { ...DEFAULT_AUTO_LOCK_IDLE_SETTING };
-  } catch {
-    return { ...DEFAULT_AUTO_LOCK_IDLE_SETTING };
-  }
-}
-
-export function writeLocalAutoLockIdleSetting(
-  setting: AutoLockIdleSetting,
-  userId?: string | null,
-  storage: StorageLike | null = getDefaultLocalStorage()
-): AutoLockIdleSetting {
-  const normalized = normalizeAutoLockIdleSetting(setting);
-  if (!storage) return normalized;
-  try {
-    const raw = storage.getItem(AUTO_LOCK_IDLE_STORAGE_KEY);
-    let map: Record<string, AutoLockIdleSetting> = {};
-    if (raw) {
-      const parsed = JSON.parse(raw) as Record<string, unknown>;
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        for (const [k, v] of Object.entries(parsed)) {
-          if (v && typeof v === 'object') {
-            map[k] = normalizeAutoLockIdleSetting(v);
-          }
-        }
-      }
-    }
-    const bucketKey = (userId || '').trim() || '__default__';
-    map[bucketKey] = normalized;
-    storage.setItem(AUTO_LOCK_IDLE_STORAGE_KEY, JSON.stringify(map));
-  } catch {
-    // ignore storage access errors
-  }
-  return normalized;
-}
-
-export function resolveEffectiveAutoLockIdleSetting(
-  serverPref: unknown,
-  userId?: string | null,
-  storage: StorageLike | null = getDefaultLocalStorage()
-): AutoLockIdleSetting {
-  if (serverPref && typeof serverPref === 'object' && !Array.isArray(serverPref)) {
-    const obj = serverPref as Record<string, unknown>;
-    if (typeof obj.enabled === 'boolean') {
-      return normalizeAutoLockIdleSetting(obj);
-    }
-  }
-  return readLocalAutoLockIdleSetting(userId, storage);
-}
-
-export function computeRemainingIdleMs(
-  lastActivityAtMs: number,
-  setting: AutoLockIdleSetting,
-  nowMs = Date.now()
-): number {
-  if (!setting.enabled) return Number.POSITIVE_INFINITY;
-  const timeoutMs = (setting.minutes === 10 ? 10 : 5) * 60_000;
-  const safeLast =
-    typeof lastActivityAtMs === 'number' && Number.isFinite(lastActivityAtMs) && lastActivityAtMs > 0
-      ? lastActivityAtMs
-      : nowMs;
-  return Math.max(0, safeLast + timeoutMs - nowMs);
-}
-
-export function readSharedLastActivityAtMs(
-  storage: StorageLike | null = getDefaultLocalStorage()
-): number {
-  if (!storage) return 0;
-  try {
-    const raw = storage.getItem(LAST_ACTIVITY_STORAGE_KEY);
-    const num = Number(raw || 0);
-    return Number.isFinite(num) && num > 0 ? num : 0;
-  } catch {
-    return 0;
-  }
-}
-
-export function writeSharedLastActivityAtMs(
-  timestampMs = Date.now(),
-  storage: StorageLike | null = getDefaultLocalStorage()
-): void {
-  if (!storage || !Number.isFinite(timestampMs) || timestampMs <= 0) return;
-  try {
-    storage.setItem(LAST_ACTIVITY_STORAGE_KEY, String(Math.floor(timestampMs)));
   } catch {
     // ignore storage access errors
   }
