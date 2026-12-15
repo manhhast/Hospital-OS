@@ -40,7 +40,12 @@ import {
 } from "./server/scheduledAlerts";
 import { registerAttendanceRoutes } from "./server/attendanceStore";
 import { registerWeeklyRosterRoutes } from "./server/weeklyRosterStore";
-import { registerLeaveSheetRoutes } from "./server/leaveSheetStore";
+import {
+  registerLeaveSheetRoutes,
+  startLeaveSheetAutoSyncEngine,
+  stopLeaveSheetAutoSyncEngine,
+  triggerLeaveSheetAutoSyncCatchUp,
+} from "./server/leaveSheetStore";
 
 function getRequestHostLabel(req: express.Request): string {
   const fwd = String(req.headers["x-forwarded-host"] || "").split(",")[0].trim();
@@ -104,6 +109,7 @@ app.get("/api/health", (req, res) => {
   if (nowMs - lastHealthWakeTickAt >= 15000) {
     lastHealthWakeTickAt = nowMs;
     triggerScheduledAlertsCatchUp();
+    triggerLeaveSheetAutoSyncCatchUp("health_ping");
   }
   res.json({
     status: "ok",
@@ -1153,6 +1159,7 @@ async function startServer() {
         // ignore startup Telegram autoload error
       } finally {
         startScheduledAlertsEngine();
+        startLeaveSheetAutoSyncEngine();
       }
     })();
   });
@@ -1163,6 +1170,7 @@ async function startServer() {
     shuttingDown = true;
     console.log(`[CLS WorkHub] Received ${signal}, closing Telegram polling & HTTP server...`);
     stopScheduledAlertsEngine();
+    stopLeaveSheetAutoSyncEngine();
     try {
       await telegramManager.shutdown();
     } catch {

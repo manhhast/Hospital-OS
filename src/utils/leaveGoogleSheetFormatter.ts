@@ -3,6 +3,46 @@ import type { LeaveRequest, StaffProfile } from '../types/hospital';
 import { formatUniqueUnitLabel } from './roomDisplay';
 import { getInactiveStaffMatchers } from './staffStatus';
 
+const DEFAULT_VN_TIMEZONE = 'Asia/Ho_Chi_Minh';
+
+function getTodayIsoInTimeZone(nowDate: Date, timeZone: string): {
+  todayIso: string;
+  year: number;
+  month: number;
+  day: number;
+} {
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).formatToParts(nowDate);
+    const y = Number(parts.find((p) => p.type === 'year')?.value);
+    const m = Number(parts.find((p) => p.type === 'month')?.value);
+    const d = Number(parts.find((p) => p.type === 'day')?.value);
+    if (Number.isInteger(y) && Number.isInteger(m) && Number.isInteger(d)) {
+      return {
+        todayIso: `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`,
+        year: y,
+        month: m,
+        day: d,
+      };
+    }
+  } catch {
+    // Fallback to local date if invalid timezone
+  }
+  const y = nowDate.getFullYear();
+  const m = nowDate.getMonth() + 1;
+  const d = nowDate.getDate();
+  return {
+    todayIso: `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`,
+    year: y,
+    month: m,
+    day: d,
+  };
+}
+
 export const REPORT_WORKBOOK_TITLE_PREFIX = 'Báo Cáo Giao Ban Khoa Cận Lâm Sàng Năm';
 export const DEFAULT_LEAVE_WORKBOOK_TITLE = 'Báo Cáo Giao Ban Khoa Cận Lâm Sàng Năm 2026';
 export const LEAVE_SCHEDULE_SPREADSHEET_TITLE = DEFAULT_LEAVE_WORKBOOK_TITLE;
@@ -445,6 +485,7 @@ export function buildLeaveScheduleWorkbookData(params: {
   attendanceLeaveRequests?: AttendanceLeaveRequest[];
   profiles: StaffProfile[];
   nowDate?: Date;
+  timeZone?: string;
 }): BuiltLeaveScheduleSheetWorkbook {
   const {
     year,
@@ -453,6 +494,7 @@ export function buildLeaveScheduleWorkbookData(params: {
     attendanceLeaveRequests = [],
     profiles,
     nowDate = new Date(),
+    timeZone = DEFAULT_VN_TIMEZONE,
   } = params;
 
   const inactiveMatchers = getInactiveStaffMatchers(profiles);
@@ -480,8 +522,9 @@ export function buildLeaveScheduleWorkbookData(params: {
     staffIndexes,
   });
 
-  const normalizedToday = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate());
-  const todayIso = toIsoDate(normalizedToday);
+  const vnToday = getTodayIsoInTimeZone(nowDate, timeZone);
+  const normalizedToday = new Date(vnToday.year, vnToday.month - 1, vnToday.day);
+  const todayIso = vnToday.todayIso;
 
   let latestRegisteredIso = '';
   for (const dayMap of perStaffDates.values()) {
@@ -579,6 +622,7 @@ export function buildLeaveScheduleWorkbookData(params: {
   );
 
   const syncedTimeLabel = nowDate.toLocaleString('vi-VN', {
+    timeZone,
     day: '2-digit',
     month: '2-digit',
     year: 'numeric',

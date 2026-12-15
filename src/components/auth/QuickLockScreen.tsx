@@ -11,19 +11,23 @@ import dashboardClsBanner from '../../assets/images/dashboard_cls_banner_1795182
 interface QuickLockScreenProps {
   user: User;
   lockedAt?: string;
+  initialLockoutUntilMs?: number;
   isDarkMode: boolean;
   onToggleTheme: () => void;
   onUnlockSuccess: (user: User) => void;
-  onSwitchAccount: () => void;
+  onSessionRevoked?: (message?: string) => void;
+  onSwitchAccount: () => Promise<void> | void;
   onShowToast: (title: string, message: string, type: 'success' | 'error' | 'warning' | 'info') => void;
 }
 
 export const QuickLockScreen: React.FC<QuickLockScreenProps> = ({
   user,
   lockedAt,
+  initialLockoutUntilMs = 0,
   isDarkMode,
   onToggleTheme,
   onUnlockSuccess,
+  onSessionRevoked,
   onSwitchAccount,
   onShowToast
 }) => {
@@ -31,17 +35,55 @@ export const QuickLockScreen: React.FC<QuickLockScreenProps> = ({
   const [showPassword, setShowPassword] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [loading, setLoading] = useState(false);
+  const [switchingAccount, setSwitchingAccount] = useState(false);
+  const [lockoutUntilMs, setLockoutUntilMs] = useState<number>(initialLockoutUntilMs);
+  const [cooldownSeconds, setCooldownSeconds] = useState<number>(() =>
+    initialLockoutUntilMs > Date.now()
+      ? Math.max(1, Math.ceil((initialLockoutUntilMs - Date.now()) / 1000))
+      : 0
+  );
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    const timer = window.setTimeout(() => {
-      inputRef.current?.focus();
-    }, 60);
-    return () => window.clearTimeout(timer);
-  }, []);
+    if (initialLockoutUntilMs > lockoutUntilMs) {
+      setLockoutUntilMs(initialLockoutUntilMs);
+    }
+  }, [initialLockoutUntilMs, lockoutUntilMs]);
+
+  useEffect(() => {
+    const updateRemaining = () => {
+      if (!lockoutUntilMs || lockoutUntilMs <= Date.now()) {
+        setCooldownSeconds(0);
+        return false;
+      }
+      setCooldownSeconds(Math.max(1, Math.ceil((lockoutUntilMs - Date.now()) / 1000)));
+      return true;
+    };
+
+    if (!updateRemaining()) {
+      const timer = window.setTimeout(() => {
+        inputRef.current?.focus();
+      }, 60);
+      return () => window.clearTimeout(timer);
+    }
+
+    const intervalId = window.setInterval(() => {
+      if (!updateRemaining()) {
+        window.clearInterval(intervalId);
+        setErrorMsg('');
+        window.setTimeout(() => {
+          inputRef.current?.focus();
+        }, 60);
+      }
+    }, 1000);
+
+    return () => window.clearInterval(intervalId);
+  }, [lockoutUntilMs]);
 
   const handleUnlock = (e: React.FormEvent) => {
     e.preventDefault();
+    if (loading || switchingAccount || cooldownSeconds > 0) return;
+
     if (!password) {
       setErrorMsg('Vui lòng nhập mật khẩu để mở khóa.');
       inputRef.current?.focus();
@@ -53,8 +95,8 @@ export const QuickLockScreen: React.FC<QuickLockScreenProps> = ({
     void (async () => {
       try {
         const res = postgresSyncService.isActiveBackend()
-          ? await postgresSyncService.login(user.id, password)
-          : storageService.loginById(user.id, password);
+          ? await postgresSyncService.unlockScreen(password)
+          : storageService.unlockLocalById(user.id, password);
 
         if (res.success && res.user) {
           onShowToast(
@@ -63,18 +105,49 @@ export const QuickLockScreen: React.FC<QuickLockScreenProps> = ({
             'success'
           );
           onUnlockSuccess(res.user);
-        } else {
-          const msg = res.message || 'Mật khẩu không chính xác.';
-          setErrorMsg(msg);
-          setPassword('');
-          onShowToast('Mở khóa thất bại', msg, 'error');
-          inputRef.current?.focus();
+          return;
         }
+
+        setPassword('');
+
+        if (res.sessionRevoked) {
+          onShowToast(
+            'Phiên làm việc đã kết thúc',
+            res.message || 'Vui lòng đăng nhập lại từ đầu.',
+            'warning'
+          );
+          onSessionRevoked?.(res.message);
+          return;
+        }
+
+        if (res.lockoutUntilMs && res.lockoutUntilMs > Date.now()) {
+          setLockoutUntilMs(res.lockoutUntilMs);
+          setCooldownSeconds(
+            Math.max(1, Math.ceil((res.lockoutUntilMs - Date.now()) / 1000))
+          );
+        }
+
+        const msg = res.message || 'Mật khẩu không chính xác.';
+        setErrorMsg(msg);
+        onShowToast('Mở khóa thất bại', msg, 'error');
+        window.setTimeout(() => {
+          inputRef.current?.focus();
+        }, 40);
       } finally {
         setLoading(false);
       }
     })();
   };
+
+  const handleSwitchClick = () => {
+    if (switchingAccount || loading) return;
+    setSwitchingAccount(true);
+    void Promise.resolve(onSwitchAccount()).finally(() => {
+      setSwitchingAccount(false);
+    });
+  };
+
+  const isLockedOut = cooldownSeconds > 0;
 
   return (
     <div className="relative min-h-dvh w-full flex flex-col justify-between bg-slate-950 text-slate-100 overflow-hidden pt-safe pb-safe">
@@ -166,37 +239,48 @@ export const QuickLockScreen: React.FC<QuickLockScreenProps> = ({
                 <input
                   ref={inputRef}
                   type={showPassword ? 'text' : 'password'}
+                  autoComplete="current-password"
+                  disabled={isLockedOut || loading || switchingAccount}
                   value={password}
                   onChange={(e) => {
                     setPassword(e.target.value);
                     if (errorMsg) setErrorMsg('');
                   }}
-                  placeholder="Nhập mật khẩu để tiếp tục"
-                  className="w-full h-10 pl-9 pr-10 text-sm bg-white dark:bg-slate-800/80 border border-[#DFE7F0] dark:border-slate-700 rounded-lg text-[#263445] dark:text-slate-100 placeholder-[#718096] focus:outline-hidden focus:ring-2 focus:ring-[#1976D2]/20 focus:border-[#1976D2] font-mono transition-colors"
+                  placeholder={isLockedOut ? `Tạm khóa (${cooldownSeconds}s)...` : 'Nhập mật khẩu để tiếp tục'}
+                  className="w-full h-10 pl-9 pr-10 text-sm bg-white dark:bg-slate-800/80 border border-[#DFE7F0] dark:border-slate-700 rounded-lg text-[#263445] dark:text-slate-100 placeholder-[#718096] focus:outline-hidden focus:ring-2 focus:ring-[#1976D2]/20 focus:border-[#1976D2] font-mono transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
                 />
                 <button
                   type="button"
+                  disabled={isLockedOut || loading || switchingAccount}
                   onClick={() => setShowPassword(!showPassword)}
-                  className="absolute right-3 top-1/2 -translate-y-1/2 p-1 text-[#718096] hover:text-[#263445] dark:hover:text-slate-200 cursor-pointer"
+                  className="absolute right-3 top-1/2 -translate-y-1/2 p-1 text-[#718096] hover:text-[#263445] dark:hover:text-slate-200 cursor-pointer disabled:opacity-40"
                   title={showPassword ? 'Ẩn mật khẩu' : 'Hiện mật khẩu'}
                 >
                   {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                 </button>
               </div>
-              {errorMsg && (
-                <p className="text-xs font-medium text-rose-600 dark:text-rose-400 pt-0.5">
-                  {errorMsg}
+              {isLockedOut ? (
+                <p className="text-xs font-medium text-amber-700 dark:text-amber-400 pt-0.5 tabular-nums">
+                  Nhập sai nhiều lần. Vui lòng thử lại sau {cooldownSeconds} giây.
                 </p>
+              ) : (
+                errorMsg && (
+                  <p className="text-xs font-medium text-rose-600 dark:text-rose-400 pt-0.5">
+                    {errorMsg}
+                  </p>
+                )
               )}
             </div>
 
             <button
               type="submit"
-              disabled={loading}
-              className="w-full h-10 px-4 bg-[#1976D2] hover:bg-[#155A9C] text-white text-sm font-semibold rounded-lg transition-colors flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+              disabled={loading || switchingAccount || isLockedOut}
+              className="w-full h-10 px-4 bg-[#1976D2] hover:bg-[#155A9C] text-white text-sm font-semibold rounded-lg transition-colors flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
             >
               {loading ? (
                 <RefreshCw className="w-4 h-4 animate-spin" />
+              ) : isLockedOut ? (
+                <span className="tabular-nums">Vui lòng chờ {cooldownSeconds}s</span>
               ) : (
                 <>
                   <Unlock className="w-4 h-4" />
@@ -209,11 +293,12 @@ export const QuickLockScreen: React.FC<QuickLockScreenProps> = ({
           <div className="pt-3 border-t border-[#DFE7F0] dark:border-slate-800 flex items-center justify-center">
             <button
               type="button"
-              onClick={onSwitchAccount}
-              className="inline-flex items-center gap-1.5 text-xs font-medium text-[#718096] hover:text-rose-600 dark:text-slate-400 dark:hover:text-rose-400 transition-colors cursor-pointer"
+              disabled={loading || switchingAccount}
+              onClick={handleSwitchClick}
+              className="inline-flex items-center gap-1.5 text-xs font-medium text-[#718096] hover:text-rose-600 dark:text-slate-400 dark:hover:text-rose-400 transition-colors cursor-pointer disabled:opacity-50"
             >
               <LogOut className="w-3.5 h-3.5" />
-              <span>Đăng nhập tài khoản khác</span>
+              <span>{switchingAccount ? 'Đang đăng xuất...' : 'Đăng nhập tài khoản khác'}</span>
             </button>
           </div>
         </div>

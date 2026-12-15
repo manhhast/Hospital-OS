@@ -76,11 +76,27 @@ export interface PgSessionPayload {
   exp: number;
   iat?: number;
   jti?: string;
+  sid?: string;
 }
 
 export interface SessionRevocationState {
   revokedJtis: Record<string, number>;
   userMinIatMs: Record<string, number>;
+}
+
+export interface SessionLockEntry {
+  sid: string;
+  userId: string;
+  locked: boolean;
+  lockedAtMs: number;
+  updatedAtMs: number;
+  expMs: number;
+  failedUnlockAttempts: number;
+  lockoutUntilMs: number;
+}
+
+export interface SessionLockState {
+  locks: Record<string, SessionLockEntry>;
 }
 
 interface AuthedRequest extends Request {
@@ -123,7 +139,9 @@ interface PostgresLiveChangeEvent {
     | "telegram_takeover"
     | "entities"
     | "preferences"
-    | "reminders";
+    | "reminders"
+    | "session_lock"
+    | "session_unlock";
   key: string;
   updatedAtMs: number;
   actorId: string;
@@ -994,6 +1012,269 @@ async function recordRevokedTokenInDb(pool: Pool, tokenKey: string, expMs: numbe
   });
 }
 
+const SESSION_LOCK_META_KEY = "session_lock_state_v1";
+
+export function resolveSessionSid(
+  session: Pick<PgSessionPayload, "sid" | "jti">,
+  rawToken = ""
+): string {
+  if (typeof session.sid === "string" && session.sid.trim()) {
+    return session.sid.trim();
+  }
+  if (typeof session.jti === "string" && session.jti.trim()) {
+    return `legacy_jti_${session.jti.trim()}`;
+  }
+  return `legacy_${crypto.createHash("sha256").update(rawToken, "utf8").digest("hex").slice(0, 32)}`;
+}
+
+export function pruneSessionLockState(
+  state: Partial<SessionLockState> | null | undefined,
+  nowMs = Date.now()
+): SessionLockState {
+  const locks: Record<string, SessionLockEntry> = {};
+  const rawLocks = state?.locks && typeof state.locks === "object" ? state.locks : {};
+  const entries = Object.entries(rawLocks)
+    .filter(([, entry]) => {
+      if (!entry || typeof entry !== "object") return false;
+      if (typeof entry.expMs !== "number" || entry.expMs <= nowMs) return false;
+      if (!entry.locked && (entry.failedUnlockAttempts || 0) === 0 && entry.updatedAtMs < nowMs - 24 * 60 * 60 * 1000) {
+        return false;
+      }
+      return Boolean(entry.sid && entry.userId);
+    })
+    .sort((a, b) => (b[1].updatedAtMs || 0) - (a[1].updatedAtMs || 0))
+    .slice(0, 1000);
+
+  for (const [k, entry] of entries) {
+    locks[k] = {
+      sid: String(entry.sid),
+      userId: String(entry.userId),
+      locked: Boolean(entry.locked),
+      lockedAtMs: Number(entry.lockedAtMs || 0),
+      updatedAtMs: Number(entry.updatedAtMs || nowMs),
+      expMs: Number(entry.expMs),
+      failedUnlockAttempts: Math.max(0, Math.floor(Number(entry.failedUnlockAttempts || 0))),
+      lockoutUntilMs: Math.max(0, Math.floor(Number(entry.lockoutUntilMs || 0))),
+    };
+  }
+  return { locks };
+}
+
+export function getActiveSessionLock(
+  state: SessionLockState | null | undefined,
+  sid: string,
+  nowMs = Date.now()
+): SessionLockEntry | null {
+  if (!state || !sid) return null;
+  const entry = state.locks[sid];
+  if (!entry || !entry.locked) return null;
+  if (entry.expMs <= nowMs) return null;
+  return entry;
+}
+
+export function evaluateUnlockAttemptPolicy(
+  entry: Pick<SessionLockEntry, "failedUnlockAttempts" | "lockoutUntilMs"> | null | undefined,
+  nowMs = Date.now()
+):
+  | { allowed: true }
+  | {
+      allowed: false;
+      status: 429;
+      retryAfterSeconds: number;
+      lockoutUntilMs: number;
+      failedAttempts: number;
+      error: string;
+    } {
+  if (entry && typeof entry.lockoutUntilMs === "number" && entry.lockoutUntilMs > nowMs) {
+    const retryAfterSeconds = Math.max(1, Math.ceil((entry.lockoutUntilMs - nowMs) / 1000));
+    return {
+      allowed: false,
+      status: 429,
+      retryAfterSeconds,
+      lockoutUntilMs: entry.lockoutUntilMs,
+      failedAttempts: entry.failedUnlockAttempts || 0,
+      error: `Nhập sai mật khẩu nhiều lần. Vui lòng chờ ${retryAfterSeconds} giây trước khi thử mở khóa lại.`,
+    };
+  }
+  return { allowed: true };
+}
+
+export function computeUnlockFailureTransition(
+  prevAttempts: number,
+  nowMs = Date.now()
+): {
+  action: "warn" | "cooldown" | "revoke";
+  failedAttempts: number;
+  lockoutUntilMs: number;
+  retryAfterSeconds: number;
+  remainingBeforeCooldown: number;
+} {
+  const nextAttempts = Math.max(0, Math.floor(prevAttempts)) + 1;
+  if (nextAttempts >= 10) {
+    return {
+      action: "revoke",
+      failedAttempts: nextAttempts,
+      lockoutUntilMs: 0,
+      retryAfterSeconds: 0,
+      remainingBeforeCooldown: 0,
+    };
+  }
+  if (nextAttempts >= 8) {
+    return {
+      action: "cooldown",
+      failedAttempts: nextAttempts,
+      lockoutUntilMs: nowMs + 120_000,
+      retryAfterSeconds: 120,
+      remainingBeforeCooldown: 0,
+    };
+  }
+  if (nextAttempts >= 5) {
+    return {
+      action: "cooldown",
+      failedAttempts: nextAttempts,
+      lockoutUntilMs: nowMs + 30_000,
+      retryAfterSeconds: 30,
+      remainingBeforeCooldown: 0,
+    };
+  }
+  return {
+    action: "warn",
+    failedAttempts: nextAttempts,
+    lockoutUntilMs: 0,
+    retryAfterSeconds: 0,
+    remainingBeforeCooldown: 5 - nextAttempts,
+  };
+}
+
+async function loadSessionLockState(pool: Pool): Promise<SessionLockState> {
+  await ensureSchema(pool);
+  const res = await pool.query<{ meta_value: string }>(
+    `SELECT meta_value FROM app_meta WHERE meta_key = $1 LIMIT 1`,
+    [SESSION_LOCK_META_KEY]
+  );
+  if (!res.rows[0]?.meta_value) {
+    return { locks: {} };
+  }
+  try {
+    return pruneSessionLockState(JSON.parse(res.rows[0].meta_value) as SessionLockState);
+  } catch {
+    return { locks: {} };
+  }
+}
+
+async function mutateSessionLockState(
+  pool: Pool,
+  mutator: (state: SessionLockState, nowMs: number) => void
+): Promise<SessionLockState> {
+  await ensureSchema(pool);
+  const nowMs = Date.now();
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const existingRes = await client.query<{ meta_value: string }>(
+      `SELECT meta_value FROM app_meta WHERE meta_key = $1 FOR UPDATE`,
+      [SESSION_LOCK_META_KEY]
+    );
+    let parsed: SessionLockState = { locks: {} };
+    if (existingRes.rows[0]?.meta_value) {
+      try {
+        parsed = pruneSessionLockState(JSON.parse(existingRes.rows[0].meta_value), nowMs);
+      } catch {
+        parsed = { locks: {} };
+      }
+    }
+    mutator(parsed, nowMs);
+    const cleaned = pruneSessionLockState(parsed, nowMs);
+    await client.query(
+      `INSERT INTO app_meta (meta_key, meta_value, updated_at)
+       VALUES ($1, $2, NOW())
+       ON CONFLICT (meta_key)
+       DO UPDATE SET meta_value = EXCLUDED.meta_value, updated_at = NOW()`,
+      [SESSION_LOCK_META_KEY, JSON.stringify(cleaned)]
+    );
+    await client.query("COMMIT");
+    return cleaned;
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+async function clearSessionLockForUsersInDb(pool: Pool, userIds: string[]): Promise<void> {
+  const idSet = new Set(userIds.map((u) => u.trim()).filter(Boolean));
+  if (idSet.size === 0) return;
+  await mutateSessionLockState(pool, (state) => {
+    for (const [sid, entry] of Object.entries(state.locks)) {
+      if (idSet.has(entry.userId)) {
+        delete state.locks[sid];
+      }
+    }
+  }).catch(() => {});
+}
+
+async function appendServerSecurityAuditLog(
+  pool: Pool,
+  req: Request,
+  session: Pick<PgSessionPayload, "userId" | "name" | "role">,
+  action: string,
+  details?: Record<string, unknown>
+): Promise<void> {
+  const client = await pool.connect();
+  try {
+    await ensureSchema(pool);
+    await client.query("BEGIN");
+    const existingRes = await client.query<{ items: unknown }>(
+      `SELECT items FROM app_buckets WHERE bucket_key = 'audit_logs' FOR UPDATE`
+    );
+    const currentLogs: Record<string, unknown>[] = Array.isArray(existingRes.rows[0]?.items)
+      ? (existingRes.rows[0].items as Record<string, unknown>[])
+      : [];
+    const nowMs = Date.now();
+    const logItem: Record<string, unknown> = {
+      id: `LOG-${nowMs}-${Math.random().toString(36).slice(2, 6)}`,
+      userEmail: `${session.userId.toLowerCase()}@hospital.vn`,
+      userName: session.name || session.userId,
+      userRole: session.role || "Staff",
+      action,
+      module: "User",
+      timestamp: new Date(nowMs).toLocaleString("sv-SE").replace("T", " "),
+      ipAddress: resolveTrustedClientIp(req),
+      device: String(req.headers["user-agent"] || "Server Auth").slice(0, 80),
+      newData: details ? JSON.stringify(details) : undefined,
+    };
+    const nextLogs = [logItem, ...currentLogs].slice(0, 250);
+    await client.query(
+      `INSERT INTO app_buckets (bucket_key, items, item_count, updated_by_id, updated_by_name, updated_at_ms, updated_at)
+       VALUES ('audit_logs', $1::jsonb, $2, $3, $4, $5, NOW())
+       ON CONFLICT (bucket_key)
+       DO UPDATE SET items = EXCLUDED.items, item_count = EXCLUDED.item_count, updated_by_id = EXCLUDED.updated_by_id, updated_by_name = EXCLUDED.updated_by_name, updated_at_ms = EXCLUDED.updated_at_ms, updated_at = NOW()`,
+      [JSON.stringify(nextLogs), nextLogs.length, session.userId, session.name || session.userId, nowMs]
+    );
+    await syncNormalizedRowsFromBucketInTx(
+      client,
+      "audit_logs",
+      nextLogs,
+      session.userId,
+      session.name || session.userId,
+      nowMs,
+      false
+    );
+    await client.query("COMMIT");
+    broadcastPostgresChange(pool, {
+      type: "bucket",
+      key: "audit_logs",
+      updatedAtMs: nowMs,
+      actorId: session.userId,
+    });
+  } catch {
+    await client.query("ROLLBACK").catch(() => {});
+  } finally {
+    client.release();
+  }
+}
+
 async function revokeUserSessionsInDb(pool: Pool, userIds: string[]): Promise<number> {
   const uniqueIds = Array.from(new Set(userIds.map((u) => u.trim()).filter(Boolean)));
   if (uniqueIds.length === 0) return Date.now() + 1;
@@ -1008,6 +1289,7 @@ async function revokeUserSessionsInDb(pool: Pool, userIds: string[]): Promise<nu
       state.userMinIatMs[uid] = cutoffMs;
     }
   });
+  await clearSessionLockForUsersInDb(pool, uniqueIds);
   return cutoffMs;
 }
 
@@ -2369,7 +2651,12 @@ async function resolveSession(req: Request): Promise<{
   }
 }
 
-async function requirePgAuth(req: AuthedRequest, res: Response, next: NextFunction) {
+async function requirePgAuthWithOptions(
+  req: AuthedRequest,
+  res: Response,
+  next: NextFunction,
+  options: { allowLocked?: boolean } = {}
+) {
   try {
     const pool = getPool();
     if (!pool) {
@@ -2410,7 +2697,23 @@ async function requirePgAuth(req: AuthedRequest, res: Response, next: NextFuncti
       });
     }
 
-    req.pgSession = dbCheck.session;
+    const sid = resolveSessionSid(dbCheck.session, token);
+    if (!options.allowLocked) {
+      const lockState = await loadSessionLockState(pool);
+      const activeLock = getActiveSessionLock(lockState, sid, Date.now());
+      if (activeLock) {
+        return res.status(423).json({
+          success: false,
+          locked: true,
+          sessionId: sid,
+          lockedAtMs: activeLock.lockedAtMs,
+          lockoutUntilMs: activeLock.lockoutUntilMs || 0,
+          error: "Phiên làm việc đang ở trạng thái khóa màn hình. Vui lòng nhập mật khẩu để mở khóa.",
+        });
+      }
+    }
+
+    req.pgSession = { ...dbCheck.session, sid };
     next();
   } catch (err: any) {
     console.error("[PostgresSync] Auth error:", err);
@@ -2419,6 +2722,10 @@ async function requirePgAuth(req: AuthedRequest, res: Response, next: NextFuncti
       error: sanitizePublicServerError(err, "Lỗi xác thực phiên PostgreSQL."),
     });
   }
+}
+
+async function requirePgAuth(req: AuthedRequest, res: Response, next: NextFunction) {
+  return requirePgAuthWithOptions(req, res, next, { allowLocked: false });
 }
 
 export async function requireAppAuth(req: Request, res: Response, next: NextFunction) {
@@ -2890,6 +3197,21 @@ export function validatePreferenceValue(
     return { valid: false, error: "Giá trị giao diện (theme_mode) không hợp lệ." };
   }
 
+  if (prefKey === "auto_lock_idle") {
+    if (!rawValue || typeof rawValue !== "object" || Array.isArray(rawValue)) {
+      return { valid: false, error: "Cấu hình tự động khóa màn hình không hợp lệ." };
+    }
+    const obj = rawValue as Record<string, unknown>;
+    if (typeof obj.enabled !== "boolean") {
+      return { valid: false, error: "Trạng thái bật/tắt tự động khóa phải hợp lệ." };
+    }
+    const minutes = Number(obj.minutes);
+    if (minutes !== 5 && minutes !== 10) {
+      return { valid: false, error: "Thời gian tự động khóa chỉ hỗ trợ 5 phút hoặc 10 phút." };
+    }
+    return { valid: true, value: { enabled: obj.enabled, minutes } };
+  }
+
   if (prefKey === "known_report_years") {
     if (!Array.isArray(rawValue)) {
       return { valid: false, error: "Danh sách năm báo cáo không hợp lệ." };
@@ -3078,6 +3400,14 @@ export function registerPostgresSyncRoutes(app: Express): void {
         pool.query<{ cnt: string }>(`SELECT COUNT(*)::text AS cnt FROM app_report_archives`),
       ]);
       const { session } = await resolveSession(req);
+      let activeLock: SessionLockEntry | null = null;
+      let sessionSid: string | null = null;
+      if (session) {
+        const rawToken = extractTokenFromRequest(req);
+        sessionSid = resolveSessionSid(session, rawToken);
+        const lockState = await loadSessionLockState(pool).catch(() => ({ locks: {} }));
+        activeLock = getActiveSessionLock(lockState, sessionSid, Date.now());
+      }
 
       return res.json({
         configured: true,
@@ -3087,6 +3417,10 @@ export function registerPostgresSyncRoutes(app: Express): void {
         bucketCount: parseInt(bucketCountRes.rows[0]?.cnt || "0", 10),
         reportArchiveCount: parseInt(archiveCountRes.rows[0]?.cnt || "0", 10),
         authenticated: Boolean(session),
+        locked: Boolean(activeLock),
+        lockedAtMs: activeLock?.lockedAtMs || null,
+        lockoutUntilMs: activeLock?.lockoutUntilMs || 0,
+        sessionId: sessionSid,
         sessionUser: session
           ? { id: session.userId, name: session.name, role: session.role }
           : null,
@@ -3254,6 +3588,7 @@ export function registerPostgresSyncRoutes(app: Express): void {
       ]);
       const minUserIat = revocationState.userMinIatMs[FALLBACK_ADMIN_RECORD.id] || 0;
       const issuedAtMs = Math.max(Date.now(), minUserIat);
+      const sessionId = crypto.randomUUID();
       const token = signSessionToken(
         {
           userId: FALLBACK_ADMIN_RECORD.id,
@@ -3262,6 +3597,7 @@ export function registerPostgresSyncRoutes(app: Express): void {
           iat: issuedAtMs,
           exp: Date.now() + SESSION_TTL_MS,
           jti: crypto.randomUUID(),
+          sid: sessionId,
         },
         secret
       );
@@ -3270,6 +3606,8 @@ export function registerPostgresSyncRoutes(app: Express): void {
       return res.json({
         success: true,
         token,
+        sessionId,
+        locked: false,
         user: {
           id: FALLBACK_ADMIN_RECORD.id,
           name: FALLBACK_ADMIN_RECORD.name,
@@ -3456,6 +3794,7 @@ export function registerPostgresSyncRoutes(app: Express): void {
       const nowMs = Date.now();
       const minUserIat = revocationState.userMinIatMs[matched.id] || 0;
       const issuedAtMs = Math.max(nowMs, minUserIat);
+      const sessionId = crypto.randomUUID();
       const sessionPayload: PgSessionPayload = {
         userId: matched.id,
         role: matched.role || "Staff",
@@ -3463,6 +3802,7 @@ export function registerPostgresSyncRoutes(app: Express): void {
         iat: issuedAtMs,
         exp: nowMs + SESSION_TTL_MS,
         jti: crypto.randomUUID(),
+        sid: sessionId,
       };
       const token = signSessionToken(sessionPayload, secret);
       setSessionCookie(req, res, token);
@@ -3470,6 +3810,8 @@ export function registerPostgresSyncRoutes(app: Express): void {
       return res.json({
         success: true,
         token,
+        sessionId,
+        locked: false,
         dbBootstrapped: existsInDb,
         user: {
           id: matched.id,
@@ -3575,6 +3917,7 @@ export function registerPostgresSyncRoutes(app: Express): void {
 
       const cutoffMs = await revokeUserSessionsInDb(pool, [session.userId]);
       const secret = await getSessionSecret(pool);
+      const nextSid = session.sid || crypto.randomUUID();
       const rotatedToken = signSessionToken(
         {
           userId: session.userId,
@@ -3583,6 +3926,7 @@ export function registerPostgresSyncRoutes(app: Express): void {
           iat: cutoffMs,
           exp: Date.now() + SESSION_TTL_MS,
           jti: crypto.randomUUID(),
+          sid: nextSid,
         },
         secret
       );
@@ -3808,18 +4152,23 @@ export function registerPostgresSyncRoutes(app: Express): void {
   app.get("/api/auth/session", async (req, res) => {
     const pool = getPool();
     if (!pool) {
-      return res.json({ configured: false, authenticated: false, sessionUser: null });
+      return res.json({ configured: false, authenticated: false, locked: false, sessionUser: null });
     }
     const { session } = await resolveSession(req);
     if (!session) {
       clearSessionCookie(req, res);
-      return res.json({ configured: true, authenticated: false, sessionUser: null });
+      return res.json({ configured: true, authenticated: false, locked: false, sessionUser: null });
     }
-    const [secret, revocationState] = await Promise.all([
+    const rawToken = extractTokenFromRequest(req);
+    const sid = resolveSessionSid(session, rawToken);
+    const [secret, revocationState, lockState] = await Promise.all([
       getSessionSecret(pool),
       loadSessionRevocationState(pool),
+      loadSessionLockState(pool).catch(() => ({ locks: {} })),
     ]);
     const nowMs = Date.now();
+    const lockEntry = lockState.locks[sid];
+    const activeLock = getActiveSessionLock(lockState, sid, nowMs);
     const minUserIat = revocationState.userMinIatMs[session.userId] || 0;
     const refreshedPayload: PgSessionPayload = {
       userId: session.userId,
@@ -3828,18 +4177,310 @@ export function registerPostgresSyncRoutes(app: Express): void {
       iat: Math.max(nowMs, minUserIat),
       exp: nowMs + SESSION_TTL_MS,
       jti: crypto.randomUUID(),
+      sid,
     };
     const token = signSessionToken(refreshedPayload, secret);
     setSessionCookie(req, res, token);
     return res.json({
       configured: true,
       authenticated: true,
+      locked: Boolean(activeLock),
+      lockedAtMs: activeLock?.lockedAtMs || null,
+      lockoutUntilMs: lockEntry?.lockoutUntilMs || 0,
+      failedAttempts: lockEntry?.failedUnlockAttempts || 0,
+      sessionId: sid,
       token,
       sessionUser: { id: session.userId, name: session.name, role: session.role },
     });
   });
 
-  // 4. Logout (revokes current session token server-side & clears cookie)
+  // 3F. Server-Authoritative Screen Lock (marks active session as locked in PostgreSQL)
+  app.post(
+    "/api/auth/lock",
+    (req, res, next) => requirePgAuthWithOptions(req as AuthedRequest, res, next, { allowLocked: true }),
+    async (req: AuthedRequest, res) => {
+      const pool = getPool()!;
+      const session = req.pgSession!;
+      const sid = session.sid || resolveSessionSid(session, extractTokenFromRequest(req));
+      const nowMs = Date.now();
+
+      try {
+        let lockedAtMs = nowMs;
+        await mutateSessionLockState(pool, (state) => {
+          const existing = state.locks[sid];
+          lockedAtMs = existing?.locked && existing.lockedAtMs > 0 ? existing.lockedAtMs : nowMs;
+          state.locks[sid] = {
+            sid,
+            userId: session.userId,
+            locked: true,
+            lockedAtMs,
+            updatedAtMs: nowMs,
+            expMs: session.exp,
+            failedUnlockAttempts: existing?.failedUnlockAttempts || 0,
+            lockoutUntilMs: existing?.lockoutUntilMs || 0,
+          };
+        });
+
+        await appendServerSecurityAuditLog(pool, req, session, "SCREEN_LOCK", {
+          userId: session.userId,
+          sessionId: sid,
+          lockedAtMs,
+        });
+
+        broadcastPostgresChange(pool, {
+          type: "session_lock",
+          key: sid,
+          updatedAtMs: nowMs,
+          actorId: session.userId,
+          meta: {
+            sid,
+            userId: session.userId,
+            lockedAtMs: String(lockedAtMs),
+          },
+        });
+
+        return res.json({
+          success: true,
+          locked: true,
+          lockedAtMs,
+          sessionId: sid,
+        });
+      } catch (err: any) {
+        console.error("[PostgresSync] Lock screen error:", err);
+        return res.status(500).json({
+          success: false,
+          error: sanitizePublicServerError(err, "Không thể khóa phiên làm việc trên máy chủ."),
+        });
+      }
+    }
+  );
+
+  // 3G. Server-Authoritative Screen Unlock (verifies password against locked session user)
+  app.post(
+    "/api/auth/unlock",
+    (req, res, next) => requirePgAuthWithOptions(req as AuthedRequest, res, next, { allowLocked: true }),
+    async (req: AuthedRequest, res) => {
+      const pool = getPool()!;
+      const session = req.pgSession!;
+      const sid = session.sid || resolveSessionSid(session, extractTokenFromRequest(req));
+      const cleanPass = String(req.body?.password || "");
+      const nowMs = Date.now();
+
+      if (!cleanPass) {
+        return res.status(400).json({
+          success: false,
+          locked: true,
+          error: "Vui lòng nhập mật khẩu để mở khóa.",
+        });
+      }
+
+      const ipRateKey = getAuthRateKey(req, `unlock_${session.userId}`);
+      if (checkAuthRateLimited(ipRateKey, nowMs)) {
+        return res.status(429).json({
+          success: false,
+          locked: true,
+          retryAfterSeconds: 60,
+          lockoutUntilMs: nowMs + 60_000,
+          error: "Quá nhiều lần thử mở khóa từ thiết bị này. Vui lòng thử lại sau ít phút.",
+        });
+      }
+
+      try {
+        const lockState = await loadSessionLockState(pool);
+        const existingLock = lockState.locks[sid];
+        const cooldownCheck = evaluateUnlockAttemptPolicy(existingLock, nowMs);
+        if (cooldownCheck.allowed === false) {
+          return res.status(429).json({
+            success: false,
+            locked: true,
+            failedAttempts: cooldownCheck.failedAttempts,
+            lockoutUntilMs: cooldownCheck.lockoutUntilMs,
+            retryAfterSeconds: cooldownCheck.retryAfterSeconds,
+            error: cooldownCheck.error,
+          });
+        }
+
+        const [{ users, existsInDb }, staffProfiles] = await Promise.all([
+          getStoredUsers(pool),
+          getStoredStaffProfiles(pool),
+        ]);
+        const candidatePool = existsInDb ? users : [FALLBACK_ADMIN_RECORD];
+        const matched = candidatePool.find((u) => u.id === session.userId);
+
+        if (!matched) {
+          recordAuthFailure(ipRateKey, nowMs);
+          clearSessionCookie(req, res);
+          return res.status(401).json({
+            success: false,
+            sessionRevoked: true,
+            error: "Tài khoản không còn tồn tại. Vui lòng đăng nhập lại.",
+          });
+        }
+
+        if (
+          isUserAccountBlockedOrResigned(
+            {
+              id: matched.id,
+              name: matched.name,
+              role: matched.role as User["role"],
+              status: typeof matched.status === "string" ? matched.status : undefined,
+            },
+            staffProfiles
+          )
+        ) {
+          clearSessionCookie(req, res);
+          return res.status(401).json({
+            success: false,
+            sessionRevoked: true,
+            error: "Tài khoản nhân viên đã nghỉ việc hoặc ngừng hoạt động.",
+          });
+        }
+
+        const passwordValid = existsInDb
+          ? verifyStoredCredentialStrict(matched.password, cleanPass).valid
+          : verifyBootstrapAdminCredential(cleanPass, process.env.INITIAL_ADMIN_PASSWORD).valid;
+
+        if (!passwordValid) {
+          recordAuthFailure(ipRateKey, nowMs);
+          const transition = computeUnlockFailureTransition(existingLock?.failedUnlockAttempts || 0, nowMs);
+
+          await mutateSessionLockState(pool, (state) => {
+            if (transition.action === "revoke") {
+              delete state.locks[sid];
+              return;
+            }
+            const cur = state.locks[sid];
+            state.locks[sid] = {
+              sid,
+              userId: session.userId,
+              locked: true,
+              lockedAtMs: cur?.lockedAtMs || nowMs,
+              updatedAtMs: nowMs,
+              expMs: session.exp,
+              failedUnlockAttempts: transition.failedAttempts,
+              lockoutUntilMs: transition.lockoutUntilMs,
+            };
+          });
+
+          await appendServerSecurityAuditLog(pool, req, session, "SCREEN_UNLOCK_FAILED", {
+            userId: session.userId,
+            sessionId: sid,
+            failedAttempts: transition.failedAttempts,
+            action: transition.action,
+          });
+
+          if (transition.action === "revoke") {
+            const rawToken = extractTokenFromRequest(req);
+            if (rawToken) {
+              await recordRevokedTokenInDb(pool, getTokenRevocationKey(session, rawToken), session.exp).catch(() => {});
+            }
+            clearSessionCookie(req, res);
+            return res.status(401).json({
+              success: false,
+              sessionRevoked: true,
+              failedAttempts: transition.failedAttempts,
+              error: "Nhập sai mật khẩu mở khóa 10 lần. Phiên làm việc đã bị đăng xuất để bảo vệ dữ liệu.",
+            });
+          }
+
+          if (transition.action === "cooldown") {
+            return res.status(429).json({
+              success: false,
+              locked: true,
+              failedAttempts: transition.failedAttempts,
+              lockoutUntilMs: transition.lockoutUntilMs,
+              retryAfterSeconds: transition.retryAfterSeconds,
+              error: `Mật khẩu không chính xác (${transition.failedAttempts} lần). Tạm khóa mở màn hình trong ${transition.retryAfterSeconds} giây.`,
+            });
+          }
+
+          const warnSuffix =
+            transition.remainingBeforeCooldown <= 2
+              ? ` (Còn ${transition.remainingBeforeCooldown} lần trước khi tạm khóa)`
+              : "";
+          return res.status(401).json({
+            success: false,
+            locked: true,
+            unlockFailed: true,
+            failedAttempts: transition.failedAttempts,
+            remainingBeforeCooldown: transition.remainingBeforeCooldown,
+            error: `Mật khẩu mở khóa không chính xác.${warnSuffix}`,
+          });
+        }
+
+        clearAuthFailures(ipRateKey);
+        await mutateSessionLockState(pool, (state) => {
+          state.locks[sid] = {
+            sid,
+            userId: session.userId,
+            locked: false,
+            lockedAtMs: 0,
+            updatedAtMs: nowMs,
+            expMs: session.exp,
+            failedUnlockAttempts: 0,
+            lockoutUntilMs: 0,
+          };
+        });
+
+        const [secret, revocationState] = await Promise.all([
+          getSessionSecret(pool),
+          loadSessionRevocationState(pool),
+        ]);
+        const minUserIat = revocationState.userMinIatMs[matched.id] || 0;
+        const unlockedPayload: PgSessionPayload = {
+          userId: matched.id,
+          role: matched.role || session.role,
+          name: matched.name || session.name,
+          iat: Math.max(nowMs, minUserIat),
+          exp: nowMs + SESSION_TTL_MS,
+          jti: crypto.randomUUID(),
+          sid,
+        };
+        const token = signSessionToken(unlockedPayload, secret);
+        setSessionCookie(req, res, token);
+
+        await appendServerSecurityAuditLog(pool, req, session, "SCREEN_UNLOCK_SUCCESS", {
+          userId: session.userId,
+          sessionId: sid,
+        });
+
+        broadcastPostgresChange(pool, {
+          type: "session_unlock",
+          key: sid,
+          updatedAtMs: nowMs,
+          actorId: session.userId,
+          meta: {
+            sid,
+            userId: session.userId,
+          },
+        });
+
+        return res.json({
+          success: true,
+          locked: false,
+          sessionId: sid,
+          token,
+          user: {
+            id: matched.id,
+            name: matched.name,
+            role: matched.role,
+            department: matched.department,
+            title: matched.title,
+            avatar: matched.avatar,
+            linkedStaffUserId: (matched as any).linkedStaffUserId || undefined,
+          },
+        });
+      } catch (err: any) {
+        console.error("[PostgresSync] Unlock screen error:", err);
+        return res.status(500).json({
+          success: false,
+          error: sanitizePublicServerError(err, "Lỗi xác thực mở khóa màn hình."),
+        });
+      }
+    }
+  );
+
+  // 4. Logout (revokes current session token server-side, clears lock & cookie)
   app.post("/api/auth/logout", async (req, res) => {
     if (!verifyMutationOriginOrHeader(req)) {
       return res.status(403).json({
@@ -3854,7 +4495,15 @@ export function registerPostgresSyncRoutes(app: Express): void {
         const secret = await getSessionSecret(pool);
         const parsed = verifySessionToken(rawToken, secret);
         if (parsed) {
+          const sid = resolveSessionSid(parsed, rawToken);
           await recordRevokedTokenInDb(pool, getTokenRevocationKey(parsed, rawToken), parsed.exp);
+          await mutateSessionLockState(pool, (state) => {
+            delete state.locks[sid];
+          }).catch(() => {});
+          await appendServerSecurityAuditLog(pool, req, parsed, "USER_LOGOUT", {
+            userId: parsed.userId,
+            sessionId: sid,
+          });
         }
       } catch {
         // ignore revocation lookup error during logout cleanup
@@ -5049,6 +5698,7 @@ export function registerPostgresSyncRoutes(app: Express): void {
     "recent_searches",
     "theme_mode",
     "known_report_years",
+    "auto_lock_idle",
   ]);
   const GLOBAL_PREF_KEYS = new Set<string>(["known_report_years"]);
 
@@ -5778,6 +6428,179 @@ export async function mergeSheetConfigIntoSettingsDbIfMissing(
     return true;
   } catch (err: any) {
     console.error("[PostgresSync] mergeSheetConfigIntoSettingsDbIfMissing error:", err?.message);
+    return false;
+  }
+}
+
+export async function loadSettingsBucketWithMetaForServer(): Promise<{
+  settings: Partial<AppSettings>;
+  updatedAtMs: number;
+}> {
+  const pool = getPool();
+  if (!pool) {
+    return { settings: {}, updatedAtMs: 0 };
+  }
+  try {
+    const res = await withServerDbRetry(async () => {
+      await ensureSchema(pool);
+      return pool.query<{ items: unknown; updated_at_ms: string | number }>(
+        `SELECT items, updated_at_ms FROM app_buckets WHERE bucket_key = 'settings' LIMIT 1`
+      );
+    });
+    const row = res.rows[0];
+    const items = Array.isArray(row?.items) ? row.items : [];
+    const first =
+      items[0] && typeof items[0] === "object" && !Array.isArray(items[0])
+        ? (items[0] as Partial<AppSettings>)
+        : {};
+    return {
+      settings: first,
+      updatedAtMs: Number(row?.updated_at_ms) || 0,
+    };
+  } catch (err: any) {
+    console.error("[PostgresSync] loadSettingsBucketWithMetaForServer error:", err?.message);
+    return { settings: {}, updatedAtMs: 0 };
+  }
+}
+
+export async function updateLeaveSheetStateInSettingsDb(params: {
+  spreadsheetId?: string;
+  spreadsheetUrl?: string;
+  syncedAtIso?: string;
+  year?: number;
+  autoSyncEnabled?: boolean;
+  autoSyncIntervalMinutes?: number;
+  actorId?: string;
+  actorName?: string;
+}): Promise<boolean> {
+  const pool = getPool();
+  if (!pool) return false;
+
+  try {
+    await ensureSchema(pool);
+    const nowMs = Date.now();
+    const actorId = String(params.actorId || "SYS-LEAVE-SYNC").trim() || "SYS-LEAVE-SYNC";
+    const actorName = String(params.actorName || "Tự động đồng bộ Lịch nghỉ").trim();
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      const res = await client.query<{ items: Record<string, unknown>[] }>(
+        `SELECT items FROM app_buckets WHERE bucket_key = 'settings' FOR UPDATE`
+      );
+      const currentList = Array.isArray(res.rows[0]?.items) ? res.rows[0].items : [];
+      const baseSettings =
+        currentList[0] && typeof currentList[0] === "object"
+          ? ({ ...currentList[0] } as Partial<AppSettings>)
+          : ({} as Partial<AppSettings>);
+
+      let changed = false;
+      if (typeof params.autoSyncEnabled === "boolean") {
+        if (baseSettings.autoSyncLeaveToGoogleSheet !== params.autoSyncEnabled) {
+          baseSettings.autoSyncLeaveToGoogleSheet = params.autoSyncEnabled;
+          changed = true;
+        }
+      }
+      if (
+        typeof params.autoSyncIntervalMinutes === "number" &&
+        Number.isFinite(params.autoSyncIntervalMinutes)
+      ) {
+        const clampedMins = Math.min(1440, Math.max(1, Math.round(params.autoSyncIntervalMinutes)));
+        if (baseSettings.autoSyncLeaveIntervalMinutes !== clampedMins) {
+          baseSettings.autoSyncLeaveIntervalMinutes = clampedMins;
+          changed = true;
+        }
+      }
+      if (params.spreadsheetId && params.spreadsheetId.trim()) {
+        const cleanId = params.spreadsheetId.trim();
+        if (baseSettings.leaveScheduleGoogleSheetId !== cleanId) {
+          baseSettings.leaveScheduleGoogleSheetId = cleanId;
+          changed = true;
+        }
+      }
+      if (params.spreadsheetUrl && params.spreadsheetUrl.trim()) {
+        const cleanUrl = params.spreadsheetUrl.trim();
+        if (baseSettings.leaveScheduleGoogleSheetUrl !== cleanUrl) {
+          baseSettings.leaveScheduleGoogleSheetUrl = cleanUrl;
+          changed = true;
+        }
+      }
+      if (params.syncedAtIso && params.syncedAtIso.trim()) {
+        const cleanIso = params.syncedAtIso.trim();
+        if (baseSettings.leaveScheduleLastSyncedAt !== cleanIso) {
+          baseSettings.leaveScheduleLastSyncedAt = cleanIso;
+          changed = true;
+        }
+      }
+      if (
+        params.year &&
+        params.spreadsheetId &&
+        params.spreadsheetUrl &&
+        params.syncedAtIso
+      ) {
+        const yearKey = String(params.year);
+        const existingCfg = baseSettings.reportGoogleSheetsByYear?.[yearKey];
+        const hasValidExisting = Boolean(
+          existingCfg?.sheetId &&
+            existingCfg.sheetId !== "1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms"
+        );
+        if (!hasValidExisting) {
+          const baseUrl = params.spreadsheetUrl.split("#")[0];
+          baseSettings.reportGoogleSheetsByYear = {
+            ...(baseSettings.reportGoogleSheetsByYear || {}),
+            [yearKey]: {
+              url: baseUrl,
+              sheetId: params.spreadsheetId,
+              updatedAt: params.syncedAtIso,
+            },
+          };
+          changed = true;
+        }
+      }
+
+      if (!changed) {
+        await client.query("ROLLBACK");
+        return false;
+      }
+
+      await client.query(
+        `INSERT INTO app_buckets (bucket_key, items, item_count, updated_by_id, updated_by_name, updated_at_ms, updated_at)
+         VALUES ('settings', $1::jsonb, 1, $2, $3, $4, NOW())
+         ON CONFLICT (bucket_key)
+         DO UPDATE SET
+           items = EXCLUDED.items,
+           item_count = EXCLUDED.item_count,
+           updated_by_id = EXCLUDED.updated_by_id,
+           updated_by_name = EXCLUDED.updated_by_name,
+           updated_at_ms = EXCLUDED.updated_at_ms,
+           updated_at = NOW()`,
+        [JSON.stringify([baseSettings]), actorId, actorName, nowMs]
+      );
+      await syncNormalizedRowsFromBucketInTx(
+        client,
+        "settings",
+        [baseSettings as Record<string, unknown>],
+        actorId,
+        actorName,
+        nowMs,
+        true
+      );
+      await client.query("COMMIT");
+    } catch (txErr) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw txErr;
+    } finally {
+      client.release();
+    }
+
+    broadcastPostgresChange(pool, {
+      type: "bucket",
+      key: "settings",
+      updatedAtMs: nowMs,
+      actorId,
+    });
+    return true;
+  } catch (err: any) {
+    console.error("[PostgresSync] updateLeaveSheetStateInSettingsDb error:", err?.message);
     return false;
   }
 }

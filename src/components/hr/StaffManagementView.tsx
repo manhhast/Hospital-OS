@@ -747,25 +747,29 @@ export const StaffManagementView: React.FC = () => {
 
   const handleToggleAutoSyncLeaveGoogleSheet = (enabled: boolean) => {
     const latest = storageService.getSettings();
+    const intervalMinutes = normalizeAutoSyncIntervalMinutes(
+      latest.autoSyncLeaveIntervalMinutes
+    );
     const next: AppSettings = {
       ...latest,
       autoSyncLeaveToGoogleSheet: enabled,
-      autoSyncLeaveIntervalMinutes: normalizeAutoSyncIntervalMinutes(
-        latest.autoSyncLeaveIntervalMinutes
-      ),
+      autoSyncLeaveIntervalMinutes: intervalMinutes,
     };
     storageService.saveSettings(next);
     setAppSettings(next);
+    void googleLeaveSheetService.saveAutoSyncConfig({ enabled, intervalMinutes }).catch(() => null);
   };
 
   const handleChangeAutoSyncLeaveIntervalMinutes = (minutes: number) => {
     const latest = storageService.getSettings();
+    const intervalMinutes = normalizeAutoSyncIntervalMinutes(minutes);
     const next: AppSettings = {
       ...latest,
-      autoSyncLeaveIntervalMinutes: normalizeAutoSyncIntervalMinutes(minutes),
+      autoSyncLeaveIntervalMinutes: intervalMinutes,
     };
     storageService.saveSettings(next);
     setAppSettings(next);
+    void googleLeaveSheetService.saveAutoSyncConfig({ intervalMinutes }).catch(() => null);
   };
 
   const handleGoogleSheetSignIn = async () => {

@@ -18,6 +18,19 @@ import {
   DEFAULT_SHARED_REPORT_SPREADSHEET_ID,
   DEFAULT_SHARED_REPORT_SPREADSHEET_URL,
 } from '../utils/leaveGoogleSheetFormatter';
+import {
+  broadcastAuthSyncEvent,
+  clearLocalUnlockGuard,
+  clearPendingActiveModule,
+  clearPersistedScreenLock,
+  clearTabSessionUnlocked,
+  computeProgressiveUnlockCooldown,
+  markTabSessionUnlocked,
+  readLocalUnlockGuard,
+  readPersistedScreenLock,
+  writeLocalUnlockGuard,
+  writePersistedScreenLock
+} from '../utils/screenLockSync';
 
 const PRODUCTION_MODE_KEY = 'cls_workhub_prod_clean_state_v2';
 
@@ -2172,6 +2185,7 @@ class HospitalStorageService {
       users.unshift(updatedAdmin);
     }
     this.writeBucketRaw(STORAGE_KEYS.USERS, JSON.stringify(users));
+    markTabSessionUnlocked('local', updatedAdmin.id);
     this.setCurrentUser(updatedAdmin);
     this.setAuthenticated(true);
     this.logAudit('SETUP_INITIAL_ADMIN', 'User', undefined, { userId: updatedAdmin.id, name: updatedAdmin.name });
@@ -2198,6 +2212,7 @@ class HospitalStorageService {
       return { success: false, message: 'Mật khẩu không chính xác' };
     }
 
+    markTabSessionUnlocked('local', user.id);
     this.setCurrentUser(user);
     this.setAuthenticated(true);
     this.logAudit('USER_LOGIN', 'User', undefined, { email: user.email, name: user.name });
@@ -2224,14 +2239,153 @@ class HospitalStorageService {
       return { success: false, message: 'Mật khẩu không chính xác.' };
     }
 
+    markTabSessionUnlocked('local', user.id);
     this.setCurrentUser(user);
     this.setAuthenticated(true);
     this.logAudit('USER_LOGIN', 'User', undefined, { userId: user.id, name: user.name, role: user.role });
     return { success: true, message: `Đăng nhập thành công: ${user.name}`, user };
   }
 
+  public unlockLocalById(
+    userId: string,
+    password: string
+  ): {
+    success: boolean;
+    message: string;
+    user?: User;
+    sessionRevoked?: boolean;
+    retryAfterSeconds?: number;
+    lockoutUntilMs?: number;
+    failedAttempts?: number;
+  } {
+    const nowMs = Date.now();
+    const guard = readLocalUnlockGuard(userId);
+    if (guard.lockoutUntilMs > nowMs) {
+      const retryAfterSeconds = Math.max(1, Math.ceil((guard.lockoutUntilMs - nowMs) / 1000));
+      return {
+        success: false,
+        message: `Nhập sai mật khẩu nhiều lần. Vui lòng chờ ${retryAfterSeconds} giây trước khi thử lại.`,
+        retryAfterSeconds,
+        lockoutUntilMs: guard.lockoutUntilMs,
+        failedAttempts: guard.failedAttempts
+      };
+    }
+
+    const users = this.getUsers();
+    const user = users.find((u) => u.id === userId);
+    if (!user) {
+      this.logout();
+      return {
+        success: false,
+        sessionRevoked: true,
+        message: 'Tài khoản không còn tồn tại. Vui lòng đăng nhập lại.'
+      };
+    }
+
+    if (isUserAccountBlockedOrResigned(user, this.getStaffProfiles())) {
+      this.logout();
+      return {
+        success: false,
+        sessionRevoked: true,
+        message: 'Tài khoản nhân viên đã nghỉ việc hoặc ngừng hoạt động.'
+      };
+    }
+
+    const validPassword = String(user.password || '');
+    if (!validPassword) {
+      return {
+        success: false,
+        message: 'Tài khoản chưa được thiết lập mật khẩu. Vui lòng liên hệ Quản trị viên.'
+      };
+    }
+
+    if (password !== validPassword) {
+      const transition = computeProgressiveUnlockCooldown(guard.failedAttempts, nowMs);
+      if (transition.action === 'revoke') {
+        this.logAudit('SCREEN_UNLOCK_FAILED', 'User', undefined, {
+          userId: user.id,
+          failedAttempts: transition.failedAttempts,
+          action: 'revoke'
+        });
+        this.logout();
+        return {
+          success: false,
+          sessionRevoked: true,
+          failedAttempts: transition.failedAttempts,
+          message:
+            'Nhập sai mật khẩu mở khóa 10 lần. Phiên làm việc đã bị đăng xuất để đảm bảo an toàn.'
+        };
+      }
+
+      writeLocalUnlockGuard(userId, transition.failedAttempts, transition.lockoutUntilMs, nowMs);
+      const existingLock = readPersistedScreenLock();
+      writePersistedScreenLock({
+        locked: true,
+        mode: 'local',
+        userId: user.id,
+        userName: user.name,
+        userRole: user.role,
+        userTitle: user.title,
+        userDepartment: user.department,
+        userAvatar: user.avatar,
+        lockedAtMs: existingLock?.lockedAtMs || nowMs,
+        failedAttempts: transition.failedAttempts,
+        lockoutUntilMs: transition.lockoutUntilMs
+      });
+
+      this.logAudit('SCREEN_UNLOCK_FAILED', 'User', undefined, {
+        userId: user.id,
+        failedAttempts: transition.failedAttempts,
+        action: transition.action
+      });
+
+      if (transition.action === 'cooldown') {
+        return {
+          success: false,
+          failedAttempts: transition.failedAttempts,
+          lockoutUntilMs: transition.lockoutUntilMs,
+          retryAfterSeconds: transition.retryAfterSeconds,
+          message: `Mật khẩu không chính xác (${transition.failedAttempts} lần). Tạm khóa mở màn hình trong ${transition.retryAfterSeconds} giây.`
+        };
+      }
+
+      const warnSuffix =
+        transition.remainingBeforeCooldown <= 2
+          ? ` (Còn ${transition.remainingBeforeCooldown} lần trước khi tạm khóa)`
+          : '';
+      return {
+        success: false,
+        failedAttempts: transition.failedAttempts,
+        message: `Mật khẩu mở khóa không chính xác.${warnSuffix}`
+      };
+    }
+
+    clearLocalUnlockGuard();
+    clearPersistedScreenLock();
+    markTabSessionUnlocked('local', user.id);
+    this.setCurrentUser(user);
+    this.setAuthenticated(true);
+    this.logAudit('SCREEN_UNLOCK_SUCCESS', 'User', undefined, {
+      userId: user.id,
+      name: user.name
+    });
+    broadcastAuthSyncEvent({
+      type: 'UNLOCK',
+      userId: user.id
+    });
+    return {
+      success: true,
+      message: `Đã mở khóa phiên làm việc của ${user.name}.`,
+      user
+    };
+  }
+
   public logout(): void {
     this.logAudit('USER_LOGOUT', 'User', undefined, { userId: this.currentUser.id, name: this.currentUser.name });
+    clearPersistedScreenLock();
+    clearLocalUnlockGuard();
+    clearPendingActiveModule();
+    clearTabSessionUnlocked();
     this.setAuthenticated(false);
   }
 

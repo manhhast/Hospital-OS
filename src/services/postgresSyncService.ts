@@ -45,6 +45,19 @@ import {
   isRateLimitCooldownActive,
   markHttpRateLimited
 } from '../utils/networkRateLimit';
+import {
+  broadcastAuthSyncEvent,
+  clearLocalUnlockGuard,
+  clearPendingActiveModule,
+  clearPersistedScreenLock,
+  clearTabSessionUnlocked,
+  formatLockTimeLabel,
+  hasTabSessionUnlocked,
+  markTabSessionUnlocked,
+  probeOtherUnlockedTabs,
+  readPersistedScreenLock,
+  writePersistedScreenLock
+} from '../utils/screenLockSync';
 
 export const PREFERENCES_UPDATED_EVENT = 'cls-workhub-preferences-updated';
 
@@ -79,6 +92,11 @@ export interface PostgresSyncState {
   configured: boolean;
   connected: boolean;
   authenticated: boolean;
+  locked: boolean;
+  lockedAtMs: number | null;
+  lockoutUntilMs: number;
+  failedUnlockAttempts: number;
+  sessionId: string | null;
   driver: 'postgres' | 'none';
   status: PostgresSyncStatus;
   lastSyncedAt: string | null;
@@ -158,11 +176,18 @@ class PostgresSyncService {
   private statusRetryAttempt = 0;
   private lastChangesPollAtMs = 0;
   private isPollingChanges = false;
+  private hasHydratedState = false;
+  private lockMutationSeq = 0;
 
   private state: PostgresSyncState = {
     configured: false,
     connected: false,
     authenticated: false,
+    locked: false,
+    lockedAtMs: null,
+    lockoutUntilMs: 0,
+    failedUnlockAttempts: 0,
+    sessionId: null,
     driver: 'none',
     status: 'checking',
     lastSyncedAt: null,
@@ -198,6 +223,10 @@ class PostgresSyncService {
 
   public isAuthenticatedSession(): boolean {
     return !this.state.configured || this.state.authenticated;
+  }
+
+  public hasHydratedServerState(): boolean {
+    return this.hasHydratedState;
   }
 
   private setState(patch: Partial<PostgresSyncState>): void {
@@ -245,7 +274,11 @@ class PostgresSyncService {
     setServerReminderMode(true);
 
     storageService.registerCloudConnectedChecker(
-      () => this.state.configured && this.state.authenticated && this.state.connected
+      () =>
+        this.state.configured &&
+        this.state.authenticated &&
+        !this.state.locked &&
+        this.state.connected
     );
     storageService.registerCloudMutationsHandler((ops) => {
       this.queueEntityMutations(ops);
@@ -385,6 +418,8 @@ class PostgresSyncService {
       return this.state;
     }
 
+    const lockSeqAtStart = this.lockMutationSeq;
+
     try {
       const [statusRes, dirRes] = await Promise.all([
         fetch('/api/db/status', {
@@ -429,10 +464,16 @@ class PostgresSyncService {
       if (parsed.kind === 'unconfigured') {
         this.stopPolling();
         this.deactivateServerHooks();
+        this.hasHydratedState = false;
         this.setState({
           configured: false,
           connected: false,
           authenticated: false,
+          locked: false,
+          lockedAtMs: null,
+          lockoutUntilMs: 0,
+          failedUnlockAttempts: 0,
+          sessionId: null,
           driver: 'none',
           status: 'unconfigured',
           publicStaffDirectory: [],
@@ -458,6 +499,8 @@ class PostgresSyncService {
           configured: true,
           connected: false,
           authenticated: false,
+          locked: false,
+          lockedAtMs: null,
           driver: 'postgres',
           status: 'error',
           serverBucketCount: parsed.bucketCount,
@@ -470,8 +513,19 @@ class PostgresSyncService {
       }
 
       // Restore HttpOnly cookie session across F5 / new tabs cleanly via /api/auth/session
+      const rawStatusObj =
+        rawStatusData && typeof rawStatusData === 'object' ? (rawStatusData as Record<string, unknown>) : {};
       let sessionUser = parsed.sessionUser;
       let sessionValid = parsed.authenticated;
+      let sessionLocked = Boolean(rawStatusObj.locked);
+      let lockedAtMs =
+        typeof rawStatusObj.lockedAtMs === 'number' && rawStatusObj.lockedAtMs > 0
+          ? rawStatusObj.lockedAtMs
+          : null;
+      let lockoutUntilMs =
+        typeof rawStatusObj.lockoutUntilMs === 'number' ? rawStatusObj.lockoutUntilMs : 0;
+      let failedAttempts = 0;
+      let sessionId = typeof rawStatusObj.sessionId === 'string' ? rawStatusObj.sessionId : null;
 
       if (sessionValid || this.inMemorySessionToken) {
         try {
@@ -484,9 +538,25 @@ class PostgresSyncService {
             this.saveSessionToken(String(sessionJson.token));
             sessionUser = sessionJson.sessionUser || sessionUser;
             sessionValid = true;
+            sessionLocked = Boolean(sessionJson.locked);
+            lockedAtMs =
+              typeof sessionJson.lockedAtMs === 'number' && sessionJson.lockedAtMs > 0
+                ? sessionJson.lockedAtMs
+                : null;
+            lockoutUntilMs =
+              typeof sessionJson.lockoutUntilMs === 'number' ? sessionJson.lockoutUntilMs : 0;
+            failedAttempts =
+              typeof sessionJson.failedAttempts === 'number' ? sessionJson.failedAttempts : 0;
+            sessionId =
+              typeof sessionJson.sessionId === 'string' ? sessionJson.sessionId : sessionId;
           } else {
             sessionValid = false;
             sessionUser = null;
+            sessionLocked = false;
+            lockedAtMs = null;
+            lockoutUntilMs = 0;
+            failedAttempts = 0;
+            sessionId = null;
           }
         } catch {
           // If transient error while checking cookie, fallback to status parsed result
@@ -495,12 +565,21 @@ class PostgresSyncService {
 
       if (!sessionValid || !sessionUser) {
         this.saveSessionToken('');
+        this.hasHydratedState = false;
+        clearPersistedScreenLock();
+        clearPendingActiveModule();
+        clearTabSessionUnlocked();
         storageService.setAuthenticated(false);
         this.stopPolling();
         this.setState({
           configured: true,
           connected: true,
           authenticated: false,
+          locked: false,
+          lockedAtMs: null,
+          lockoutUntilMs: 0,
+          failedUnlockAttempts: 0,
+          sessionId: null,
           driver: 'postgres',
           status: 'needs_login',
           serverBucketCount: parsed.bucketCount,
@@ -515,10 +594,106 @@ class PostgresSyncService {
         return this.state;
       }
 
+      // Preserve optimistic lock triggered by the user while startup status check was in flight
+      if (this.lockMutationSeq !== lockSeqAtStart && this.state.locked) {
+        sessionLocked = true;
+        lockedAtMs = this.state.lockedAtMs || Date.now();
+      }
+
+      // Sync basic user identity safely without hydrating protected buckets when locked
+      const dirProfile = directory.find((d) => d.id === sessionUser!.id);
+      if (dirProfile) {
+        storageService.setCurrentUser({
+          ...storageService.getCurrentUser(),
+          id: dirProfile.id,
+          name: dirProfile.name,
+          role: dirProfile.role,
+          department: dirProfile.department || 'Khoa Cận Lâm Sàng',
+          title: (dirProfile.title as User['title']) || (dirProfile.role as User['title']),
+          avatar: dirProfile.avatar || ''
+        });
+      }
+
+      const persistedBefore = readPersistedScreenLock();
+      const tabUnlocked = hasTabSessionUnlocked(sessionId, sessionUser.id);
+      if (sessionLocked || !tabUnlocked) {
+        const shouldEnforceServerLock = !sessionLocked && !tabUnlocked;
+        const resolvedLockAt =
+          lockedAtMs ||
+          (persistedBefore?.locked && persistedBefore.userId === sessionUser.id && persistedBefore.lockedAtMs > 0
+            ? persistedBefore.lockedAtMs
+            : Date.now());
+        this.stopPolling();
+        clearTabSessionUnlocked();
+        writePersistedScreenLock({
+          locked: true,
+          mode: 'server',
+          userId: sessionUser.id,
+          userName: dirProfile?.name || sessionUser.name,
+          userRole: dirProfile?.role || sessionUser.role,
+          userTitle: dirProfile?.title,
+          userDepartment: dirProfile?.department,
+          userAvatar: dirProfile?.avatar,
+          lockedAtMs: resolvedLockAt,
+          failedAttempts,
+          lockoutUntilMs
+        });
+        this.setState({
+          configured: true,
+          connected: true,
+          authenticated: true,
+          locked: true,
+          lockedAtMs: resolvedLockAt,
+          lockoutUntilMs,
+          failedUnlockAttempts: failedAttempts,
+          sessionId,
+          driver: 'postgres',
+          status: 'synced',
+          serverBucketCount: parsed.bucketCount,
+          serverReportArchiveCount: parsed.reportArchiveCount,
+          publicStaffDirectory: directory,
+          sessionUserId: sessionUser.id || null,
+          sessionUserName: sessionUser.name || null,
+          sessionUserRole: sessionUser.role || null,
+          errorMessage: null
+        });
+        storageService.setAuthenticated(true);
+
+        if (shouldEnforceServerLock) {
+          const seqAtProbe = this.lockMutationSeq;
+          void probeOtherUnlockedTabs(70).then((hasActiveUnlockedPeer) => {
+            if (
+              hasActiveUnlockedPeer ||
+              this.lockMutationSeq !== seqAtProbe ||
+              !this.state.locked ||
+              !this.state.authenticated
+            ) {
+              return;
+            }
+            void fetch('/api/auth/lock', {
+              method: 'POST',
+              headers: this.authHeaders({ 'Content-Type': 'application/json' }),
+              credentials: 'include',
+              keepalive: true
+            }).catch(() => {});
+          });
+        }
+        return this.state;
+      }
+
+      if (persistedBefore?.mode === 'server' && persistedBefore.userId === sessionUser.id) {
+        clearPersistedScreenLock();
+      }
+
       this.setState({
         configured: true,
         connected: true,
         authenticated: true,
+        locked: false,
+        lockedAtMs: null,
+        lockoutUntilMs: 0,
+        failedUnlockAttempts: 0,
+        sessionId,
         driver: 'postgres',
         status: 'syncing',
         serverBucketCount: parsed.bucketCount,
@@ -532,7 +707,9 @@ class PostgresSyncService {
 
       await this.hydrateInitialFromServer(sessionUser.id);
       storageService.setAuthenticated(true);
-      this.startPolling();
+      if (!this.state.locked) {
+        this.startPolling();
+      }
       return this.state;
     } catch {
       this.setState({
@@ -574,11 +751,21 @@ class PostgresSyncService {
         };
       }
 
+      this.lockMutationSeq += 1;
+      clearPersistedScreenLock();
+      clearLocalUnlockGuard();
+      const loginSessionId = typeof json.sessionId === 'string' ? json.sessionId : null;
+      markTabSessionUnlocked(loginSessionId, json.user?.id || userId);
       this.saveSessionToken(json.token);
       this.activateStorageHooks();
 
       this.setState({
         authenticated: true,
+        locked: false,
+        lockedAtMs: null,
+        lockoutUntilMs: 0,
+        failedUnlockAttempts: 0,
+        sessionId: loginSessionId,
         connected: true,
         status: 'syncing',
         sessionUserId: json.user?.id || userId,
@@ -645,10 +832,20 @@ class PostgresSyncService {
         };
       }
 
+      this.lockMutationSeq += 1;
+      clearPersistedScreenLock();
+      clearLocalUnlockGuard();
+      const adminSessionId = typeof json.sessionId === 'string' ? json.sessionId : null;
+      markTabSessionUnlocked(adminSessionId, json.user?.id || 'USR-ADMIN');
       this.saveSessionToken(json.token);
       this.activateStorageHooks();
       this.setState({
         authenticated: true,
+        locked: false,
+        lockedAtMs: null,
+        lockoutUntilMs: 0,
+        failedUnlockAttempts: 0,
+        sessionId: adminSessionId,
         connected: true,
         requiresInitialSetup: false,
         status: 'syncing',
@@ -690,20 +887,440 @@ class PostgresSyncService {
     }
   }
 
-  public async logout(): Promise<void> {
-    const logoutHeaders = this.authHeaders();
+  private handleServerLockedSignal(data?: { lockedAtMs?: number; lockoutUntilMs?: number }): void {
+    const lockedAtMs =
+      typeof data?.lockedAtMs === 'number' && data.lockedAtMs > 0 ? data.lockedAtMs : Date.now();
+    const lockoutUntilMs =
+      typeof data?.lockoutUntilMs === 'number' ? data.lockoutUntilMs : 0;
+    this.lockMutationSeq += 1;
+    this.stopPolling();
+    clearTabSessionUnlocked();
+    const curUser = storageService.getCurrentUser();
+    const userId = this.state.sessionUserId || curUser.id;
+    if (userId) {
+      writePersistedScreenLock({
+        locked: true,
+        mode: 'server',
+        userId,
+        userName: curUser.name || this.state.sessionUserName || undefined,
+        userRole: curUser.role || this.state.sessionUserRole || undefined,
+        userTitle: curUser.title,
+        userDepartment: curUser.department,
+        userAvatar: curUser.avatar,
+        lockedAtMs,
+        failedAttempts: this.state.failedUnlockAttempts || 0,
+        lockoutUntilMs
+      });
+    }
+    this.setState({
+      locked: true,
+      lockedAtMs,
+      lockoutUntilMs
+    });
+  }
+
+  public async lockScreen(user?: User): Promise<{ success: boolean; lockedAtMs: number }> {
+    const activeUser = user || storageService.getCurrentUser();
+    const nowMs = Date.now();
+    this.lockMutationSeq += 1;
+    clearTabSessionUnlocked();
+
+    if (!this.state.configured) {
+      writePersistedScreenLock({
+        locked: true,
+        mode: 'local',
+        userId: activeUser.id,
+        userName: activeUser.name,
+        userRole: activeUser.role,
+        userTitle: activeUser.title,
+        userDepartment: activeUser.department,
+        userAvatar: activeUser.avatar,
+        lockedAtMs: nowMs,
+        failedAttempts: 0,
+        lockoutUntilMs: 0
+      });
+      storageService.logAudit('SCREEN_LOCK', 'User', undefined, {
+        userId: activeUser.id,
+        name: activeUser.name,
+        lockedAt: formatLockTimeLabel(nowMs)
+      });
+      broadcastAuthSyncEvent({
+        type: 'LOCK',
+        userId: activeUser.id,
+        userName: activeUser.name,
+        userRole: activeUser.role,
+        userTitle: activeUser.title,
+        userDepartment: activeUser.department,
+        userAvatar: activeUser.avatar,
+        mode: 'local',
+        lockedAtMs: nowMs,
+        lockedAtLabel: formatLockTimeLabel(nowMs)
+      });
+      this.setState({ locked: true, lockedAtMs: nowMs });
+      return { success: true, lockedAtMs: nowMs };
+    }
+
+    // Flush pending sync mutations BEFORE locking the server session so final changes are saved
+    await this.flushPendingSync().catch(() => {});
+    this.stopPolling();
+
+    writePersistedScreenLock({
+      locked: true,
+      mode: 'server',
+      userId: activeUser.id,
+      userName: activeUser.name,
+      userRole: activeUser.role,
+      userTitle: activeUser.title,
+      userDepartment: activeUser.department,
+      userAvatar: activeUser.avatar,
+      lockedAtMs: nowMs,
+      failedAttempts: this.state.failedUnlockAttempts || 0,
+      lockoutUntilMs: this.state.lockoutUntilMs || 0
+    });
+    this.setState({
+      locked: true,
+      lockedAtMs: nowMs
+    });
+
+    broadcastAuthSyncEvent({
+      type: 'LOCK',
+      userId: activeUser.id,
+      userName: activeUser.name,
+      userRole: activeUser.role,
+      userTitle: activeUser.title,
+      userDepartment: activeUser.department,
+      userAvatar: activeUser.avatar,
+      mode: 'server',
+      lockedAtMs: nowMs,
+      lockedAtLabel: formatLockTimeLabel(nowMs)
+    });
+
+    try {
+      const res = await fetch('/api/auth/lock', {
+        method: 'POST',
+        headers: this.authHeaders({ 'Content-Type': 'application/json' }),
+        credentials: 'include',
+        keepalive: true
+      });
+      const json = await res.json().catch(() => null);
+      if (res.status === 401) {
+        await this.logout();
+        return { success: false, lockedAtMs: nowMs };
+      }
+      if (res.ok && json?.lockedAtMs) {
+        const srvLockedAt = Number(json.lockedAtMs);
+        writePersistedScreenLock({
+          locked: true,
+          mode: 'server',
+          userId: activeUser.id,
+          userName: activeUser.name,
+          userRole: activeUser.role,
+          userTitle: activeUser.title,
+          userDepartment: activeUser.department,
+          userAvatar: activeUser.avatar,
+          lockedAtMs: srvLockedAt,
+          failedAttempts: this.state.failedUnlockAttempts || 0,
+          lockoutUntilMs: this.state.lockoutUntilMs || 0
+        });
+        this.setState({
+          locked: true,
+          lockedAtMs: srvLockedAt,
+          sessionId: typeof json.sessionId === 'string' ? json.sessionId : this.state.sessionId
+        });
+        return { success: true, lockedAtMs: srvLockedAt };
+      }
+    } catch {
+      // Keep client lock active fail-closed even on transient network hiccup
+    }
+    return { success: true, lockedAtMs: nowMs };
+  }
+
+  public async unlockScreen(password: string): Promise<{
+    success: boolean;
+    message: string;
+    user?: User;
+    sessionRevoked?: boolean;
+    retryAfterSeconds?: number;
+    lockoutUntilMs?: number;
+    failedAttempts?: number;
+  }> {
+    if (!this.state.configured) {
+      return { success: false, message: 'Chế độ cục bộ xử lý mở khóa nội bộ.' };
+    }
+
+    try {
+      const res = await fetch('/api/auth/unlock', {
+        method: 'POST',
+        headers: this.authHeaders({ 'Content-Type': 'application/json' }),
+        credentials: 'include',
+        body: JSON.stringify({ password })
+      });
+      const json = await res.json().catch(() => null);
+
+      if (res.status === 429) {
+        const lockoutUntilMs =
+          typeof json?.lockoutUntilMs === 'number'
+            ? json.lockoutUntilMs
+            : Date.now() + (Number(json?.retryAfterSeconds || 30) * 1000);
+        const failedAttempts = Number(json?.failedAttempts || this.state.failedUnlockAttempts || 5);
+        const curUser = storageService.getCurrentUser();
+        writePersistedScreenLock({
+          locked: true,
+          mode: 'server',
+          userId: this.state.sessionUserId || curUser.id,
+          userName: curUser.name,
+          userRole: curUser.role,
+          userTitle: curUser.title,
+          userDepartment: curUser.department,
+          userAvatar: curUser.avatar,
+          lockedAtMs: this.state.lockedAtMs || Date.now(),
+          failedAttempts,
+          lockoutUntilMs
+        });
+        this.setState({ lockoutUntilMs, failedUnlockAttempts: failedAttempts });
+        return {
+          success: false,
+          message: json?.error || 'Quá nhiều lần nhập sai mật khẩu.',
+          retryAfterSeconds: Number(json?.retryAfterSeconds || 30),
+          lockoutUntilMs,
+          failedAttempts
+        };
+      }
+
+      if (res.status === 401 && !json?.unlockFailed) {
+        await this.logout();
+        return {
+          success: false,
+          sessionRevoked: true,
+          message:
+            json?.error ||
+            'Phiên đăng nhập đã hết hạn hoặc bị thu hồi. Vui lòng đăng nhập lại từ đầu.'
+        };
+      }
+
+      if (!res.ok || !json?.success || !json?.token) {
+        const failedAttempts = Number(json?.failedAttempts || 0);
+        const curUser = storageService.getCurrentUser();
+        if (failedAttempts > 0) {
+          writePersistedScreenLock({
+            locked: true,
+            mode: 'server',
+            userId: this.state.sessionUserId || curUser.id,
+            userName: curUser.name,
+            userRole: curUser.role,
+            userTitle: curUser.title,
+            userDepartment: curUser.department,
+            userAvatar: curUser.avatar,
+            lockedAtMs: this.state.lockedAtMs || Date.now(),
+            failedAttempts,
+            lockoutUntilMs: 0
+          });
+          this.setState({ failedUnlockAttempts: failedAttempts });
+        }
+        return {
+          success: false,
+          message: json?.error || 'Mật khẩu mở khóa không chính xác.',
+          failedAttempts
+        };
+      }
+
+      this.lockMutationSeq += 1;
+      clearPersistedScreenLock();
+      clearLocalUnlockGuard();
+      this.saveSessionToken(String(json.token));
+      this.activateStorageHooks();
+
+      const unlockedUserId = json.user?.id || this.state.sessionUserId || storageService.getCurrentUser().id;
+      const unlockedSessionId =
+        typeof json.sessionId === 'string' ? json.sessionId : this.state.sessionId;
+      markTabSessionUnlocked(unlockedSessionId, unlockedUserId);
+      this.setState({
+        authenticated: true,
+        locked: false,
+        lockedAtMs: null,
+        lockoutUntilMs: 0,
+        failedUnlockAttempts: 0,
+        sessionId: unlockedSessionId,
+        connected: true,
+        status: this.hasHydratedState ? 'synced' : 'syncing',
+        sessionUserId: unlockedUserId,
+        sessionUserName: json.user?.name || this.state.sessionUserName,
+        sessionUserRole: json.user?.role || this.state.sessionUserRole,
+        errorMessage: null
+      });
+
+      if (!this.hasHydratedState) {
+        await this.hydrateInitialFromServer(unlockedUserId);
+      } else {
+        void this.pollChanges(true);
+      }
+      this.startPolling();
+
+      const allUsers = storageService.getUsers();
+      const matched =
+        allUsers.find((u) => u.id === unlockedUserId) ||
+        ({
+          id: unlockedUserId,
+          name: json.user?.name || storageService.getCurrentUser().name,
+          email: '',
+          role: json.user?.role || storageService.getCurrentUser().role,
+          department: json.user?.department || 'Khoa Cận Lâm Sàng',
+          title: json.user?.title || json.user?.role || 'Cán bộ',
+          avatar: json.user?.avatar || ''
+        } as User);
+
+      storageService.setCurrentUser(matched);
+      storageService.setAuthenticated(true);
+
+      broadcastAuthSyncEvent({
+        type: 'UNLOCK',
+        userId: matched.id
+      });
+
+      return {
+        success: true,
+        message: `Đã mở khóa phiên làm việc của ${matched.name}.`,
+        user: matched
+      };
+    } catch (err) {
+      return {
+        success: false,
+        message: err instanceof Error ? err.message : 'Lỗi kết nối khi mở khóa màn hình.'
+      };
+    }
+  }
+
+  public async syncAfterExternalUnlock(): Promise<boolean> {
+    if (!this.state.configured) {
+      this.setState({ locked: false, lockedAtMs: null, lockoutUntilMs: 0, failedUnlockAttempts: 0 });
+      return true;
+    }
+    try {
+      const sessionRes = await fetch('/api/auth/session', {
+        headers: this.authHeaders(),
+        credentials: 'include'
+      });
+      const sessionJson = await sessionRes.json().catch(() => null);
+      if (!sessionJson?.authenticated || !sessionJson?.token) {
+        await this.logout();
+        return false;
+      }
+      if (sessionJson.locked) {
+        return false;
+      }
+      this.lockMutationSeq += 1;
+      clearPersistedScreenLock();
+      this.saveSessionToken(String(sessionJson.token));
+      const extSessionId =
+        typeof sessionJson.sessionId === 'string' ? sessionJson.sessionId : this.state.sessionId;
+      markTabSessionUnlocked(extSessionId, sessionJson.sessionUser?.id || this.state.sessionUserId || '');
+      this.setState({
+        authenticated: true,
+        locked: false,
+        lockedAtMs: null,
+        lockoutUntilMs: 0,
+        failedUnlockAttempts: 0,
+        sessionId: extSessionId
+      });
+      if (!this.hasHydratedState) {
+        await this.hydrateInitialFromServer(sessionJson.sessionUser?.id || undefined);
+      } else {
+        void this.pollChanges(true);
+      }
+      this.startPolling();
+      storageService.setAuthenticated(true);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  public applyExternalCrossTabLock(lockedAtMs?: number, lockoutUntilMs?: number): void {
+    const resolvedLockedAt =
+      typeof lockedAtMs === 'number' && lockedAtMs > 0 ? lockedAtMs : Date.now();
+    this.lockMutationSeq += 1;
+    this.stopPolling();
+    clearTabSessionUnlocked();
+    if (!this.state.configured) {
+      this.setState({
+        locked: true,
+        lockedAtMs: resolvedLockedAt,
+        lockoutUntilMs: typeof lockoutUntilMs === 'number' ? lockoutUntilMs : this.state.lockoutUntilMs
+      });
+      return;
+    }
+    this.handleServerLockedSignal({
+      lockedAtMs: resolvedLockedAt,
+      lockoutUntilMs: typeof lockoutUntilMs === 'number' ? lockoutUntilMs : this.state.lockoutUntilMs
+    });
+  }
+
+  public resetSessionFromExternalLogout(): void {
+    this.lockMutationSeq += 1;
     this.stopPolling();
     this.clearPendingTimers();
     this.revokeCachedBlobUrls();
     this.preferencesCache = {};
+    this.hasHydratedState = false;
+    clearPersistedScreenLock();
+    clearLocalUnlockGuard();
+    clearPendingActiveModule();
+    clearTabSessionUnlocked();
     this.saveSessionToken('');
     storageService.setAuthenticated(false);
+    if (this.state.configured) {
+      this.setState({
+        authenticated: false,
+        locked: false,
+        lockedAtMs: null,
+        lockoutUntilMs: 0,
+        failedUnlockAttempts: 0,
+        sessionId: null,
+        status: 'needs_login',
+        sessionUserId: null,
+        sessionUserName: null,
+        sessionUserRole: null
+      });
+    } else {
+      this.setState({
+        locked: false,
+        lockedAtMs: null,
+        lockoutUntilMs: 0,
+        failedUnlockAttempts: 0
+      });
+    }
+  }
+
+  public async logout(): Promise<void> {
+    const logoutHeaders = this.authHeaders();
+    const prevUserId = this.state.sessionUserId || storageService.getCurrentUser()?.id;
+    this.lockMutationSeq += 1;
+    this.stopPolling();
+    this.clearPendingTimers();
+    this.revokeCachedBlobUrls();
+    this.preferencesCache = {};
+    this.hasHydratedState = false;
+    clearPersistedScreenLock();
+    clearLocalUnlockGuard();
+    clearPendingActiveModule();
+    clearTabSessionUnlocked();
+    this.saveSessionToken('');
+    storageService.setAuthenticated(false);
+    broadcastAuthSyncEvent({
+      type: 'LOGOUT',
+      userId: prevUserId
+    });
     void import('../utils/pwaUtils').then(({ clearProtectedRuntimeCaches }) =>
       clearProtectedRuntimeCaches()
     );
     if (this.state.configured) {
       this.setState({
         authenticated: false,
+        locked: false,
+        lockedAtMs: null,
+        lockoutUntilMs: 0,
+        failedUnlockAttempts: 0,
+        sessionId: null,
         status: 'needs_login',
         sessionUserId: null,
         sessionUserName: null,
@@ -718,6 +1335,13 @@ class PostgresSyncService {
       } catch {
         // ignore network errors during logout
       }
+    } else {
+      this.setState({
+        locked: false,
+        lockedAtMs: null,
+        lockoutUntilMs: 0,
+        failedUnlockAttempts: 0
+      });
     }
   }
 
@@ -919,7 +1543,7 @@ class PostgresSyncService {
   }
 
   public async hydrateInitialFromServer(sessionUserId?: string): Promise<void> {
-    if (!this.state.configured || !this.state.authenticated || this.isHydrating) return;
+    if (!this.state.configured || !this.state.authenticated || this.state.locked || this.isHydrating) return;
     this.isHydrating = true;
 
     try {
@@ -928,12 +1552,23 @@ class PostgresSyncService {
         credentials: 'include'
       });
 
+      if (res.status === 423) {
+        const lockedData = await res.json().catch(() => null);
+        this.handleServerLockedSignal(lockedData || undefined);
+        return;
+      }
+
       if (res.status === 401) {
         this.saveSessionToken('');
+        this.hasHydratedState = false;
+        clearPersistedScreenLock();
+        clearPendingActiveModule();
         storageService.setAuthenticated(false);
         this.stopPolling();
         this.setState({
           authenticated: false,
+          locked: false,
+          lockedAtMs: null,
           status: 'needs_login',
           sessionUserId: null,
           sessionUserName: null,
@@ -985,6 +1620,7 @@ class PostgresSyncService {
         hydrateServerReminderLogs(data.reminderLogs);
       }
 
+      this.hasHydratedState = true;
       this.setState({
         status: 'synced',
         connected: true,
@@ -1011,6 +1647,7 @@ class PostgresSyncService {
       typeof AbortController === 'undefined' ||
       !this.state.configured ||
       !this.state.authenticated ||
+      this.state.locked ||
       this.streamAbortController
     ) {
       return;
@@ -1028,7 +1665,12 @@ class PostgresSyncService {
       if (this.state.liveStreamConnected) {
         this.setState({ liveStreamConnected: false });
       }
-      if (controller.signal.aborted || !this.state.configured || !this.state.authenticated) {
+      if (
+        controller.signal.aborted ||
+        !this.state.configured ||
+        !this.state.authenticated ||
+        this.state.locked
+      ) {
         return;
       }
       const delays = [3000, 6000, 12000, 25000, 45000];
@@ -1081,7 +1723,25 @@ class PostgresSyncService {
         void this.flushFailedRetries();
       } else if (eventName === 'change') {
         try {
-          const payload = JSON.parse(dataText || '{}') as { updatedAtMs?: number };
+          const payload = JSON.parse(dataText || '{}') as {
+            type?: string;
+            updatedAtMs?: number;
+            meta?: Record<string, string>;
+          };
+          if (payload?.type === 'session_lock') {
+            if (!this.state.sessionId || !payload.meta?.sid || payload.meta.sid === this.state.sessionId) {
+              this.handleServerLockedSignal({
+                lockedAtMs: payload.meta?.lockedAtMs ? Number(payload.meta.lockedAtMs) : Date.now()
+              });
+            }
+            return;
+          }
+          if (payload?.type === 'session_unlock') {
+            if (!this.state.sessionId || !payload.meta?.sid || payload.meta.sid === this.state.sessionId) {
+              void this.syncAfterExternalUnlock();
+            }
+            return;
+          }
           if (payload?.updatedAtMs && payload.updatedAtMs <= this.lastServerTimeMs) {
             return;
           }
@@ -1108,15 +1768,29 @@ class PostgresSyncService {
           signal: controller.signal
         });
 
+        if (res.status === 423) {
+          if (this.streamAbortController === controller) {
+            this.streamAbortController = null;
+          }
+          const lockedData = await res.json().catch(() => null);
+          this.handleServerLockedSignal(lockedData || undefined);
+          return;
+        }
+
         if (res.status === 401) {
           if (this.streamAbortController === controller) {
             this.streamAbortController = null;
           }
           this.saveSessionToken('');
+          this.hasHydratedState = false;
+          clearPersistedScreenLock();
+          clearPendingActiveModule();
           storageService.setAuthenticated(false);
           this.stopPolling();
           this.setState({
             authenticated: false,
+            locked: false,
+            lockedAtMs: null,
             liveStreamConnected: false,
             status: 'needs_login',
             sessionUserId: null,
@@ -1247,12 +1921,13 @@ class PostgresSyncService {
   }
 
   private startPolling(): void {
+    if (this.state.locked) return;
     this.connectLiveStream();
     if (this.pollTimer !== null) return;
 
     // Adaptive safety-net poll: 60s when SSE live stream is connected, 15s fallback when disconnected
     this.pollTimer = window.setInterval(() => {
-      if (document.visibilityState !== 'visible' || isRateLimitCooldownActive()) return;
+      if (this.state.locked || document.visibilityState !== 'visible' || isRateLimitCooldownActive()) return;
       void this.flushFailedRetries();
       const minCadenceMs = this.state.liveStreamConnected ? 60000 : 15000;
       if (Date.now() - this.lastChangesPollAtMs >= minCadenceMs) {
@@ -1334,6 +2009,7 @@ class PostgresSyncService {
     if (
       !this.state.configured ||
       !this.state.authenticated ||
+      this.state.locked ||
       this.isHydrating ||
       this.isPollingChanges
     ) {
@@ -1350,6 +2026,12 @@ class PostgresSyncService {
         credentials: 'include'
       });
 
+      if (res.status === 423) {
+        const lockedData = await res.json().catch(() => null);
+        this.handleServerLockedSignal(lockedData || undefined);
+        return;
+      }
+
       if (res.status === 429) {
         markHttpRateLimited(res.headers.get('retry-after'));
         return;
@@ -1357,10 +2039,15 @@ class PostgresSyncService {
 
       if (res.status === 401) {
         this.saveSessionToken('');
+        this.hasHydratedState = false;
+        clearPersistedScreenLock();
+        clearPendingActiveModule();
         storageService.setAuthenticated(false);
         this.stopPolling();
         this.setState({
           authenticated: false,
+          locked: false,
+          lockedAtMs: null,
           status: 'needs_login',
           sessionUserId: null,
           sessionUserName: null,

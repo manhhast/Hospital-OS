@@ -48,14 +48,29 @@ export const LeaveAutoSyncControl: React.FC<LeaveAutoSyncControlProps> = ({
     }
   }, [normalizedInterval, isPreset]);
 
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+
   useEffect(() => {
     const syncState = () => {
       setRuntimeStatus(googleLeaveSheetService.getAutoSyncStatusSnapshot());
+      setNowMs(Date.now());
     };
     syncState();
     const unsub = googleLeaveSheetService.subscribeAutoSyncStatus(syncState);
-    return () => unsub();
+    const unsubCfg = googleLeaveSheetService.subscribeAppsScriptConfig(syncState);
+    return () => {
+      unsub();
+      unsubCfg();
+    };
   }, []);
+
+  useEffect(() => {
+    if (!enabled) return;
+    const id = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 10000);
+    return () => window.clearInterval(id);
+  }, [enabled]);
 
   const commitCustomDraft = (raw: string) => {
     const parsed = Number(raw.trim());
@@ -71,7 +86,9 @@ export const LeaveAutoSyncControl: React.FC<LeaveAutoSyncControlProps> = ({
   };
 
   const selectValue = isCustomMode || !isPreset ? 'custom' : String(normalizedInterval);
-  const nextRunText = enabled ? formatNextRunTime(runtimeStatus.nextSyncAtMs) : '';
+  const nextSyncMs = runtimeStatus.nextSyncAtMs;
+  const isDueOrOverdue = Boolean(enabled && nextSyncMs !== null && nextSyncMs <= nowMs);
+  const nextRunText = enabled && !isDueOrOverdue ? formatNextRunTime(nextSyncMs) : '';
 
   return (
     <div className="inline-flex flex-wrap items-center gap-2 text-xs">
@@ -163,13 +180,32 @@ export const LeaveAutoSyncControl: React.FC<LeaveAutoSyncControlProps> = ({
               <Clock className="w-3 h-3 shrink-0" />
               <span className="truncate">{runtimeStatus.lastError}</span>
             </span>
+          ) : isDueOrOverdue ? (
+            <span
+              title={
+                runtimeStatus.serverAutoSyncActive
+                  ? 'Hệ thống máy chủ đang tự động xử lý đồng bộ theo chu kỳ (kể cả khi đóng ứng dụng).'
+                  : 'Đang chuẩn bị đồng bộ theo chu kỳ...'
+              }
+              className="inline-flex items-center gap-1 text-[11px] font-medium text-[#1976D2] dark:text-sky-400 whitespace-nowrap"
+            >
+              <Clock className="w-3 h-3 shrink-0" />
+              <span>Đang đến hạn đồng bộ...</span>
+            </span>
           ) : nextRunText ? (
             <span
-              title={`Hệ thống tự động cập nhật lại sau mỗi ${normalizedInterval} phút (vẫn có thể nhấn "Cập nhật Google Sheet" thủ công bất cứ lúc nào)`}
+              title={
+                runtimeStatus.serverAutoSyncActive
+                  ? `Máy chủ tự động cập nhật nền mỗi ${normalizedInterval} phút (ngay cả khi đóng ứng dụng hoặc khóa màn hình).`
+                  : `Hệ thống tự động cập nhật lại sau mỗi ${normalizedInterval} phút (vẫn có thể nhấn "Cập nhật Google Sheet" thủ công bất cứ lúc nào)`
+              }
               className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-400 tabular-nums whitespace-nowrap"
             >
               <Clock className="w-3 h-3 shrink-0" />
-              <span>Tự động lúc {nextRunText}</span>
+              <span>
+                Tự động lúc {nextRunText}
+                {runtimeStatus.serverAutoSyncActive ? ' (chạy nền 24/7)' : ''}
+              </span>
             </span>
           ) : null}
         </div>
