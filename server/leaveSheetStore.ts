@@ -3,31 +3,18 @@ import os from "os";
 import path from "path";
 import type { Express, Request, Response } from "express";
 import type { Pool } from "pg";
-import type { AppSettings, LeaveRequest, StaffProfile } from "../src/types/hospital";
 import {
-  buildLeaveScheduleWorkbookData,
   DEFAULT_SHARED_REPORT_SPREADSHEET_ID,
   DEFAULT_SHARED_REPORT_SPREADSHEET_URL,
   LEAVE_SHEET_TAB_MAIN,
-  normalizeUnifiedLeaveRequests,
 } from "../src/utils/leaveGoogleSheetFormatter";
-import { listAttendanceLeaveRequestsForServer } from "./attendanceStore";
 import {
   getSharedPgPool,
-  loadCloudBucketsForServer,
-  loadSettingsBucketWithMetaForServer,
   requireAppAuth,
   resolvePgRequestActor,
   sanitizePublicServerError,
-  updateLeaveSheetStateInSettingsDb,
 } from "./postgresSync";
 import { validateAppsScriptUrl } from "./weeklyRosterStore";
-
-const SAMPLE_DEMO_SHEET_ID = "1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms";
-const LEAVE_SHEET_AUTOSYNC_ADVISORY_LOCK_ID = 918273645;
-const LEAVE_SHEET_AUTOSYNC_TICK_MS = 20 * 1000;
-const LEAVE_SHEET_RETRY_BACKOFF_CAP_MS = 60 * 1000;
-const VN_TIMEZONE = "Asia/Ho_Chi_Minh";
 
 export interface LeaveSheetAppsScriptConfigState {
   hasAppsScriptUrl: boolean;
@@ -37,37 +24,15 @@ export interface LeaveSheetAppsScriptConfigState {
   lastSyncUrl?: string;
   updatedAtMs?: number;
   updatedByName?: string;
-  autoSyncEnabled?: boolean;
-  autoSyncIntervalMinutes?: number;
-  nextSyncAtMs?: number | null;
-  lastAutoSyncError?: string;
-  serverAutoSyncActive?: boolean;
-  isAutoSyncRunning?: boolean;
 }
 
-export interface LeaveSheetStoreData {
+interface LeaveSheetStoreData {
   appsScriptUrl: string;
   lastSyncedAt?: string;
   lastSyncUrl?: string;
   updatedAtMs: number;
   updatedById?: string;
   updatedByName?: string;
-  autoSyncEnabled?: boolean | null;
-  autoSyncIntervalMinutes?: number | null;
-  autoSyncUpdatedAtMs: number;
-  lastAutoSyncError?: string;
-  lastAutoSyncAttemptMs: number;
-}
-
-export interface ComputedLeaveAutoSyncSchedule {
-  enabled: boolean;
-  intervalMinutes: number;
-  hasAppsScriptUrl: boolean;
-  serverAutoSyncActive: boolean;
-  lastSyncedAt?: string;
-  lastSyncedMs: number;
-  dueNow: boolean;
-  nextSyncAtMs: number | null;
 }
 
 const FILE_STORE_PATH = path.join(os.tmpdir(), "cls-leave-sheet-config.json");
@@ -79,189 +44,11 @@ const ALLOWED_APPS_SCRIPT_HOSTS = new Set([
 let fileStoreCache: LeaveSheetStoreData | null = null;
 let fileStoreQueue: Promise<unknown> = Promise.resolve();
 let pgSchemaReady: Promise<void> | null = null;
-let autoSyncIntervalTimer: NodeJS.Timeout | null = null;
-let autoSyncStartupTimer: NodeJS.Timeout | null = null;
-let isAutoSyncTickRunning = false;
-
-export function normalizeServerAutoSyncIntervalMinutes(raw?: unknown): number {
-  const num = Number(raw);
-  if (!Number.isFinite(num) || num <= 0) {
-    return 5;
-  }
-  return Math.min(1440, Math.max(1, Math.round(num)));
-}
-
-function getVNYearMonth(nowDate: Date = new Date()): { year: number; month: number } {
-  try {
-    const parts = new Intl.DateTimeFormat("en-CA", {
-      timeZone: VN_TIMEZONE,
-      year: "numeric",
-      month: "2-digit",
-    }).formatToParts(nowDate);
-    const y = Number(parts.find((p) => p.type === "year")?.value);
-    const m = Number(parts.find((p) => p.type === "month")?.value);
-    if (Number.isInteger(y) && Number.isInteger(m)) {
-      return { year: y, month: m };
-    }
-  } catch {
-    // fallback below
-  }
-  return { year: nowDate.getFullYear(), month: nowDate.getMonth() + 1 };
-}
-
-export function computeLeaveSheetAutoSyncSchedule(params: {
-  store: Pick<
-    LeaveSheetStoreData,
-    | "appsScriptUrl"
-    | "lastSyncedAt"
-    | "autoSyncEnabled"
-    | "autoSyncIntervalMinutes"
-    | "autoSyncUpdatedAtMs"
-    | "lastAutoSyncAttemptMs"
-  >;
-  settings?: Partial<AppSettings> | null;
-  settingsUpdatedAtMs?: number;
-  nowMs?: number;
-}): ComputedLeaveAutoSyncSchedule {
-  const nowMs = params.nowMs ?? Date.now();
-  const store = params.store;
-  const settings = params.settings || {};
-  const settingsUpdatedAtMs = Number(params.settingsUpdatedAtMs) || 0;
-  const storeAutoSyncUpdatedAtMs = Number(store.autoSyncUpdatedAtMs) || 0;
-
-  const preferSettings =
-    settingsUpdatedAtMs > storeAutoSyncUpdatedAtMs &&
-    typeof settings.autoSyncLeaveToGoogleSheet === "boolean";
-
-  let enabled: boolean;
-  if (preferSettings) {
-    enabled = Boolean(settings.autoSyncLeaveToGoogleSheet);
-  } else if (typeof store.autoSyncEnabled === "boolean") {
-    enabled = store.autoSyncEnabled;
-  } else {
-    enabled = Boolean(settings.autoSyncLeaveToGoogleSheet);
-  }
-
-  let intervalMinutes: number;
-  if (
-    settingsUpdatedAtMs > storeAutoSyncUpdatedAtMs &&
-    settings.autoSyncLeaveIntervalMinutes !== undefined
-  ) {
-    intervalMinutes = normalizeServerAutoSyncIntervalMinutes(settings.autoSyncLeaveIntervalMinutes);
-  } else if (typeof store.autoSyncIntervalMinutes === "number" && store.autoSyncIntervalMinutes > 0) {
-    intervalMinutes = normalizeServerAutoSyncIntervalMinutes(store.autoSyncIntervalMinutes);
-  } else {
-    intervalMinutes = normalizeServerAutoSyncIntervalMinutes(settings.autoSyncLeaveIntervalMinutes);
-  }
-
-  const storeSyncMs = store.lastSyncedAt ? Date.parse(store.lastSyncedAt) : NaN;
-  const settingsSyncMs = settings.leaveScheduleLastSyncedAt
-    ? Date.parse(String(settings.leaveScheduleLastSyncedAt))
-    : NaN;
-
-  let lastSyncedMs = 0;
-  let lastSyncedAt: string | undefined = undefined;
-  if (Number.isFinite(storeSyncMs) && storeSyncMs > 0) {
-    lastSyncedMs = storeSyncMs;
-    lastSyncedAt = store.lastSyncedAt;
-  }
-  if (Number.isFinite(settingsSyncMs) && settingsSyncMs > lastSyncedMs) {
-    lastSyncedMs = settingsSyncMs;
-    lastSyncedAt = String(settings.leaveScheduleLastSyncedAt);
-  }
-
-  const hasAppsScriptUrl = Boolean(String(store.appsScriptUrl || "").trim());
-  const serverAutoSyncActive = enabled && hasAppsScriptUrl;
-
-  if (!serverAutoSyncActive) {
-    return {
-      enabled,
-      intervalMinutes,
-      hasAppsScriptUrl,
-      serverAutoSyncActive: false,
-      lastSyncedAt,
-      lastSyncedMs,
-      dueNow: false,
-      nextSyncAtMs: null,
-    };
-  }
-
-  const intervalMs = intervalMinutes * 60 * 1000;
-  const retryBackoffMs = Math.min(intervalMs, LEAVE_SHEET_RETRY_BACKOFF_CAP_MS);
-  const lastAttemptMs = Number(store.lastAutoSyncAttemptMs) || 0;
-
-  if (lastSyncedMs <= 0) {
-    if (lastAttemptMs > 0 && lastAttemptMs + retryBackoffMs > nowMs) {
-      return {
-        enabled,
-        intervalMinutes,
-        hasAppsScriptUrl,
-        serverAutoSyncActive: true,
-        lastSyncedAt,
-        lastSyncedMs: 0,
-        dueNow: false,
-        nextSyncAtMs: lastAttemptMs + retryBackoffMs,
-      };
-    }
-    return {
-      enabled,
-      intervalMinutes,
-      hasAppsScriptUrl,
-      serverAutoSyncActive: true,
-      lastSyncedAt,
-      lastSyncedMs: 0,
-      dueNow: true,
-      nextSyncAtMs: nowMs,
-    };
-  }
-
-  const scheduledAtMs = lastSyncedMs + intervalMs;
-  if (nowMs < scheduledAtMs) {
-    return {
-      enabled,
-      intervalMinutes,
-      hasAppsScriptUrl,
-      serverAutoSyncActive: true,
-      lastSyncedAt,
-      lastSyncedMs,
-      dueNow: false,
-      nextSyncAtMs: scheduledAtMs,
-    };
-  }
-
-  if (lastAttemptMs > lastSyncedMs && lastAttemptMs + retryBackoffMs > nowMs) {
-    return {
-      enabled,
-      intervalMinutes,
-      hasAppsScriptUrl,
-      serverAutoSyncActive: true,
-      lastSyncedAt,
-      lastSyncedMs,
-      dueNow: false,
-      nextSyncAtMs: lastAttemptMs + retryBackoffMs,
-    };
-  }
-
-  return {
-    enabled,
-    intervalMinutes,
-    hasAppsScriptUrl,
-    serverAutoSyncActive: true,
-    lastSyncedAt,
-    lastSyncedMs,
-    dueNow: true,
-    nextSyncAtMs: nowMs,
-  };
-}
 
 function createDefaultStore(): LeaveSheetStoreData {
   return {
     appsScriptUrl: String(process.env.LEAVE_SHEET_APPS_SCRIPT_URL || "").trim(),
     updatedAtMs: 0,
-    autoSyncEnabled: null,
-    autoSyncIntervalMinutes: null,
-    autoSyncUpdatedAtMs: 0,
-    lastAutoSyncAttemptMs: 0,
   };
 }
 
@@ -281,16 +68,6 @@ function loadFileStore(): LeaveSheetStoreData {
         updatedAtMs: Number(parsed.updatedAtMs) || 0,
         updatedById: typeof parsed.updatedById === "string" ? parsed.updatedById : undefined,
         updatedByName: typeof parsed.updatedByName === "string" ? parsed.updatedByName : undefined,
-        autoSyncEnabled:
-          typeof parsed.autoSyncEnabled === "boolean" ? parsed.autoSyncEnabled : null,
-        autoSyncIntervalMinutes:
-          typeof parsed.autoSyncIntervalMinutes === "number"
-            ? normalizeServerAutoSyncIntervalMinutes(parsed.autoSyncIntervalMinutes)
-            : null,
-        autoSyncUpdatedAtMs: Number(parsed.autoSyncUpdatedAtMs) || 0,
-        lastAutoSyncError:
-          typeof parsed.lastAutoSyncError === "string" ? parsed.lastAutoSyncError : undefined,
-        lastAutoSyncAttemptMs: Number(parsed.lastAutoSyncAttemptMs) || 0,
       };
       return fileStoreCache;
     }
@@ -334,21 +111,8 @@ async function ensurePgSchema(pool: Pool): Promise<void> {
           last_sync_url TEXT,
           updated_at_ms BIGINT NOT NULL DEFAULT 0,
           updated_by_id TEXT,
-          updated_by_name TEXT,
-          auto_sync_enabled BOOLEAN,
-          auto_sync_interval_minutes INTEGER,
-          auto_sync_updated_at_ms BIGINT NOT NULL DEFAULT 0,
-          last_auto_sync_error TEXT,
-          last_auto_sync_attempt_ms BIGINT NOT NULL DEFAULT 0
+          updated_by_name TEXT
         );
-      `);
-      await pool.query(`
-        ALTER TABLE his_leave_sheet_config
-          ADD COLUMN IF NOT EXISTS auto_sync_enabled BOOLEAN,
-          ADD COLUMN IF NOT EXISTS auto_sync_interval_minutes INTEGER,
-          ADD COLUMN IF NOT EXISTS auto_sync_updated_at_ms BIGINT NOT NULL DEFAULT 0,
-          ADD COLUMN IF NOT EXISTS last_auto_sync_error TEXT,
-          ADD COLUMN IF NOT EXISTS last_auto_sync_attempt_ms BIGINT NOT NULL DEFAULT 0;
       `);
     })().catch((err) => {
       pgSchemaReady = null;
@@ -370,15 +134,8 @@ async function loadStoreState(pool: Pool | null): Promise<LeaveSheetStoreData> {
     updated_at_ms: string | number;
     updated_by_id: string | null;
     updated_by_name: string | null;
-    auto_sync_enabled: boolean | null;
-    auto_sync_interval_minutes: number | null;
-    auto_sync_updated_at_ms: string | number | null;
-    last_auto_sync_error: string | null;
-    last_auto_sync_attempt_ms: string | number | null;
   }>(
-    `SELECT apps_script_url, last_synced_at, last_sync_url, updated_at_ms, updated_by_id, updated_by_name,
-            auto_sync_enabled, auto_sync_interval_minutes, auto_sync_updated_at_ms,
-            last_auto_sync_error, last_auto_sync_attempt_ms
+    `SELECT apps_script_url, last_synced_at, last_sync_url, updated_at_ms, updated_by_id, updated_by_name
      FROM his_leave_sheet_config
      WHERE id = 'default'
      LIMIT 1`
@@ -396,14 +153,6 @@ async function loadStoreState(pool: Pool | null): Promise<LeaveSheetStoreData> {
     updatedAtMs: Number(row.updated_at_ms) || 0,
     updatedById: row.updated_by_id || undefined,
     updatedByName: row.updated_by_name || undefined,
-    autoSyncEnabled: typeof row.auto_sync_enabled === "boolean" ? row.auto_sync_enabled : null,
-    autoSyncIntervalMinutes:
-      typeof row.auto_sync_interval_minutes === "number" && row.auto_sync_interval_minutes > 0
-        ? normalizeServerAutoSyncIntervalMinutes(row.auto_sync_interval_minutes)
-        : null,
-    autoSyncUpdatedAtMs: Number(row.auto_sync_updated_at_ms) || 0,
-    lastAutoSyncError: row.last_auto_sync_error || undefined,
-    lastAutoSyncAttemptMs: Number(row.last_auto_sync_attempt_ms) || 0,
   };
 }
 
@@ -420,11 +169,6 @@ async function saveStoreState(
       store.updatedAtMs = updated.updatedAtMs;
       store.updatedById = updated.updatedById;
       store.updatedByName = updated.updatedByName;
-      store.autoSyncEnabled = updated.autoSyncEnabled;
-      store.autoSyncIntervalMinutes = updated.autoSyncIntervalMinutes;
-      store.autoSyncUpdatedAtMs = updated.autoSyncUpdatedAtMs;
-      store.lastAutoSyncError = updated.lastAutoSyncError;
-      store.lastAutoSyncAttemptMs = updated.lastAutoSyncAttemptMs;
       return updated;
     });
   }
@@ -433,21 +177,15 @@ async function saveStoreState(
   const updated = updater(current);
   await pool.query(
     `INSERT INTO his_leave_sheet_config (
-      id, apps_script_url, last_synced_at, last_sync_url, updated_at_ms, updated_by_id, updated_by_name,
-      auto_sync_enabled, auto_sync_interval_minutes, auto_sync_updated_at_ms, last_auto_sync_error, last_auto_sync_attempt_ms
-    ) VALUES ('default', $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+      id, apps_script_url, last_synced_at, last_sync_url, updated_at_ms, updated_by_id, updated_by_name
+    ) VALUES ('default', $1, $2, $3, $4, $5, $6)
     ON CONFLICT (id) DO UPDATE SET
       apps_script_url = EXCLUDED.apps_script_url,
       last_synced_at = EXCLUDED.last_synced_at,
       last_sync_url = EXCLUDED.last_sync_url,
       updated_at_ms = EXCLUDED.updated_at_ms,
       updated_by_id = EXCLUDED.updated_by_id,
-      updated_by_name = EXCLUDED.updated_by_name,
-      auto_sync_enabled = EXCLUDED.auto_sync_enabled,
-      auto_sync_interval_minutes = EXCLUDED.auto_sync_interval_minutes,
-      auto_sync_updated_at_ms = EXCLUDED.auto_sync_updated_at_ms,
-      last_auto_sync_error = EXCLUDED.last_auto_sync_error,
-      last_auto_sync_attempt_ms = EXCLUDED.last_auto_sync_attempt_ms`,
+      updated_by_name = EXCLUDED.updated_by_name`,
     [
       updated.appsScriptUrl,
       updated.lastSyncedAt ?? null,
@@ -455,11 +193,6 @@ async function saveStoreState(
       updated.updatedAtMs,
       updated.updatedById ?? null,
       updated.updatedByName ?? null,
-      updated.autoSyncEnabled ?? null,
-      updated.autoSyncIntervalMinutes ?? null,
-      updated.autoSyncUpdatedAtMs || 0,
-      updated.lastAutoSyncError ?? null,
-      updated.lastAutoSyncAttemptMs || 0,
     ]
   );
   return updated;
@@ -648,234 +381,21 @@ async function postLeaveSheetToAppsScriptSafely(
   throw new Error("Google Apps Script chuyển hướng quá nhiều lần.");
 }
 
-function resolvePreferredSpreadsheetIdFromSettings(
-  settings: Partial<AppSettings>,
-  year: number
-): string {
-  const leaveId = String(settings.leaveScheduleGoogleSheetId || "").trim();
-  if (leaveId && leaveId !== SAMPLE_DEMO_SHEET_ID) {
-    return leaveId;
-  }
-  const yearCfg = settings.reportGoogleSheetsByYear?.[String(year)];
-  const yearSheetId = String(yearCfg?.sheetId || "").trim();
-  if (yearSheetId && yearSheetId !== SAMPLE_DEMO_SHEET_ID) {
-    return yearSheetId;
-  }
-  const reportId = String(settings.reportGoogleSheetId || "").trim();
-  if (reportId && reportId !== SAMPLE_DEMO_SHEET_ID) {
-    return reportId;
-  }
-  return DEFAULT_SHARED_REPORT_SPREADSHEET_ID;
-}
-
-function buildConfigStateResponse(params: {
-  store: LeaveSheetStoreData;
-  schedule: ComputedLeaveAutoSyncSchedule;
-  canEditConfig: boolean;
-}): LeaveSheetAppsScriptConfigState {
-  const { store, schedule, canEditConfig } = params;
-  return {
-    hasAppsScriptUrl: Boolean(store.appsScriptUrl),
-    appsScriptUrl: canEditConfig ? store.appsScriptUrl : "",
-    canEditConfig,
-    lastSyncedAt: schedule.lastSyncedAt || store.lastSyncedAt,
-    lastSyncUrl: store.lastSyncUrl,
-    updatedAtMs: store.updatedAtMs || undefined,
-    updatedByName: store.updatedByName,
-    autoSyncEnabled: schedule.enabled,
-    autoSyncIntervalMinutes: schedule.intervalMinutes,
-    nextSyncAtMs: schedule.nextSyncAtMs,
-    lastAutoSyncError: store.lastAutoSyncError,
-    serverAutoSyncActive: schedule.serverAutoSyncActive,
-    isAutoSyncRunning: isAutoSyncTickRunning,
-  };
-}
-
-export async function runLeaveSheetAutoSyncTick(reason = "interval"): Promise<boolean> {
-  if (isAutoSyncTickRunning) return false;
-  const pool = getSharedPgPool();
-  if (!pool) {
-    // Only auto-run background scheduler when PostgreSQL store is active (or file store has both Apps Script & data)
-    return false;
-  }
-
-  isAutoSyncTickRunning = true;
-  let advisoryClient: import("pg").PoolClient | null = null;
-  let hasAdvisoryLock = false;
-
-  try {
-    await ensurePgSchema(pool);
-    advisoryClient = await pool.connect();
-    const lockRes = await advisoryClient.query<{ locked: boolean }>(
-      `SELECT pg_try_advisory_lock($1) AS locked`,
-      [LEAVE_SHEET_AUTOSYNC_ADVISORY_LOCK_ID]
-    );
-    hasAdvisoryLock = Boolean(lockRes.rows[0]?.locked);
-    if (!hasAdvisoryLock) {
-      return false;
-    }
-
-    const [store, settingsMeta] = await Promise.all([
-      loadStoreState(pool),
-      loadSettingsBucketWithMetaForServer(),
-    ]);
-    const schedule = computeLeaveSheetAutoSyncSchedule({
-      store,
-      settings: settingsMeta.settings,
-      settingsUpdatedAtMs: settingsMeta.updatedAtMs,
-      nowMs: Date.now(),
-    });
-
-    if (!schedule.serverAutoSyncActive || !schedule.dueNow) {
-      return false;
-    }
-
-    const attemptStartedAtMs = Date.now();
-    const [buckets, attLeaves] = await Promise.all([
-      loadCloudBucketsForServer(["leave_requests", "staff_profiles", "settings"]),
-      listAttendanceLeaveRequestsForServer().catch(() => []),
-    ]);
-    const hrLeaves = (Array.isArray(buckets.leave_requests)
-      ? buckets.leave_requests
-      : []) as unknown as LeaveRequest[];
-    const profiles = (Array.isArray(buckets.staff_profiles)
-      ? buckets.staff_profiles
-      : []) as unknown as StaffProfile[];
-    const latestSettings =
-      Array.isArray(buckets.settings) && buckets.settings[0]
-        ? (buckets.settings[0] as Partial<AppSettings>)
-        : settingsMeta.settings;
-
-    const unified = normalizeUnifiedLeaveRequests({
-      hrLeaveRequests: hrLeaves,
-      attendanceLeaveRequests: attLeaves,
-      profiles,
-    });
-    const nowDate = new Date();
-    const { year, month } = getVNYearMonth(nowDate);
-    const workbook = buildLeaveScheduleWorkbookData({
-      year,
-      month,
-      leaveRequests: unified,
-      attendanceLeaveRequests: attLeaves,
-      profiles,
-      nowDate,
-      timeZone: VN_TIMEZONE,
-    });
-    const mainTab = workbook.tabs[0];
-    const preferredSpreadsheetId = resolvePreferredSpreadsheetIdFromSettings(latestSettings, year);
-
-    try {
-      const syncResult = await postLeaveSheetToAppsScriptSafely(store.appsScriptUrl, {
-        action: "sync_leave_schedule",
-        spreadsheetId: preferredSpreadsheetId || DEFAULT_SHARED_REPORT_SPREADSHEET_ID,
-        ...mainTab,
-      });
-
-      const syncedAtIso = new Date().toISOString();
-      await saveStoreState(pool, (current) => ({
-        ...current,
-        lastSyncedAt: syncedAtIso,
-        lastSyncUrl: syncResult.spreadsheetUrl,
-        lastAutoSyncError: undefined,
-        lastAutoSyncAttemptMs: attemptStartedAtMs,
-      }));
-      await updateLeaveSheetStateInSettingsDb({
-        spreadsheetId: syncResult.spreadsheetId,
-        spreadsheetUrl: syncResult.spreadsheetUrl,
-        syncedAtIso,
-        year,
-        autoSyncEnabled: schedule.enabled,
-        autoSyncIntervalMinutes: schedule.intervalMinutes,
-        actorId: "SYS-LEAVE-SYNC",
-        actorName: "Tự động đồng bộ Lịch nghỉ",
-      });
-      console.log(
-        `[LeaveSheetAutoSync] Synced (${reason}) -> ${syncResult.spreadsheetId} (${workbook.syncedStaffCount} nhân sự, ${workbook.syncedApprovedRequestsCount} đơn, chu kỳ ${schedule.intervalMinutes} phút)`
-      );
-      return true;
-    } catch (syncErr) {
-      const cleanErr = sanitizePublicServerError(
-        syncErr,
-        "Không thể tự động cập nhật Google Sheet qua Apps Script."
-      );
-      await saveStoreState(pool, (current) => ({
-        ...current,
-        lastAutoSyncError: cleanErr,
-        lastAutoSyncAttemptMs: Date.now(),
-      }));
-      console.warn(`[LeaveSheetAutoSync] Sync failed (${reason}): ${cleanErr}`);
-      return false;
-    }
-  } catch (err) {
-    console.warn("[LeaveSheetAutoSync] Tick error:", (err as Error)?.message || err);
-    return false;
-  } finally {
-    if (advisoryClient) {
-      if (hasAdvisoryLock) {
-        await advisoryClient
-          .query(`SELECT pg_advisory_unlock($1)`, [LEAVE_SHEET_AUTOSYNC_ADVISORY_LOCK_ID])
-          .catch(() => {});
-      }
-      advisoryClient.release();
-    }
-    isAutoSyncTickRunning = false;
-  }
-}
-
-export function triggerLeaveSheetAutoSyncCatchUp(reason = "catchup"): void {
-  void runLeaveSheetAutoSyncTick(reason);
-}
-
-export function startLeaveSheetAutoSyncEngine(): void {
-  if (autoSyncIntervalTimer) return;
-  console.log("[LeaveSheetAutoSync] Server background auto-sync engine started (20s check)");
-  autoSyncStartupTimer = setTimeout(() => {
-    autoSyncStartupTimer = null;
-    void runLeaveSheetAutoSyncTick("startup_catchup");
-  }, 8000);
-  autoSyncStartupTimer.unref();
-
-  autoSyncIntervalTimer = setInterval(() => {
-    void runLeaveSheetAutoSyncTick("interval_20s");
-  }, LEAVE_SHEET_AUTOSYNC_TICK_MS);
-  autoSyncIntervalTimer.unref();
-}
-
-export function stopLeaveSheetAutoSyncEngine(): void {
-  if (autoSyncStartupTimer) {
-    clearTimeout(autoSyncStartupTimer);
-    autoSyncStartupTimer = null;
-  }
-  if (autoSyncIntervalTimer) {
-    clearInterval(autoSyncIntervalTimer);
-    autoSyncIntervalTimer = null;
-  }
-}
-
 export function registerLeaveSheetRoutes(app: Express): void {
   app.get("/api/leave-sheet/config", requireAppAuth, async (req: Request, res: Response) => {
     try {
       const actor = await resolveLeaveSheetActor(req);
       const pool = getSharedPgPool();
-      const [store, settingsMeta] = await Promise.all([
-        loadStoreState(pool),
-        loadSettingsBucketWithMetaForServer(),
-      ]);
-      const schedule = computeLeaveSheetAutoSyncSchedule({
-        store,
-        settings: settingsMeta.settings,
-        settingsUpdatedAtMs: settingsMeta.updatedAtMs,
-        nowMs: Date.now(),
-      });
-      if (schedule.dueNow) {
-        triggerLeaveSheetAutoSyncCatchUp("config_poll_overdue");
-      }
-      const data = buildConfigStateResponse({
-        store,
-        schedule,
+      const state = await loadStoreState(pool);
+      const data: LeaveSheetAppsScriptConfigState = {
+        hasAppsScriptUrl: Boolean(state.appsScriptUrl),
+        appsScriptUrl: actor.canEditConfig ? state.appsScriptUrl : "",
         canEditConfig: actor.canEditConfig,
-      });
+        lastSyncedAt: state.lastSyncedAt,
+        lastSyncUrl: state.lastSyncUrl,
+        updatedAtMs: state.updatedAtMs || undefined,
+        updatedByName: state.updatedByName,
+      };
       res.json({ success: true, data });
     } catch (err) {
       sendError(res, err, "Không thể tải cấu hình Apps Script Lịch đăng ký nghỉ.");
@@ -898,114 +418,32 @@ export function registerLeaveSheetRoutes(app: Express): void {
 
       const pool = getSharedPgPool();
       const now = Date.now();
-      const [saved, settingsMeta] = await Promise.all([
-        saveStoreState(pool, (current) => ({
-          ...current,
-          appsScriptUrl: check.normalizedUrl,
-          updatedAtMs: now,
-          updatedById: actor.actorId,
-          updatedByName: actor.actorName,
-          lastAutoSyncError: undefined,
-        })),
-        loadSettingsBucketWithMetaForServer(),
-      ]);
+      const saved = await saveStoreState(pool, (current) => ({
+        ...current,
+        appsScriptUrl: check.normalizedUrl,
+        updatedAtMs: now,
+        updatedById: actor.actorId,
+        updatedByName: actor.actorName,
+      }));
 
-      const schedule = computeLeaveSheetAutoSyncSchedule({
-        store: saved,
-        settings: settingsMeta.settings,
-        settingsUpdatedAtMs: settingsMeta.updatedAtMs,
-        nowMs: now,
-      });
-      if (schedule.dueNow) {
-        triggerLeaveSheetAutoSyncCatchUp("apps_script_saved");
-      }
-
-      const data = buildConfigStateResponse({
-        store: saved,
-        schedule,
+      const data: LeaveSheetAppsScriptConfigState = {
+        hasAppsScriptUrl: Boolean(saved.appsScriptUrl),
+        appsScriptUrl: saved.appsScriptUrl,
         canEditConfig: actor.canEditConfig,
-      });
+        lastSyncedAt: saved.lastSyncedAt,
+        lastSyncUrl: saved.lastSyncUrl,
+        updatedAtMs: saved.updatedAtMs,
+        updatedByName: saved.updatedByName,
+      };
       res.json({ success: true, data });
     } catch (err) {
       sendError(res, err, "Không thể lưu cấu hình Google Apps Script.");
     }
   });
 
-  app.put("/api/leave-sheet/auto-sync", requireAppAuth, async (req: Request, res: Response) => {
-    try {
-      const actor = await resolveLeaveSheetActor(req);
-      if (!actor.canEditConfig) {
-        return res.status(403).json({
-          success: false,
-          error: "Chỉ Quản trị viên hoặc người có quyền duyệt nghỉ mới được thay đổi lịch tự động đồng bộ Google Sheet.",
-        });
-      }
-
-      const body = (req.body || {}) as {
-        enabled?: unknown;
-        intervalMinutes?: unknown;
-      };
-      const enabled =
-        typeof body.enabled === "boolean" ? body.enabled : undefined;
-      const intervalMinutes =
-        body.intervalMinutes !== undefined
-          ? normalizeServerAutoSyncIntervalMinutes(body.intervalMinutes)
-          : undefined;
-
-      if (enabled === undefined && intervalMinutes === undefined) {
-        return res.status(400).json({
-          success: false,
-          error: "Thiếu thông số cấu hình tự động cập nhật Google Sheet.",
-        });
-      }
-
-      const pool = getSharedPgPool();
-      const now = Date.now();
-      const saved = await saveStoreState(pool, (current) => ({
-        ...current,
-        autoSyncEnabled: enabled !== undefined ? enabled : current.autoSyncEnabled,
-        autoSyncIntervalMinutes:
-          intervalMinutes !== undefined ? intervalMinutes : current.autoSyncIntervalMinutes,
-        autoSyncUpdatedAtMs: now,
-        lastAutoSyncError: enabled === false ? undefined : current.lastAutoSyncError,
-      }));
-
-      await updateLeaveSheetStateInSettingsDb({
-        autoSyncEnabled:
-          typeof saved.autoSyncEnabled === "boolean" ? saved.autoSyncEnabled : undefined,
-        autoSyncIntervalMinutes:
-          typeof saved.autoSyncIntervalMinutes === "number"
-            ? saved.autoSyncIntervalMinutes
-            : undefined,
-        actorId: actor.actorId,
-        actorName: actor.actorName,
-      });
-
-      const settingsMeta = await loadSettingsBucketWithMetaForServer();
-      const schedule = computeLeaveSheetAutoSyncSchedule({
-        store: saved,
-        settings: settingsMeta.settings,
-        settingsUpdatedAtMs: settingsMeta.updatedAtMs,
-        nowMs: now,
-      });
-      if (schedule.dueNow) {
-        triggerLeaveSheetAutoSyncCatchUp("auto_sync_config_updated");
-      }
-
-      const data = buildConfigStateResponse({
-        store: saved,
-        schedule,
-        canEditConfig: actor.canEditConfig,
-      });
-      res.json({ success: true, data });
-    } catch (err) {
-      sendError(res, err, "Không thể lưu cấu hình tự động đồng bộ Google Sheet.");
-    }
-  });
-
   app.post("/api/leave-sheet/sync", requireAppAuth, async (req: Request, res: Response) => {
     try {
-      const actor = await resolveLeaveSheetActor(req);
+      await resolveLeaveSheetActor(req);
       const body = (req.body || {}) as Record<string, unknown>;
       const tabTitle = String(body.tabTitle || LEAVE_SHEET_TAB_MAIN)
         .replace(/[\u0000-\u001F\u007F]/g, "")
@@ -1057,24 +495,12 @@ export function registerLeaveSheetRoutes(app: Express): void {
         mergeTitleCols: body.mergeTitleCols,
       });
 
-      const nowMs = Date.now();
-      const syncedAtIso = new Date(nowMs).toISOString();
+      const syncedAtIso = new Date().toISOString();
       await saveStoreState(pool, (current) => ({
         ...current,
         lastSyncedAt: syncedAtIso,
         lastSyncUrl: syncResult.spreadsheetUrl,
-        lastAutoSyncError: undefined,
-        lastAutoSyncAttemptMs: nowMs,
       }));
-      const { year } = getVNYearMonth();
-      await updateLeaveSheetStateInSettingsDb({
-        spreadsheetId: syncResult.spreadsheetId,
-        spreadsheetUrl: syncResult.spreadsheetUrl,
-        syncedAtIso,
-        year,
-        actorId: actor.actorId,
-        actorName: actor.actorName,
-      });
 
       res.json({
         success: true,

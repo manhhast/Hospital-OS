@@ -213,29 +213,25 @@ export const AnnualLeaveRequestTab: React.FC<AnnualLeaveRequestTabProps> = ({
 
   const handleToggleAutoSyncGoogleSheet = (enabled: boolean) => {
     const latest = storageService.getSettings();
-    const intervalMinutes = normalizeAutoSyncIntervalMinutes(
-      latest.autoSyncLeaveIntervalMinutes
-    );
     const next: AppSettings = {
       ...latest,
       autoSyncLeaveToGoogleSheet: enabled,
-      autoSyncLeaveIntervalMinutes: intervalMinutes,
+      autoSyncLeaveIntervalMinutes: normalizeAutoSyncIntervalMinutes(
+        latest.autoSyncLeaveIntervalMinutes
+      ),
     };
     storageService.saveSettings(next);
     setAppSettings(next);
-    void googleLeaveSheetService.saveAutoSyncConfig({ enabled, intervalMinutes }).catch(() => null);
   };
 
   const handleChangeAutoSyncIntervalMinutes = (minutes: number) => {
     const latest = storageService.getSettings();
-    const intervalMinutes = normalizeAutoSyncIntervalMinutes(minutes);
     const next: AppSettings = {
       ...latest,
-      autoSyncLeaveIntervalMinutes: intervalMinutes,
+      autoSyncLeaveIntervalMinutes: normalizeAutoSyncIntervalMinutes(minutes),
     };
     storageService.saveSettings(next);
     setAppSettings(next);
-    void googleLeaveSheetService.saveAutoSyncConfig({ intervalMinutes }).catch(() => null);
   };
 
   const handleManualSyncGoogleSheet = async () => {

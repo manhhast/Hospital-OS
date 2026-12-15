@@ -349,14 +349,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     };
     setSettings(normalizedSettings);
     storageService.saveSettings(normalizedSettings);
-    void googleLeaveSheetService
-      .saveAutoSyncConfig({
-        enabled: Boolean(normalizedSettings.autoSyncLeaveToGoogleSheet),
-        intervalMinutes: normalizeAutoSyncIntervalMinutes(
-          normalizedSettings.autoSyncLeaveIntervalMinutes
-        ),
-      })
-      .catch(() => null);
     if (cfg.url) {
       localStorage.setItem('google_sheet_url', cfg.url);
     }

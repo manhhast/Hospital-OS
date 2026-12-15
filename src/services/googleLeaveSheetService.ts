@@ -28,34 +28,6 @@ export function normalizeAutoSyncIntervalMinutes(raw?: unknown): number {
   return Math.min(1440, Math.max(1, Math.round(num)));
 }
 
-export function computeClientAutoSyncSchedule(params: {
-  lastSyncedAtIso?: string;
-  intervalMinutes?: number;
-  nowMs?: number;
-}): {
-  dueNow: boolean;
-  nextSyncAtMs: number;
-  delayMs: number;
-} {
-  const nowMs = params.nowMs ?? Date.now();
-  const intervalMs = normalizeAutoSyncIntervalMinutes(params.intervalMinutes) * 60 * 1000;
-  const parsedLastMs = params.lastSyncedAtIso ? Date.parse(params.lastSyncedAtIso) : NaN;
-  if (!Number.isFinite(parsedLastMs) || parsedLastMs <= 0) {
-    return {
-      dueNow: true,
-      nextSyncAtMs: nowMs,
-      delayMs: 0,
-    };
-  }
-  const nextSyncAtMs = parsedLastMs + intervalMs;
-  const delayMs = Math.max(0, nextSyncAtMs - nowMs);
-  return {
-    dueNow: delayMs === 0,
-    nextSyncAtMs,
-    delayMs,
-  };
-}
-
 export interface LeaveSheetAutoSyncStatus {
   enabled: boolean;
   intervalMinutes: number;
@@ -63,7 +35,6 @@ export interface LeaveSheetAutoSyncStatus {
   nextSyncAtMs: number | null;
   lastAutoSyncAtIso?: string;
   lastError?: string;
-  serverAutoSyncActive?: boolean;
 }
 
 export interface LeaveSheetAppsScriptConfigState {
@@ -74,12 +45,6 @@ export interface LeaveSheetAppsScriptConfigState {
   lastSyncUrl?: string;
   updatedAtMs?: number;
   updatedByName?: string;
-  autoSyncEnabled?: boolean;
-  autoSyncIntervalMinutes?: number;
-  nextSyncAtMs?: number | null;
-  lastAutoSyncError?: string;
-  serverAutoSyncActive?: boolean;
-  isAutoSyncRunning?: boolean;
 }
 
 export interface LeaveGoogleSheetSyncResult {
@@ -232,7 +197,6 @@ class GoogleLeaveSheetService {
   private activeSyncPromise: Promise<LeaveGoogleSheetSyncResult> | null = null;
   private autoSyncListeners = new Set<() => void>();
   private autoSyncTimerId: number | null = null;
-  private autoSyncWatchdogId: number | null = null;
   private schedulerStartedCount = 0;
   private schedulerUnsubStorage: (() => void) | null = null;
   private schedulerVisibilityHandler: (() => void) | null = null;
@@ -265,50 +229,15 @@ class GoogleLeaveSheetService {
     return { ...this.appsScriptConfig };
   }
 
-  private resolveLatestSyncedIso(settingsLastSyncedAt?: string): string | undefined {
-    const candidates = [
-      this.lastAutoSyncAtIso,
-      settingsLastSyncedAt,
-      this.appsScriptConfig.lastSyncedAt,
-    ].filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
-
-    let bestIso: string | undefined = undefined;
-    let bestMs = 0;
-    for (const iso of candidates) {
-      const ms = Date.parse(iso);
-      if (Number.isFinite(ms) && ms > bestMs) {
-        bestMs = ms;
-        bestIso = iso;
-      }
-    }
-    return bestIso;
-  }
-
   public getAutoSyncStatusSnapshot(): LeaveSheetAutoSyncStatus {
     const settings = storageService.getSettings();
-    const serverManaged = Boolean(this.appsScriptConfig.hasAppsScriptUrl);
-    const enabled = serverManaged && typeof this.appsScriptConfig.autoSyncEnabled === 'boolean'
-      ? this.appsScriptConfig.autoSyncEnabled
-      : Boolean(settings.autoSyncLeaveToGoogleSheet);
-    const intervalMinutes = normalizeAutoSyncIntervalMinutes(
-      serverManaged && this.appsScriptConfig.autoSyncIntervalMinutes
-        ? this.appsScriptConfig.autoSyncIntervalMinutes
-        : settings.autoSyncLeaveIntervalMinutes
-    );
-    const lastAutoSyncAtIso = this.resolveLatestSyncedIso(settings.leaveScheduleLastSyncedAt);
-    const serverNextMs =
-      serverManaged && typeof this.appsScriptConfig.nextSyncAtMs === 'number'
-        ? this.appsScriptConfig.nextSyncAtMs
-        : null;
-
     return {
-      enabled,
-      intervalMinutes,
-      isSyncing: Boolean(this.activeSyncPromise || (serverManaged && this.appsScriptConfig.isAutoSyncRunning)),
-      nextSyncAtMs: enabled ? (serverNextMs ?? this.nextAutoSyncAtMs) : null,
-      lastAutoSyncAtIso,
-      lastError: (serverManaged ? this.appsScriptConfig.lastAutoSyncError : undefined) || this.lastAutoSyncError,
-      serverAutoSyncActive: Boolean(serverManaged && enabled && this.appsScriptConfig.serverAutoSyncActive !== false),
+      enabled: Boolean(settings.autoSyncLeaveToGoogleSheet),
+      intervalMinutes: normalizeAutoSyncIntervalMinutes(settings.autoSyncLeaveIntervalMinutes),
+      isSyncing: Boolean(this.activeSyncPromise),
+      nextSyncAtMs: this.nextAutoSyncAtMs,
+      lastAutoSyncAtIso: this.lastAutoSyncAtIso || settings.leaveScheduleLastSyncedAt || undefined,
+      lastError: this.lastAutoSyncError,
     };
   }
 
@@ -320,7 +249,7 @@ class GoogleLeaveSheetService {
   }
 
   public isSyncInFlight(): boolean {
-    return Boolean(this.activeSyncPromise || this.appsScriptConfig.isAutoSyncRunning);
+    return Boolean(this.activeSyncPromise);
   }
 
   public hasAppsScriptConfigured(): boolean {
@@ -352,14 +281,9 @@ class GoogleLeaveSheetService {
     if (this.schedulerStartedCount <= 0) return;
 
     const settings = storageService.getSettings();
-    const serverManaged = Boolean(this.appsScriptConfig.hasAppsScriptUrl);
-    const enabled = serverManaged && typeof this.appsScriptConfig.autoSyncEnabled === 'boolean'
-      ? this.appsScriptConfig.autoSyncEnabled
-      : Boolean(settings.autoSyncLeaveToGoogleSheet);
+    const enabled = Boolean(settings.autoSyncLeaveToGoogleSheet);
     const intervalMinutes = normalizeAutoSyncIntervalMinutes(
-      serverManaged && this.appsScriptConfig.autoSyncIntervalMinutes
-        ? this.appsScriptConfig.autoSyncIntervalMinutes
-        : settings.autoSyncLeaveIntervalMinutes
+      settings.autoSyncLeaveIntervalMinutes
     );
     const isAuth = storageService.isAuthenticated();
 
@@ -374,58 +298,20 @@ class GoogleLeaveSheetService {
       return;
     }
 
-    const lastSyncedIso = this.resolveLatestSyncedIso(settings.leaveScheduleLastSyncedAt);
-
-    // When Apps Script is configured on the server, the server runs the authoritative 24/7 periodic sync.
-    // The browser only polls status cleanly around the expected server tick instead of duplicating writes.
-    if (serverManaged) {
-      const calc = computeClientAutoSyncSchedule({
-        lastSyncedAtIso: lastSyncedIso,
-        intervalMinutes,
-      });
-      const serverNextMs =
-        typeof this.appsScriptConfig.nextSyncAtMs === 'number'
-          ? this.appsScriptConfig.nextSyncAtMs
-          : calc.nextSyncAtMs;
-      const nextKey = `srv:${intervalMinutes}:${serverNextMs}:${lastSyncedIso || ''}`;
-      if (!forceResetCountdown && this.scheduledConfigKey === nextKey && this.autoSyncTimerId !== null) {
-        return;
-      }
-      this.scheduledConfigKey = nextKey;
-      this.clearAutoSyncTimer();
-      this.nextAutoSyncAtMs = serverNextMs;
-      const msUntilPoll = Math.max(2500, Math.min(30000, serverNextMs - Date.now() + 2500));
-      this.autoSyncTimerId = window.setTimeout(() => {
-        this.autoSyncTimerId = null;
-        void this.fetchAppsScriptConfig(true)
-          .catch(() => null)
-          .finally(() => {
-            this.scheduleNextAutoSyncCycle(true);
-          });
-      }, msUntilPoll);
-      this.notifyAutoSyncListeners();
-      return;
-    }
-
-    // Browser OAuth-only fallback: anchor countdown to lastSyncedAt so overdue syncs run promptly
-    const calc = computeClientAutoSyncSchedule({
-      lastSyncedAtIso: lastSyncedIso,
-      intervalMinutes,
-    });
-    const nextKey = `oauth:${intervalMinutes}:${lastSyncedIso || ''}`;
+    const nextKey = `on:${intervalMinutes}`;
     const configChanged = this.scheduledConfigKey !== nextKey;
     if (!configChanged && !forceResetCountdown && this.autoSyncTimerId !== null) {
       return;
     }
 
     this.scheduledConfigKey = nextKey;
+    const intervalMs = intervalMinutes * 60 * 1000;
     this.clearAutoSyncTimer();
-    this.nextAutoSyncAtMs = calc.nextSyncAtMs;
-    const delayMs = calc.dueNow ? 1500 : Math.min(calc.delayMs, 2147483647);
+    this.nextAutoSyncAtMs = Date.now() + intervalMs;
     this.autoSyncTimerId = window.setTimeout(() => {
       this.autoSyncTimerId = null;
       void this.executeBackgroundAutoSyncTick();
-    }, delayMs);
+    }, intervalMs);
     this.notifyAutoSyncListeners();
   }
 
@@ -453,12 +339,6 @@ class GoogleLeaveSheetService {
     try {
       if (!this.configLoadedOnce) {
         await this.fetchAppsScriptConfig().catch(() => null);
-      }
-      if (this.appsScriptConfig.hasAppsScriptUrl) {
-        // Server handles Apps Script sync automatically; refresh status instead of running duplicate client sync
-        await this.fetchAppsScriptConfig(true).catch(() => null);
-        this.scheduleNextAutoSyncCycle(true);
-        return;
       }
       if (!this.hasAnySyncChannelReady()) {
         this.lastAutoSyncError = 'Chưa cài Apps Script hoặc chưa đăng nhập Google để ghi Sheet.';
@@ -492,50 +372,18 @@ class GoogleLeaveSheetService {
       });
       this.schedulerVisibilityHandler = () => {
         if (document.visibilityState !== 'visible') return;
-        const status = this.getAutoSyncStatusSnapshot();
-        if (!status.enabled || !storageService.isAuthenticated()) return;
-        if (this.appsScriptConfig.hasAppsScriptUrl) {
-          void this.fetchAppsScriptConfig(true).then(() => {
-            this.scheduleNextAutoSyncCycle(true);
-          });
-          return;
-        }
+        const settings = storageService.getSettings();
         if (
-          status.nextSyncAtMs !== null &&
-          Date.now() >= status.nextSyncAtMs &&
+          settings.autoSyncLeaveToGoogleSheet &&
+          storageService.isAuthenticated() &&
+          this.nextAutoSyncAtMs !== null &&
+          Date.now() >= this.nextAutoSyncAtMs &&
           !this.activeSyncPromise
         ) {
           void this.executeBackgroundAutoSyncTick();
         }
       };
       document.addEventListener('visibilitychange', this.schedulerVisibilityHandler);
-
-      this.autoSyncWatchdogId = window.setInterval(() => {
-        if (this.schedulerStartedCount <= 0 || !storageService.isAuthenticated()) return;
-        const status = this.getAutoSyncStatusSnapshot();
-        if (!status.enabled) return;
-        if (this.appsScriptConfig.hasAppsScriptUrl) {
-          if (status.nextSyncAtMs !== null && Date.now() >= status.nextSyncAtMs - 1000) {
-            void this.fetchAppsScriptConfig(true).then(() => {
-              this.scheduleNextAutoSyncCycle(true);
-            });
-          }
-          return;
-        }
-        if (
-          status.nextSyncAtMs !== null &&
-          Date.now() >= status.nextSyncAtMs &&
-          !this.activeSyncPromise
-        ) {
-          void this.executeBackgroundAutoSyncTick();
-        }
-      }, 20000);
-
-      void this.fetchAppsScriptConfig(true)
-        .catch(() => null)
-        .finally(() => {
-          this.scheduleNextAutoSyncCycle(true);
-        });
       this.scheduleNextAutoSyncCycle(true);
     }
 
@@ -546,10 +394,6 @@ class GoogleLeaveSheetService {
       this.schedulerStartedCount = Math.max(0, this.schedulerStartedCount - 1);
       if (this.schedulerStartedCount === 0) {
         this.clearAutoSyncTimer();
-        if (this.autoSyncWatchdogId !== null) {
-          window.clearInterval(this.autoSyncWatchdogId);
-          this.autoSyncWatchdogId = null;
-        }
         if (this.schedulerUnsubStorage) {
           this.schedulerUnsubStorage();
           this.schedulerUnsubStorage = null;
@@ -594,43 +438,6 @@ class GoogleLeaveSheetService {
     });
   }
 
-  private applyServerConfigPayload(data: Record<string, unknown>): void {
-    this.appsScriptConfig = {
-      hasAppsScriptUrl: Boolean(data.hasAppsScriptUrl),
-      appsScriptUrl: String(data.appsScriptUrl || ''),
-      canEditConfig: Boolean(data.canEditConfig),
-      lastSyncedAt: typeof data.lastSyncedAt === 'string' && data.lastSyncedAt ? data.lastSyncedAt : undefined,
-      lastSyncUrl: typeof data.lastSyncUrl === 'string' && data.lastSyncUrl ? data.lastSyncUrl : undefined,
-      updatedAtMs: typeof data.updatedAtMs === 'number' ? data.updatedAtMs : undefined,
-      updatedByName: typeof data.updatedByName === 'string' && data.updatedByName ? data.updatedByName : undefined,
-      autoSyncEnabled: typeof data.autoSyncEnabled === 'boolean' ? data.autoSyncEnabled : undefined,
-      autoSyncIntervalMinutes:
-        typeof data.autoSyncIntervalMinutes === 'number'
-          ? normalizeAutoSyncIntervalMinutes(data.autoSyncIntervalMinutes)
-          : undefined,
-      nextSyncAtMs: typeof data.nextSyncAtMs === 'number' ? data.nextSyncAtMs : null,
-      lastAutoSyncError:
-        typeof data.lastAutoSyncError === 'string' && data.lastAutoSyncError
-          ? data.lastAutoSyncError
-          : undefined,
-      serverAutoSyncActive: Boolean(data.serverAutoSyncActive),
-      isAutoSyncRunning: Boolean(data.isAutoSyncRunning),
-    };
-    if (this.appsScriptConfig.lastSyncedAt) {
-      const serverMs = Date.parse(this.appsScriptConfig.lastSyncedAt);
-      const localMs = this.lastAutoSyncAtIso ? Date.parse(this.lastAutoSyncAtIso) : 0;
-      if (Number.isFinite(serverMs) && serverMs > (Number.isFinite(localMs) ? localMs : 0)) {
-        this.lastAutoSyncAtIso = this.appsScriptConfig.lastSyncedAt;
-      }
-    }
-    this.configLoadedOnce = true;
-    this.notifyConfigListeners();
-    this.notifyAutoSyncListeners();
-    if (this.schedulerStartedCount > 0) {
-      this.scheduleNextAutoSyncCycle(true);
-    }
-  }
-
   public async fetchAppsScriptConfig(
     forceRefresh = false
   ): Promise<LeaveSheetAppsScriptConfigState> {
@@ -650,7 +457,17 @@ class GoogleLeaveSheetService {
         });
         const json = await res.json().catch(() => null);
         if (res.ok && json?.success && json?.data) {
-          this.applyServerConfigPayload(json.data as Record<string, unknown>);
+          this.appsScriptConfig = {
+            hasAppsScriptUrl: Boolean(json.data.hasAppsScriptUrl),
+            appsScriptUrl: String(json.data.appsScriptUrl || ''),
+            canEditConfig: Boolean(json.data.canEditConfig),
+            lastSyncedAt: json.data.lastSyncedAt || undefined,
+            lastSyncUrl: json.data.lastSyncUrl || undefined,
+            updatedAtMs: typeof json.data.updatedAtMs === 'number' ? json.data.updatedAtMs : undefined,
+            updatedByName: json.data.updatedByName || undefined,
+          };
+          this.configLoadedOnce = true;
+          this.notifyConfigListeners();
         } else if (res.status === 401 || res.status === 403) {
           this.configLoadedOnce = true;
         }
@@ -679,39 +496,17 @@ class GoogleLeaveSheetService {
     if (!res.ok || !json?.success || !json?.data) {
       throw new Error(json?.error || `Không thể lưu cấu hình Apps Script (HTTP ${res.status}).`);
     }
-    this.applyServerConfigPayload(json.data as Record<string, unknown>);
-    return this.getAppsScriptConfigSnapshot();
-  }
-
-  public async saveAutoSyncConfig(params: {
-    enabled?: boolean;
-    intervalMinutes?: number;
-  }): Promise<LeaveSheetAppsScriptConfigState | null> {
-    if (!postgresSyncService.isActiveBackend() || !storageService.isAuthenticated()) {
-      return null;
-    }
-    const res = await fetch('/api/leave-sheet/auto-sync', {
-      method: 'PUT',
-      headers: {
-        'Content-Type': 'application/json',
-        ...postgresSyncService.getAuthHeaders(),
-      },
-      credentials: 'include',
-      body: JSON.stringify({
-        ...(typeof params.enabled === 'boolean' ? { enabled: params.enabled } : {}),
-        ...(params.intervalMinutes !== undefined
-          ? { intervalMinutes: normalizeAutoSyncIntervalMinutes(params.intervalMinutes) }
-          : {}),
-      }),
-    });
-    const json = await res.json().catch(() => null);
-    if (!res.ok || !json?.success || !json?.data) {
-      if (res.status === 403 || res.status === 401) {
-        return null;
-      }
-      throw new Error(json?.error || `Không thể lưu lịch tự động đồng bộ (HTTP ${res.status}).`);
-    }
-    this.applyServerConfigPayload(json.data as Record<string, unknown>);
+    this.appsScriptConfig = {
+      hasAppsScriptUrl: Boolean(json.data.hasAppsScriptUrl),
+      appsScriptUrl: String(json.data.appsScriptUrl || ''),
+      canEditConfig: Boolean(json.data.canEditConfig),
+      lastSyncedAt: json.data.lastSyncedAt || undefined,
+      lastSyncUrl: json.data.lastSyncUrl || undefined,
+      updatedAtMs: typeof json.data.updatedAtMs === 'number' ? json.data.updatedAtMs : undefined,
+      updatedByName: json.data.updatedByName || undefined,
+    };
+    this.configLoadedOnce = true;
+    this.notifyConfigListeners();
     return this.getAppsScriptConfigSnapshot();
   }
 
@@ -2002,13 +1797,8 @@ class GoogleLeaveSheetService {
 
     try {
       const result = await runPromise;
-      this.lastAutoSyncAtIso = result.syncedAtIso;
       this.lastAutoSyncError = undefined;
-      if (
-        this.schedulerStartedCount > 0 &&
-        (storageService.getSettings().autoSyncLeaveToGoogleSheet ||
-          this.appsScriptConfig.autoSyncEnabled)
-      ) {
+      if (this.schedulerStartedCount > 0 && storageService.getSettings().autoSyncLeaveToGoogleSheet) {
         this.scheduleNextAutoSyncCycle(true);
       }
       return result;
@@ -2085,20 +1875,10 @@ class GoogleLeaveSheetService {
         syncedAtIso: string;
       };
       const syncedAtIso = data.syncedAtIso || new Date().toISOString();
-      const syncedMs = Date.parse(syncedAtIso) || Date.now();
-      const intervalMins = normalizeAutoSyncIntervalMinutes(
-        this.appsScriptConfig.autoSyncIntervalMinutes ?? settings.autoSyncLeaveIntervalMinutes
-      );
-      const isEnabled =
-        typeof this.appsScriptConfig.autoSyncEnabled === 'boolean'
-          ? this.appsScriptConfig.autoSyncEnabled
-          : Boolean(settings.autoSyncLeaveToGoogleSheet);
       this.appsScriptConfig = {
         ...this.appsScriptConfig,
         lastSyncedAt: syncedAtIso,
         lastSyncUrl: data.spreadsheetUrl,
-        lastAutoSyncError: undefined,
-        nextSyncAtMs: isEnabled ? syncedMs + intervalMins * 60 * 1000 : null,
       };
       this.notifyConfigListeners();
       this.persistLeaveSyncSettings(
