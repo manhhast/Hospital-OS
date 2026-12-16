@@ -19,6 +19,10 @@ import {
   dispatchTaskReminder
 } from '../../utils/operationalAlerts';
 import { formatDateVN } from '../../utils/dateUtils';
+import {
+  DEFAULT_AUTO_LOCK_IDLE_SETTING,
+  type AutoLockIdleSetting
+} from '../../utils/screenLockSync';
 import headerClsBackdrop from '../../assets/images/header_cls_backdrop_1796218376187.jpg';
 
 interface HeaderProps {
@@ -34,6 +38,8 @@ interface HeaderProps {
   activeModule: string;
   onOpenAuth: (mode: 'login' | 'change-password' | 'forgot-password') => void;
   onQuickLock?: () => void;
+  autoLockIdleSetting?: AutoLockIdleSetting;
+  onChangeAutoLockIdleSetting?: (next: AutoLockIdleSetting) => void;
   onShowToast?: (title: string, message: string, type: 'success' | 'error' | 'warning' | 'info') => void;
   onOpenMobileMenu?: () => void;
   onOpenInstallDialog?: () => void;
@@ -52,6 +58,8 @@ export const Header: React.FC<HeaderProps> = ({
   activeModule,
   onOpenAuth,
   onQuickLock,
+  autoLockIdleSetting = DEFAULT_AUTO_LOCK_IDLE_SETTING,
+  onChangeAutoLockIdleSetting,
   onShowToast,
   onOpenMobileMenu,
   onOpenInstallDialog
@@ -727,6 +735,76 @@ export const Header: React.FC<HeaderProps> = ({
                       Cấu hình
                     </button>
                   )}
+                </div>
+              )}
+
+              {/* Personal Auto-Lock Idle Quick Setting */}
+              {onChangeAutoLockIdleSetting && (
+                <div className="mb-3 p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200/80 dark:border-slate-700/80 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <Clock className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                      <span className="text-[11px] font-bold text-slate-700 dark:text-slate-200 truncate">
+                        Tự động khóa khi không dùng
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={autoLockIdleSetting.enabled}
+                      aria-label="Bật hoặc tắt tự động khóa khi không sử dụng"
+                      onClick={() =>
+                        onChangeAutoLockIdleSetting({
+                          ...autoLockIdleSetting,
+                          enabled: !autoLockIdleSetting.enabled
+                        })
+                      }
+                      className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors cursor-pointer ${
+                        autoLockIdleSetting.enabled
+                          ? 'bg-[#1976D2] border-[#1976D2]'
+                          : 'bg-slate-200 dark:bg-slate-700 border-slate-300 dark:border-slate-600'
+                      }`}
+                    >
+                      <span
+                        className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-2xs transition-transform ${
+                          autoLockIdleSetting.enabled ? 'translate-x-4' : 'translate-x-0.5'
+                        }`}
+                      />
+                    </button>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[10.5px] text-slate-500 dark:text-slate-400">
+                      {autoLockIdleSetting.enabled
+                        ? `Đang bật (${autoLockIdleSetting.minutes} phút)`
+                        : 'Đang tắt'}
+                    </span>
+                    <div className="inline-flex items-center gap-1">
+                      {([5, 10] as const).map((mins) => {
+                        const selected = autoLockIdleSetting.minutes === mins;
+                        return (
+                          <button
+                            key={mins}
+                            type="button"
+                            onClick={() =>
+                              onChangeAutoLockIdleSetting({
+                                ...autoLockIdleSetting,
+                                minutes: mins
+                              })
+                            }
+                            className={`px-2 py-0.5 rounded-md text-[10.5px] font-bold border transition-colors cursor-pointer tabular-nums ${
+                              selected
+                                ? autoLockIdleSetting.enabled
+                                  ? 'bg-[#1976D2] text-white border-[#1976D2]'
+                                  : 'bg-[#EAF4FF] text-[#155A9C] border-[#1976D2]/30 dark:bg-blue-950/60 dark:text-blue-300 dark:border-blue-800'
+                                : 'bg-white text-slate-600 border-slate-200 hover:border-[#1976D2]/40 dark:bg-slate-900 dark:text-slate-300 dark:border-slate-700'
+                            }`}
+                          >
+                            {mins} phút
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
                 </div>
               )}
 

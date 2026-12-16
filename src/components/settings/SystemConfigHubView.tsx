@@ -19,6 +19,7 @@ import { SettingsView } from './SettingsView';
 import { TelegramSettingsView } from './TelegramSettingsView';
 import { AuditLogView } from '../audit/AuditLogView';
 import { GASArchitectureView } from '../gas/GASArchitectureView';
+import type { AutoLockIdleSetting } from '../../utils/screenLockSync';
 
 export type ConfigModuleId =
   | 'settings'
@@ -104,6 +105,8 @@ interface SystemConfigHubViewProps {
   onConfirmAction: (title: string, message: string, onConfirm: () => void, isDanger?: boolean) => void;
   themeMode: 'light' | 'dark' | 'system';
   onChangeThemeMode: (mode: 'light' | 'dark' | 'system') => void;
+  autoLockIdleSetting: AutoLockIdleSetting;
+  onChangeAutoLockIdleSetting: (next: AutoLockIdleSetting) => void;
 }
 
 export const SystemConfigHubView: React.FC<SystemConfigHubViewProps> = ({
@@ -114,7 +117,9 @@ export const SystemConfigHubView: React.FC<SystemConfigHubViewProps> = ({
   onShowToast,
   onConfirmAction,
   themeMode,
-  onChangeThemeMode
+  onChangeThemeMode,
+  autoLockIdleSetting,
+  onChangeAutoLockIdleSetting
 }) => {
   const currentUser = storageService.getCurrentUser();
   const actorAccess = resolveEffectiveUserAccess(
@@ -217,6 +222,8 @@ export const SystemConfigHubView: React.FC<SystemConfigHubViewProps> = ({
             onConfirmAction={onConfirmAction}
             themeMode={themeMode}
             onChangeThemeMode={onChangeThemeMode}
+            autoLockIdleSetting={autoLockIdleSetting}
+            onChangeAutoLockIdleSetting={onChangeAutoLockIdleSetting}
             onNavigateConfigTab={onSelectTab}
           />
         )}

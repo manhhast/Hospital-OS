@@ -17,6 +17,12 @@ import {
   telegramManager,
   verifyTelegramWebhookRequest,
 } from "./server/telegramBot";
+import { searchHospitalDocumentsAndBlobs } from "./server/ai/documentExtractor";
+import {
+  buildAiActorScopeFromInputs,
+  canActorViewEquipmentOrRoom,
+  extractArraysFromLiveContext,
+} from "./server/ai/rbacFilter";
 import {
   canSessionUpdateGlobalContext,
   consumeFixedWindowRateLimit,
@@ -40,7 +46,12 @@ import {
 } from "./server/scheduledAlerts";
 import { registerAttendanceRoutes } from "./server/attendanceStore";
 import { registerWeeklyRosterRoutes } from "./server/weeklyRosterStore";
-import { registerLeaveSheetRoutes } from "./server/leaveSheetStore";
+import {
+  registerLeaveSheetRoutes,
+  startLeaveSheetAutoSyncEngine,
+  stopLeaveSheetAutoSyncEngine,
+  triggerLeaveSheetAutoSyncCatchUp,
+} from "./server/leaveSheetStore";
 
 function getRequestHostLabel(req: express.Request): string {
   const fwd = String(req.headers["x-forwarded-host"] || "").split(",")[0].trim();
@@ -104,6 +115,7 @@ app.get("/api/health", (req, res) => {
   if (nowMs - lastHealthWakeTickAt >= 15000) {
     lastHealthWakeTickAt = nowMs;
     triggerScheduledAlertsCatchUp();
+    triggerLeaveSheetAutoSyncCatchUp("health_ping");
   }
   res.json({
     status: "ok",
@@ -429,11 +441,139 @@ app.post("/api/telegram/webhook", async (req, res) => {
 });
 
 // ==========================================
+// TELEGRAM 2-STEP OTP PAIRING ROUTES
+// ==========================================
+async function resolveAuthenticatedActorForHttp(req: express.Request, effectiveContext?: any) {
+  const session = (req as { pgSession?: { userId?: string; name?: string; role?: string } }).pgSession;
+  let userId = session?.userId ? String(session.userId).trim() : undefined;
+  let userName = session?.name ? String(session.name).trim() : undefined;
+  let linkedStaffUserId: string | undefined;
+
+  if (isPostgresConfigured()) {
+    try {
+      const pgActor = await resolvePgRequestActor(req);
+      if (pgActor?.actorAccess?.userId) {
+        userId = pgActor.actorAccess.userId;
+      }
+      if (pgActor?.actorAccess?.userName || pgActor?.session?.name) {
+        userName = pgActor.actorAccess.userName || pgActor.session?.name || userName;
+      }
+      const dbLinked = (pgActor?.matchedDbUser as { linkedStaffUserId?: string } | undefined)?.linkedStaffUserId;
+      if (typeof dbLinked === "string" && dbLinked.trim()) {
+        linkedStaffUserId = dbLinked.trim();
+      }
+    } catch {
+      // ignore actor lookup errors
+    }
+  }
+
+  if (!userId && effectiveContext?.currentUser?.id) {
+    userId = String(effectiveContext.currentUser.id).trim();
+  }
+  if (!userName && effectiveContext?.currentUser?.name) {
+    userName = String(effectiveContext.currentUser.name).trim();
+  }
+  if (!linkedStaffUserId && effectiveContext?.currentUser?.linkedStaffUserId) {
+    linkedStaffUserId = String(effectiveContext.currentUser.linkedStaffUserId).trim();
+  }
+
+  return {
+    userId: userId || "",
+    userName: userName || "Cán bộ Khoa CLS",
+    linkedStaffUserId,
+  };
+}
+
+app.post("/api/telegram/pairing-code", requireAppAuth, async (req, res) => {
+  try {
+    telegramManager.updateHostLabel(getRequestHostLabel(req));
+    const actor = await resolveAuthenticatedActorForHttp(req, telegramManager.getLiveContext());
+    if (!actor.userId) {
+      return res.status(401).json({
+        success: false,
+        error: "Không xác định được tài khoản đang đăng nhập để tạo mã OTP.",
+      });
+    }
+    const created = await telegramManager.createPairingCodeForUser({
+      userId: actor.userId,
+      userName: actor.userName,
+      linkedStaffUserId: actor.linkedStaffUserId,
+    });
+    res.json({
+      success: true,
+      data: {
+        ...created,
+        userId: actor.userId,
+        userName: actor.userName,
+      },
+    });
+  } catch (error: any) {
+    res.status(500).json({
+      success: false,
+      error: sanitizePublicServerError(error, "Không thể tạo mã xác thực Telegram OTP"),
+    });
+  }
+});
+
+app.get("/api/telegram/pairing-status", requireAppAuth, async (req, res) => {
+  try {
+    const actor = await resolveAuthenticatedActorForHttp(req, telegramManager.getLiveContext());
+    const isAdmin = await isSessionSystemAdmin(req);
+    const [pairings, activeCode] = await Promise.all([
+      telegramManager.listPairingsForUser(actor.userId, isAdmin),
+      actor.userId ? telegramManager.getActivePairingCodeForUser(actor.userId) : Promise.resolve(null),
+    ]);
+    res.json({
+      success: true,
+      data: {
+        userId: actor.userId,
+        userName: actor.userName,
+        isAdmin,
+        activeCode,
+        pairings,
+      },
+    });
+  } catch (error: any) {
+    res.status(500).json({
+      success: false,
+      error: sanitizePublicServerError(error, "Không thể tải danh sách liên kết Telegram"),
+    });
+  }
+});
+
+app.delete("/api/telegram/pairing/:senderId", requireAppAuth, async (req, res) => {
+  try {
+    const senderId = String(req.params.senderId || "").trim();
+    if (!senderId || !/^-?\d{3,32}$/.test(senderId)) {
+      return res.status(400).json({
+        success: false,
+        error: "Telegram Sender ID không hợp lệ.",
+      });
+    }
+    const actor = await resolveAuthenticatedActorForHttp(req, telegramManager.getLiveContext());
+    const isAdmin = await isSessionSystemAdmin(req);
+    const revokeRes = await telegramManager.revokePairing(senderId, actor.userId, isAdmin);
+    if (!revokeRes.ok) {
+      return res.status(revokeRes.status || 400).json({
+        success: false,
+        error: revokeRes.error || "Không thể hủy liên kết Telegram",
+      });
+    }
+    res.json({ success: true });
+  } catch (error: any) {
+    res.status(500).json({
+      success: false,
+      error: sanitizePublicServerError(error, "Không thể hủy liên kết Telegram"),
+    });
+  }
+});
+
+// ==========================================
 // SMART HOSPITAL VIRTUAL ASSISTANT (CHAT)
 // ==========================================
 app.post("/api/ai/assistant-chat", requireAppAuth, async (req, res) => {
   try {
-    const { question, history, liveContext, userId, userName, linkedStaffUserId, learnedMemories, useWebSearch } = req.body || {};
+    const { question, history, liveContext, learnedMemories, useWebSearch } = req.body || {};
     if (!question || !String(question).trim()) {
       return res.status(400).json({ success: false, error: "Vui lòng nhập câu hỏi." });
     }
@@ -449,36 +589,7 @@ app.post("/api/ai/assistant-chat", requireAppAuth, async (req, res) => {
       telegramManager.updateLiveContext(liveContext);
     }
 
-    let resolvedActorUserId: string | undefined =
-      typeof userId === "string" && userId.trim()
-        ? userId.trim()
-        : effectiveContext?.currentUser?.id
-        ? String(effectiveContext.currentUser.id)
-        : undefined;
-    let resolvedActorUserName: string = String(userName || effectiveContext?.currentUser?.name || "Cán bộ Khoa CLS");
-    let resolvedLinkedStaffUserId: string | undefined =
-      typeof linkedStaffUserId === "string" && linkedStaffUserId.trim()
-        ? linkedStaffUserId.trim()
-        : effectiveContext?.currentUser?.linkedStaffUserId
-        ? String(effectiveContext.currentUser.linkedStaffUserId).trim()
-        : undefined;
-    if (isPostgresConfigured()) {
-      try {
-        const pgActor = await resolvePgRequestActor(req);
-        if (pgActor?.actorAccess?.userId) {
-          resolvedActorUserId = pgActor.actorAccess.userId;
-        }
-        if (pgActor?.actorAccess?.userName || pgActor?.session?.name) {
-          resolvedActorUserName = pgActor.actorAccess.userName || pgActor.session.name || resolvedActorUserName;
-        }
-        const dbLinked = (pgActor?.matchedDbUser as { linkedStaffUserId?: string } | undefined)?.linkedStaffUserId;
-        if (typeof dbLinked === "string" && dbLinked.trim()) {
-          resolvedLinkedStaffUserId = dbLinked.trim();
-        }
-      } catch {
-        // non-blocking fallback if session resolution fails
-      }
-    }
+    const actor = await resolveAuthenticatedActorForHttp(req, effectiveContext);
 
     const result = await askHospitalAssistant({
       question: cleanQuestion,
@@ -486,12 +597,12 @@ app.post("/api/ai/assistant-chat", requireAppAuth, async (req, res) => {
       liveContext: effectiveContext,
       learnedMemories: Array.isArray(learnedMemories) ? learnedMemories : undefined,
       useWebSearch: typeof useWebSearch === "boolean" ? useWebSearch : undefined,
-      userName: resolvedActorUserName,
+      userName: actor.userName,
       channel: "web",
       actorContext: {
-        userId: resolvedActorUserId,
-        userName: resolvedActorUserName,
-        linkedStaffUserId: resolvedLinkedStaffUserId,
+        userId: actor.userId || undefined,
+        userName: actor.userName,
+        linkedStaffUserId: actor.linkedStaffUserId,
       },
     });
 
@@ -519,11 +630,17 @@ app.post("/api/ai/morning-briefing", requireAppAuth, async (req, res) => {
     if (liveContext && (await canSessionUpdateGlobalContext(req))) {
       telegramManager.updateLiveContext(liveContext);
     }
+    const actor = await resolveAuthenticatedActorForHttp(req, effectiveContext);
 
     const result = await generateLiveMorningBriefing({
       reportDate: reportDate || new Date().toISOString().split("T")[0],
       liveContext: effectiveContext,
       fallbackStats: yesterdayStats,
+      actorContext: {
+        userId: actor.userId || undefined,
+        userName: actor.userName,
+        linkedStaffUserId: actor.linkedStaffUserId,
+      },
     });
 
     return res.json({
@@ -587,14 +704,10 @@ app.post("/api/ai/workload-forecast", requireAppAuth, async (req, res) => {
     const latestDay = effectiveContext?.caseReports?.latestRecordedDay;
 
     // Derive baseline per day from actual Google Sheet history when available
+    const validWeekdayAvgs = weekdayAvgs.filter((w) => w.avgTotal > 0);
     const baseAvg =
-      weekdayAvgs.filter((w) => w.avgTotal > 0).length > 0
-        ? Math.round(
-            weekdayAvgs
-              .filter((w) => w.avgTotal > 0)
-              .reduce((sum, w) => sum + w.avgTotal, 0) /
-              weekdayAvgs.filter((w) => w.avgTotal > 0).length
-          )
+      validWeekdayAvgs.length > 0
+        ? Math.round(validWeekdayAvgs.reduce((sum, w) => sum + w.avgTotal, 0) / validWeekdayAvgs.length)
         : latestDay?.totalCases || 0;
 
     // Compute real category ratios from active year's monthly data
@@ -612,9 +725,13 @@ app.post("/api/ai/workload-forecast", requireAppAuth, async (req, res) => {
         sumTotal += m.totalCases || 0;
         (m.byCategory || []).forEach((c: any) => {
           const catLower = String(c.category || "").toLowerCase();
-          if (catLower.includes("xét nghiệm")) sumXn += c.total || 0;
-          else if (catLower.includes("x quang") || catLower.includes("ct") || catLower.includes("mri")) sumCdha += c.total || 0;
-          else sumTdcn += c.total || 0;
+          if (catLower.includes("xét nghiệm") || catLower.includes("huyết học") || catLower.includes("sinh hóa") || catLower.includes("vi sinh")) {
+            sumXn += c.total || 0;
+          } else if (catLower.includes("x quang") || catLower.includes("x-quang") || catLower.includes("clvt") || catLower.includes("ct") || catLower.includes("mri") || catLower.includes("siêu âm") || catLower.includes("cđha")) {
+            sumCdha += c.total || 0;
+          } else {
+            sumTdcn += c.total || 0;
+          }
         });
       });
       if (sumTotal > 0) {
@@ -672,37 +789,53 @@ app.post("/api/ai/workload-forecast", requireAppAuth, async (req, res) => {
       (best, cur) => (cur.predictedTotal > best.predictedTotal ? cur : best),
       dailyForecasts[0]
     );
-    const staffCount = effectiveContext?.staff?.totalCount || 12;
-    const peakAvgDay = peakItem?.predictedTotal || baseAvg || 100;
+    const activeStaffTotal = effectiveContext?.staff?.activeCount || effectiveContext?.staff?.totalCount || 12;
+    const leaveTodayCount = Number(
+      effectiveContext?.attendanceIntelligence?.onLeaveTodayCount ??
+        effectiveContext?.attendanceIntelligence?.todayOnLeave?.length ??
+        0
+    );
+    const leaveRequestsAll: any[] = Array.isArray(effectiveContext?.staff?.leaveRequests)
+      ? effectiveContext.staff.leaveRequests
+      : [];
 
-    const fallbackData = {
-      forecastRange: "7 ngày tiếp theo (Dựa trên số liệu thực tế)",
-      totalPredictedWeek,
-      peakDay: `${peakItem.dayOfWeek} (~${peakItem.predictedTotal.toLocaleString("vi-VN")} ca)`,
-      dailyForecasts,
-      hourlyRostering: [
+    const buildHourlyRosteringForDay = (dayVolume: number, dateISO: string) => {
+      const onLeaveThatDay = leaveRequestsAll.filter(
+        (lr) =>
+          lr?.status !== "Từ chối" &&
+          lr?.startDate &&
+          String(lr.startDate).slice(0, 10) <= dateISO &&
+          String(lr.endDate || lr.startDate).slice(0, 10) >= dateISO
+      ).length;
+      const availableStaff = Math.max(4, activeStaffTotal - (onLeaveThatDay || leaveTodayCount));
+      const volumeScale = baseAvg > 0 ? Math.max(0.45, Math.min(1.4, dayVolume / baseAvg)) : 1;
+      const effectiveVol = dayVolume || baseAvg || 0;
+
+      return [
         {
           timeSlot: "07:30 - 09:30",
           periodName: "Cao điểm sáng 1 - Lấy mẫu & Khám ngoại trú",
-          expectedVolume: Math.round(peakAvgDay * 0.36),
-          recommendedDoctors: Math.max(2, Math.round(staffCount * 0.25)),
-          recommendedTechnicians: Math.max(3, Math.round(staffCount * 0.45)),
-          recommendedReceivers: 2,
-          expectedTATMin: 26,
+          expectedVolume: Math.round(effectiveVol * 0.36),
+          recommendedDoctors: Math.max(1, Math.min(availableStaff, Math.round(availableStaff * 0.25 * volumeScale))),
+          recommendedTechnicians: Math.max(2, Math.min(availableStaff, Math.round(availableStaff * 0.45 * volumeScale))),
+          recommendedReceivers: dayVolume >= baseAvg * 0.9 ? 2 : 1,
+          expectedTATMin: 30,
           standardTATMin: 45,
           keyDirectives: [
-            "Ưu tiên giải tỏa khu vực có lưu lượng lớn nhất theo số liệu thực tế",
+            onLeaveThatDay > 0
+              ? `Lưu ý có ${onLeaveThatDay} nhân sự đăng ký nghỉ ngày này — ưu tiên bố trí khu vực tải cao`
+              : "Ưu tiên giải tỏa khu vực có lưu lượng lớn nhất theo số liệu thực tế",
             "Bác sĩ duyệt kết quả song song trên LIS/PACS ngay khi KTV hoàn tất",
           ],
         },
         {
           timeSlot: "09:30 - 11:30",
           periodName: "Cao điểm sáng 2 - Chẩn đoán hình ảnh & Trả kết quả",
-          expectedVolume: Math.round(peakAvgDay * 0.3),
-          recommendedDoctors: Math.max(2, Math.round(staffCount * 0.25)),
-          recommendedTechnicians: Math.max(3, Math.round(staffCount * 0.4)),
-          recommendedReceivers: 2,
-          expectedTATMin: 28,
+          expectedVolume: Math.round(effectiveVol * 0.3),
+          recommendedDoctors: Math.max(1, Math.min(availableStaff, Math.round(availableStaff * 0.25 * volumeScale))),
+          recommendedTechnicians: Math.max(2, Math.min(availableStaff, Math.round(availableStaff * 0.4 * volumeScale))),
+          recommendedReceivers: dayVolume >= baseAvg * 0.9 ? 2 : 1,
+          expectedTATMin: 35,
           standardTATMin: 50,
           keyDirectives: [
             "Tập trung trả kết quả đúng giờ hẹn khám ngoại trú buổi sáng",
@@ -712,11 +845,11 @@ app.post("/api/ai/workload-forecast", requireAppAuth, async (req, res) => {
         {
           timeSlot: "13:30 - 16:30",
           periodName: "Ca chiều - Nội trú, Thủ thuật & Hội chẩn",
-          expectedVolume: Math.round(peakAvgDay * 0.24),
-          recommendedDoctors: Math.max(1, Math.round(staffCount * 0.18)),
-          recommendedTechnicians: Math.max(2, Math.round(staffCount * 0.3)),
+          expectedVolume: Math.round(effectiveVol * 0.24),
+          recommendedDoctors: Math.max(1, Math.round(availableStaff * 0.18 * volumeScale)),
+          recommendedTechnicians: Math.max(2, Math.round(availableStaff * 0.3 * volumeScale)),
           recommendedReceivers: 1,
-          expectedTATMin: 24,
+          expectedTATMin: 28,
           standardTATMin: 40,
           keyDirectives: [
             "Thực hiện các kỹ thuật chuyên sâu, đối soát số liệu cuối ngày",
@@ -726,27 +859,86 @@ app.post("/api/ai/workload-forecast", requireAppAuth, async (req, res) => {
         {
           timeSlot: "16:30 - 07:30 (Hôm sau)",
           periodName: "Ca trực Cấp cứu & Nội trú 24/7",
-          expectedVolume: Math.round(peakAvgDay * 0.1),
+          expectedVolume: Math.round(effectiveVol * 0.1),
           recommendedDoctors: 1,
           recommendedTechnicians: 2,
           recommendedReceivers: 1,
-          expectedTATMin: 18,
+          expectedTATMin: 20,
           standardTATMin: 30,
           keyDirectives: [
             "Đảm bảo thiết bị cấp cứu (CT, X-quang, Sinh hóa/Huyết học) luôn sẵn sàng",
           ],
         },
-      ],
+      ];
+    };
+
+    const hourlyRosteringByDay: Record<string, ReturnType<typeof buildHourlyRosteringForDay>> = {};
+    for (const df of dailyForecasts) {
+      hourlyRosteringByDay[df.dayOfWeek] = buildHourlyRosteringForDay(df.predictedTotal, df.date);
+    }
+
+    const weekendTotals = dailyForecasts
+      .filter((d) => d.isWeekend && d.predictedTotal > 0)
+      .map((d) => d.predictedTotal);
+    const weekendRangeText =
+      weekendTotals.length > 0
+        ? weekendTotals.length === 1 || Math.min(...weekendTotals) === Math.max(...weekendTotals)
+          ? `~${weekendTotals[0].toLocaleString("vi-VN")} ca`
+          : `${Math.min(...weekendTotals).toLocaleString("vi-VN")} - ${Math.max(...weekendTotals).toLocaleString("vi-VN")} ca`
+        : "Chưa có dữ liệu cuối tuần";
+
+    const measuredTatMinutes =
+      typeof effectiveContext?.caseReports?.measuredTatMinutes === "number" &&
+      Number.isFinite(effectiveContext.caseReports.measuredTatMinutes)
+        ? effectiveContext.caseReports.measuredTatMinutes
+        : null;
+
+    const prevBaselineWeek = baseAvg > 0 ? baseAvg * 7 : 0;
+    const weekOverWeekDeltaPct =
+      prevBaselineWeek > 0 && totalPredictedWeek > 0
+        ? Math.round(((totalPredictedWeek - prevBaselineWeek) / prevBaselineWeek) * 1000) / 10
+        : null;
+
+    const xnTotal = dailyForecasts.reduce((s, d) => s + d.xetNghiemPredicted, 0);
+    const cdhaTotal = dailyForecasts.reduce((s, d) => s + d.cdhaPredicted, 0);
+    const tdcnTotal = dailyForecasts.reduce((s, d) => s + d.thamDoCnPredicted, 0);
+    const deptSum = xnTotal + cdhaTotal + tdcnTotal;
+    const xnPct = deptSum > 0 ? Math.round((xnTotal / deptSum) * 100) : Math.round(xnShare * 100);
+    const cdhaPct = deptSum > 0 ? Math.round((cdhaTotal / deptSum) * 100) : Math.round(cdhaShare * 100);
+    const tdcnPct = Math.max(0, 100 - xnPct - cdhaPct);
+
+    const fallbackData = {
+      forecastRange: "7 ngày tiếp theo (Dựa trên số liệu thực tế)",
+      totalPredictedWeek,
+      peakDay:
+        peakItem.predictedTotal > 0
+          ? `${peakItem.dayOfWeek} (~${peakItem.predictedTotal.toLocaleString("vi-VN")} ca)`
+          : "Chưa đủ dữ liệu",
+      weekendRangeText,
+      weekOverWeekDeltaPct,
+      expectedTATMinutes: measuredTatMinutes,
+      tatComparisonNote:
+        measuredTatMinutes !== null
+          ? `Đo trực tiếp từ LIS/PACS (Chuẩn khoa: 45 phút)`
+          : "Chưa có dữ liệu đo TAT trực tiếp từ LIS/PACS — hiển thị định mức SLA theo khung giờ",
+      dailyForecasts,
+      hourlyRostering: hourlyRosteringByDay[peakItem.dayOfWeek] || hourlyRosteringByDay["Thứ Hai"],
+      hourlyRosteringByDay,
       departmentBreakdown: {
-        cdha: dailyForecasts.reduce((s, d) => s + d.cdhaPredicted, 0),
-        xetNghiem: dailyForecasts.reduce((s, d) => s + d.xetNghiemPredicted, 0),
-        thamDoChucNang: dailyForecasts.reduce((s, d) => s + d.thamDoCnPredicted, 0),
+        cdha: cdhaTotal,
+        xetNghiem: xnTotal,
+        thamDoChucNang: tdcnTotal,
+      },
+      departmentSharePercentages: {
+        xetNghiem: xnPct,
+        cdha: cdhaPct,
+        thamDoChucNang: tdcnPct,
       },
       tatOptimizationInsights:
         totalPredictedWeek > 0
           ? [
-              `Dự báo tổng lưu lượng tuần tới khoảng ${totalPredictedWeek.toLocaleString("vi-VN")} ca dựa trên trung bình theo thứ trong tuần từ Google Sheet thực tế.`,
-              `Ngày dự kiến cao điểm nhất là ${peakItem.dayOfWeek} (~${peakItem.predictedTotal.toLocaleString("vi-VN")} ca), nên bố trí tối đa nhân lực khung 07:30 - 11:30.`,
+              `Dự báo tổng lưu lượng tuần tới khoảng ${totalPredictedWeek.toLocaleString("vi-VN")} ca dựa trên trung bình theo thứ thực tế từ Google Sheet.`,
+              `Ngày cao điểm nhất là ${peakItem.dayOfWeek} (~${peakItem.predictedTotal.toLocaleString("vi-VN")} ca); hiện có ${activeStaffTotal} nhân sự hoạt động (${leaveTodayCount} người nghỉ hôm nay).`,
             ]
           : [
               "Hiện chưa đủ dữ liệu số ca theo ngày để lập chuỗi dự báo. Hãy đồng bộ Google Sheet Báo cáo Giao ban để AI tự động tính toán dự báo chính xác.",
@@ -756,12 +948,14 @@ app.post("/api/ai/workload-forecast", requireAppAuth, async (req, res) => {
     const ai = getGeminiClient();
     if (ai && effectiveContext && totalPredictedWeek > 0) {
       try {
-        const systemInstruction = `Bạn là Chuyên gia Tối ưu hóa Vận hành Y tế. Dựa trên số liệu trung bình theo thứ thực tế của Khoa Cận Lâm Sàng dưới đây, hãy tạo 2-3 nhận xét tối ưu hóa TAT & phân bổ nhân sự ngắn gọn.
+        const systemInstruction = `Bạn là Chuyên gia Tối ưu hóa Vận hành Y tế. Dựa trên số liệu trung bình theo thứ thực tế của Khoa Cận Lâm Sàng dưới đây, hãy tạo 2-3 nhận xét tối ưu hóa TAT & phân bổ nhân sự ngắn gọn (không bịa số TAT nếu measuredTatMinutes = null).
 Dữ liệu dự báo tính toán từ số liệu thực: ${JSON.stringify({
           totalPredictedWeek,
           peakDay: fallbackData.peakDay,
           departmentBreakdown: fallbackData.departmentBreakdown,
-          staffCount,
+          activeStaffTotal,
+          leaveTodayCount,
+          measuredTatMinutes,
           overloadedRooms: (effectiveContext?.rooms?.items || []).filter((r: any) => r.utilizationRate >= 85),
         })}
 Trả về JSON: { "tatOptimizationInsights": ["...", "..."] }`;
@@ -817,6 +1011,7 @@ app.post("/api/ai/iso-copilot", requireAppAuth, async (req, res) => {
 
     const ai = getGeminiClient();
     const docsList = effectiveContext?.documents?.items || [];
+    const blobMatches = await searchHospitalDocumentsAndBlobs(question, docsList, { limit: 5 }).catch(() => []);
     const docsDigest =
       docsList.length > 0
         ? `\nHỒ SƠ TÀI LIỆU / SOP HIỆN CÓ TRONG ỨNG DỤNG (${docsList.length} tài liệu):\n` +
@@ -827,13 +1022,24 @@ app.post("/api/ai/iso-copilot", requireAppAuth, async (req, res) => {
             )
             .join("\n")
         : "";
+    const extractedBlobDigest =
+      blobMatches.length > 0
+        ? `\nNỘI DUNG TRÍCH XUẤT TỪ FILE TÀI LIỆU THỰC TẾ ĐÃ TẢI LÊN (${blobMatches.length} tệp liên quan):\n` +
+          blobMatches
+            .map(
+              (m) =>
+                `--- Tệp: ${m.title} (${m.code || m.docType}${m.filename ? ` / ${m.filename}` : ""}) ---\n${m.snippet || "(Không có đoạn trích)"}`
+            )
+            .join("\n\n")
+        : "";
 
     if (ai) {
       try {
         const systemInstruction = `Bạn là "AI ISO & SOP Copilot" - Trợ lý chuyên trách Tiêu chuẩn ISO 15189:2022, An toàn bức xạ và Quy trình Thao tác Chuẩn (SOP) của Khoa Cận Lâm Sàng.
-Hãy dựa vào KHO TÀI LIỆU SOP NỘI BỘ và DANH SÁCH HỒ SƠ THỰC TẾ TRONG ỨNG DỤNG để giải đáp chính xác:
+Hãy dựa vào KHO TÀI LIỆU SOP NỘI BỘ, DANH SÁCH HỒ SƠ THỰC TẾ và NỘI DUNG TỆP ĐÍNH KÈM TRÍCH XUẤT dưới đây để giải đáp chính xác (trích dẫn đúng mã SOP và tên tài liệu):
 ${BUILTIN_SOP_KB}
 ${docsDigest}
+${extractedBlobDigest}
 
 Trả về JSON:
 {
@@ -870,16 +1076,34 @@ Trả về JSON:
 
     const qLower = String(question || "").toLowerCase();
     let sampleResp = {
-      content: `Theo tiêu chuẩn ISO 15189:2022 và kho hồ sơ Khoa Cận Lâm Sàng (hiện lưu trữ ${docsList.length} tài liệu), nhân viên cần tuân thủ đúng mã SOP và quy định thời gian trả kết quả của khoa.`,
-      references: [
-        {
-          sopCode: "SOP-CLS-QC-01",
-          isoClause: "ISO 15189:2022 Điều 7.3.7",
-          title: "Tiêu chuẩn thời gian trả kết quả xét nghiệm khẩn (STAT TAT)",
-          category: "XÉT NGHIỆM",
-          effectiveDate: "2025-01-01",
-        },
-      ],
+      content:
+        blobMatches.length > 0
+          ? `Tìm thấy ${blobMatches.length} tài liệu phù hợp trong kho hồ sơ Khoa Cận Lâm Sàng:\n` +
+            blobMatches
+              .map(
+                (m) =>
+                  `• [${m.code || m.docType}] ${m.title}: ${m.snippet || "Hồ sơ đang lưu trữ trong hệ thống."}`
+              )
+              .join("\n")
+          : `Theo tiêu chuẩn ISO 15189:2022 và kho hồ sơ Khoa Cận Lâm Sàng (hiện lưu trữ ${docsList.length} tài liệu), nhân viên cần tuân thủ đúng mã SOP và quy định thời gian trả kết quả của khoa.`,
+      references:
+        blobMatches.length > 0
+          ? blobMatches.slice(0, 3).map((m) => ({
+              sopCode: m.code || m.docId,
+              isoClause: m.docType || "Hồ sơ nội bộ Khoa CLS",
+              title: m.title,
+              category: "XÉT NGHIỆM" as const,
+              effectiveDate: m.expirationDate || "Hiệu lực hiện hành",
+            }))
+          : [
+              {
+                sopCode: "SOP-CLS-QC-01",
+                isoClause: "ISO 15189:2022 Điều 7.3.7",
+                title: "Tiêu chuẩn thời gian trả kết quả xét nghiệm khẩn (STAT TAT)",
+                category: "XÉT NGHIỆM" as const,
+                effectiveDate: "2025-01-01",
+              },
+            ],
       actionChecklist: [
         "1. Kiểm tra mã hiệu SOP hiệu lực mới nhất trong phân hệ Hồ Sơ & Quy Trình ISO",
         "2. Tuân thủ đúng định mức TAT khẩn (Troponin <= 30p, ABG <= 15p)",
@@ -923,6 +1147,44 @@ Trả về JSON:
 // ==========================================
 // PILLAR 4: PREDICTIVE MAINTENANCE AI
 // ==========================================
+function buildRecommendedSparePartsForEquipment(eq: any, soonestDays: number, unresolvedRepairs: number): string[] {
+  const nameLower = `${String(eq.name || "")} ${String(eq.category || "")} ${String(eq.model || "")}`.toLowerCase();
+  const parts: string[] = [];
+
+  if (nameLower.includes("ct") || nameLower.includes("cắt lớp")) {
+    parts.push("Bộ lọc dầu làm mát bóng X-quang");
+    parts.push("Dây cáp cao áp & Cân chỉnh Detector");
+  } else if (nameLower.includes("mri") || nameLower.includes("cộng hưởng")) {
+    parts.push("Khí Heli lỏng làm lạnh Cryo");
+    parts.push("Bộ lọc cuộn thu RF Coil");
+  } else if (nameLower.includes("x-quang") || nameLower.includes("x quang")) {
+    parts.push("Bóng đèn chuẩn trực (Collimator Lamp)");
+    parts.push("Pin & Cáp kết nối tấm DR");
+  } else if (nameLower.includes("siêu âm")) {
+    parts.push("Đầu dò siêu âm / Lớp màng bảo vệ");
+    parts.push("Bộ lọc bụi quạt nguồn & Gel dẫn âm");
+  } else if (nameLower.includes("nội soi")) {
+    parts.push("Van hút / Van bơm khí-nước nội soi");
+    parts.push("Bóng đèn Xenon nguồn sáng");
+  } else if (nameLower.includes("sinh hóa") || nameLower.includes("cobas") || nameLower.includes("huyết học") || nameLower.includes("xét nghiệm") || nameLower.includes("miễn dịch")) {
+    parts.push("Kim hút mẫu / Kim hút hóa chất");
+    parts.push("Cuvet phản ứng & Bộ lọc nước RO/ISE");
+  } else if (nameLower.includes("điện tim")) {
+    parts.push("Bộ cáp điện cực chi & điện cực ngực");
+  } else {
+    parts.push("Bộ vật tư tiêu hao bảo dưỡng định kỳ");
+  }
+
+  if (unresolvedRepairs > 0) {
+    parts.unshift("Vật tư xử lý sự cố tồn đọng");
+  }
+  if (soonestDays <= 20) {
+    parts.push("Bộ chuẩn kiểm định / Hiệu chuẩn định kỳ");
+  }
+
+  return Array.from(new Set(parts)).slice(0, 3);
+}
+
 app.post("/api/ai/predictive-maintenance", requireAppAuth, async (req, res) => {
   try {
     const { equipmentItems, liveContext } = req.body || {};
@@ -931,10 +1193,29 @@ app.post("/api/ai/predictive-maintenance", requireAppAuth, async (req, res) => {
       telegramManager.updateLiveContext(liveContext);
     }
 
-    const rawEq: any[] =
+    const actor = await resolveAuthenticatedActorForHttp(req, effectiveContext);
+    const { rooms, departments, staffProfiles, users } = extractArraysFromLiveContext(effectiveContext);
+    const actorScope = buildAiActorScopeFromInputs({
+      channel: "web",
+      userId: actor.userId || undefined,
+      userName: actor.userName,
+      linkedStaffUserId: actor.linkedStaffUserId,
+      isVerifiedTelegram: true,
+      users,
+      staffProfiles,
+      departments,
+      rooms,
+    });
+
+    const allRawEq: any[] =
       Array.isArray(equipmentItems) && equipmentItems.length > 0
         ? equipmentItems
         : effectiveContext?.equipment?.items || [];
+
+    const rawEq =
+      actorScope.isDepartmentWide || actorScope.tier === "staff"
+        ? allRawEq
+        : allRawEq.filter((eq: any) => canActorViewEquipmentOrRoom(actorScope, eq, rooms, departments));
 
     const todayMs = Date.now();
     const mappedList = rawEq.map((eq: any) => {
@@ -1008,6 +1289,11 @@ app.post("/api/ai/predictive-maintenance", requireAppAuth, async (req, res) => {
         ? new Date(installMs).getFullYear()
         : eq.yearOfManufacture || new Date().getFullYear();
 
+      const partsToOrder =
+        riskLevel !== "HEALTHY" || soonestDays <= 35 || unresolvedRepairs > 0
+          ? buildRecommendedSparePartsForEquipment(eq, soonestDays, unresolvedRepairs)
+          : [];
+
       return {
         id: eq.id,
         name: eq.name,
@@ -1050,7 +1336,7 @@ app.post("/api/ai/predictive-maintenance", requireAppAuth, async (req, res) => {
             : riskLevel === "HIGH_RISK"
             ? `Lên lịch bảo trì / hiệu chuẩn trong ${Math.max(1, soonestDays)} ngày tới.`
             : "Duy trì theo dõi và bảo dưỡng định kỳ theo SOP.",
-        partsToOrder: [],
+        partsToOrder,
         estimatedDowntimeHoursIfFailed: riskLevel === "CRITICAL_RISK" ? 24 : 8,
       };
     });
@@ -1153,6 +1439,7 @@ async function startServer() {
         // ignore startup Telegram autoload error
       } finally {
         startScheduledAlertsEngine();
+        startLeaveSheetAutoSyncEngine();
       }
     })();
   });
@@ -1163,6 +1450,7 @@ async function startServer() {
     shuttingDown = true;
     console.log(`[CLS WorkHub] Received ${signal}, closing Telegram polling & HTTP server...`);
     stopScheduledAlertsEngine();
+    stopLeaveSheetAutoSyncEngine();
     try {
       await telegramManager.shutdown();
     } catch {

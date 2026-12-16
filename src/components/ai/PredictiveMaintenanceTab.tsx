@@ -6,6 +6,7 @@ import {
 } from 'lucide-react';
 import { PredictiveMaintenanceSummary, EquipmentHealthRiskItem } from '../../types/aiEcosystem';
 import { aiService } from '../../services/aiService';
+import { storageService } from '../../services/storageService';
 
 interface PredictiveMaintenanceTabProps {
   onShowToast?: (title: string, message: string, type?: 'success' | 'error' | 'warning' | 'info') => void;
@@ -16,6 +17,7 @@ export const PredictiveMaintenanceTab: React.FC<PredictiveMaintenanceTabProps> =
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [selectedFilter, setSelectedFilter] = useState<'ALL' | 'CRITICAL' | 'HIGH' | 'HEALTHY'>('ALL');
   const [orderedParts, setOrderedParts] = useState<Record<string, boolean>>({});
+  const [scheduledTasks, setScheduledTasks] = useState<Record<string, boolean>>({});
 
   const loadSummary = async () => {
     setIsLoading(true);
@@ -36,10 +38,80 @@ export const PredictiveMaintenanceTab: React.FC<PredictiveMaintenanceTabProps> =
     loadSummary();
   }, []);
 
-  const handleOrderPart = (partName: string) => {
-    setOrderedParts(prev => ({ ...prev, [partName]: true }));
+  const createDueDateISO = (daysAhead: number) => {
+    const d = new Date();
+    d.setDate(d.getDate() + daysAhead);
+    return d.toISOString().split('T')[0];
+  };
+
+  const handleOrderPart = (partName: string, eq: EquipmentHealthRiskItem) => {
+    const partKey = `${eq.id}:${partName}`;
+    if (orderedParts[partKey]) return;
+    const currentUser = storageService.getCurrentUser();
+    const now = new Date().toLocaleString('sv-SE').replace('T', ' ').slice(0, 16);
+    const createdTask = storageService.saveTask({
+      id: '',
+      title: `Dự trù linh kiện: ${partName} (${eq.name})`,
+      description: `Tạo tự động từ phân tích Bảo trì dự đoán AI cho thiết bị ${eq.name} (${eq.code}) tại ${eq.room}. Xác suất rủi ro: ${eq.failureProbabilityPct}% · RUL: ${eq.componentRULDays} ngày.`,
+      dueDate: createDueDateISO(eq.riskLevel === 'CRITICAL_RISK' ? 3 : 7),
+      createdDate: now,
+      updatedDate: now,
+      creator: currentUser?.name || 'Trợ lý AI',
+      creatorId: currentUser?.id,
+      assignee: '',
+      assigneeEmail: '',
+      telegramChatId: '',
+      taskType: 'Bảo trì thiết bị',
+      priority: eq.riskLevel === 'CRITICAL_RISK' ? 'Khẩn cấp' : 'Cao',
+      status: 'Chờ xử lý',
+      level: eq.department || 'Khoa Cận Lâm Sàng',
+      recurrence: 'Không',
+      recurrenceCount: 0,
+      notes: `Linh kiện cần dự phòng: ${partName}. Khuyến nghị AI: ${eq.recommendedAction}`,
+      attachments: []
+    });
+    setOrderedParts(prev => ({ ...prev, [partKey]: true }));
     if (onShowToast) {
-      onShowToast('Đã Lập Phiếu Đặt Hàng', `Đã tạo yêu cầu mua sắm dự phòng: ${partName}`, 'success');
+      onShowToast(
+        'Đã Lập Phiếu Công Việc Dự Trù',
+        `Đã tạo công việc ${createdTask.id} mua sắm/dự phòng: ${partName}`,
+        'success'
+      );
+    }
+  };
+
+  const handleScheduleEngineer = (eq: EquipmentHealthRiskItem) => {
+    if (scheduledTasks[eq.id]) return;
+    const currentUser = storageService.getCurrentUser();
+    const now = new Date().toLocaleString('sv-SE').replace('T', ' ').slice(0, 16);
+    const createdTask = storageService.saveTask({
+      id: '',
+      title: `Bảo trì / Hiệu chuẩn: ${eq.name} (${eq.code})`,
+      description: `Kiểm tra kỹ thuật thiết bị ${eq.name} tại ${eq.room} (${eq.department}). Linh kiện trọng tâm: ${eq.criticalComponent}.`,
+      dueDate: createDueDateISO(eq.riskLevel === 'CRITICAL_RISK' ? 2 : 5),
+      createdDate: now,
+      updatedDate: now,
+      creator: currentUser?.name || 'Trợ lý AI',
+      creatorId: currentUser?.id,
+      assignee: '',
+      assigneeEmail: '',
+      telegramChatId: '',
+      taskType: 'Bảo trì thiết bị',
+      priority: eq.riskLevel === 'CRITICAL_RISK' ? 'Khẩn cấp' : 'Cao',
+      status: 'Chờ xử lý',
+      level: eq.department || 'Khoa Cận Lâm Sàng',
+      recurrence: 'Không',
+      recurrenceCount: 0,
+      notes: eq.recommendedAction,
+      attachments: []
+    });
+    setScheduledTasks(prev => ({ ...prev, [eq.id]: true }));
+    if (onShowToast) {
+      onShowToast(
+        'Đã Lập Lịch Kỹ Sư TBYT',
+        `Đã tạo công việc ${createdTask.id} kiểm tra & bảo dưỡng cho ${eq.name}`,
+        'success'
+      );
     }
   };
 
@@ -319,49 +391,64 @@ export const PredictiveMaintenanceTab: React.FC<PredictiveMaintenanceTabProps> =
                   </div>
 
                   {/* Spare Parts Checklist & Actions */}
-                  {eq.partsToOrder && eq.partsToOrder.length > 0 && (
+                  {(!isHealthy || (eq.partsToOrder && eq.partsToOrder.length > 0)) && (
                     <div className="pt-2 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                       <div className="flex flex-wrap items-center gap-2">
-                        <span className="text-[11px] font-bold text-slate-500">Linh kiện cần dự phòng:</span>
-                        {eq.partsToOrder.map((part, pIdx) => {
-                          const isOrdered = orderedParts[part];
-                          return (
-                            <button
-                              key={pIdx}
-                              onClick={() => handleOrderPart(part)}
-                              disabled={isOrdered}
-                              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition flex items-center gap-1 ${
-                                isOrdered
-                                  ? 'bg-emerald-100 dark:bg-emerald-950 text-emerald-800 dark:text-emerald-300 border border-emerald-300'
-                                  : 'bg-slate-100 dark:bg-slate-800 hover:bg-rose-50 dark:hover:bg-rose-950 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700'
-                              }`}
-                            >
-                              {isOrdered ? (
-                                <>
-                                  <CheckCircle2 className="w-3 h-3 text-emerald-600" />
-                                  <span>Đã yêu cầu: {part}</span>
-                                </>
-                              ) : (
-                                <>
-                                  <ShoppingCart className="w-3 h-3 text-slate-500" />
-                                  <span>Đặt hàng: {part}</span>
-                                </>
-                              )}
-                            </button>
-                          );
-                        })}
+                        {eq.partsToOrder && eq.partsToOrder.length > 0 && (
+                          <>
+                            <span className="text-[11px] font-bold text-slate-500">Linh kiện cần dự phòng:</span>
+                            {eq.partsToOrder.map((part, pIdx) => {
+                              const partKey = `${eq.id}:${part}`;
+                              const isOrdered = Boolean(orderedParts[partKey]);
+                              return (
+                                <button
+                                  key={pIdx}
+                                  onClick={() => handleOrderPart(part, eq)}
+                                  disabled={isOrdered}
+                                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition flex items-center gap-1 cursor-pointer ${
+                                    isOrdered
+                                      ? 'bg-emerald-100 dark:bg-emerald-950 text-emerald-800 dark:text-emerald-300 border border-emerald-300'
+                                      : 'bg-slate-100 dark:bg-slate-800 hover:bg-rose-50 dark:hover:bg-rose-950 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700'
+                                  }`}
+                                >
+                                  {isOrdered ? (
+                                    <>
+                                      <CheckCircle2 className="w-3 h-3 text-emerald-600" />
+                                      <span>Đã yêu cầu: {part}</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <ShoppingCart className="w-3 h-3 text-slate-500" />
+                                      <span>Đặt hàng: {part}</span>
+                                    </>
+                                  )}
+                                </button>
+                              );
+                            })}
+                          </>
+                        )}
                       </div>
 
                       <button
-                        onClick={() => {
-                          if (onShowToast) {
-                            onShowToast('Lập Lịch Bảo Trì', `Đã chuyển tiếp lịch bảo dưỡng cho kỹ sư TBYT phụ trách ${eq.name}`, 'success');
-                          }
-                        }}
-                        className="px-3 py-1.5 bg-[#1976D2] hover:bg-[#155A9C] text-white text-xs font-bold rounded-lg transition flex items-center gap-1.5 shrink-0 self-end sm:self-auto cursor-pointer"
+                        onClick={() => handleScheduleEngineer(eq)}
+                        disabled={Boolean(scheduledTasks[eq.id])}
+                        className={`px-3 py-1.5 text-xs font-bold rounded-lg transition flex items-center gap-1.5 shrink-0 self-end sm:self-auto cursor-pointer ${
+                          scheduledTasks[eq.id]
+                            ? 'bg-emerald-600 text-white'
+                            : 'bg-[#1976D2] hover:bg-[#155A9C] text-white'
+                        }`}
                       >
-                        <Calendar className="w-3.5 h-3.5" />
-                        <span>Xếp lịch kỹ sư</span>
+                        {scheduledTasks[eq.id] ? (
+                          <>
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            <span>Đã xếp lịch kỹ sư</span>
+                          </>
+                        ) : (
+                          <>
+                            <Calendar className="w-3.5 h-3.5" />
+                            <span>Xếp lịch kỹ sư</span>
+                          </>
+                        )}
                       </button>
                     </div>
                   )}

@@ -18,10 +18,19 @@ import {
   Send,
   ShieldCheck,
   Terminal,
-  AlertTriangle
+  AlertTriangle,
+  Link2,
+  Unlink,
+  Clock,
+  Shield
 } from 'lucide-react';
 import { AppSettings } from '../../types/hospital';
-import { TelegramBotStatus, TelegramExclusivityReport } from '../../types/aiEcosystem';
+import {
+  TelegramBotStatus,
+  TelegramExclusivityReport,
+  TelegramPairingCodeResponse,
+  TelegramPairingRecord
+} from '../../types/aiEcosystem';
 import { ScheduledAlertsPanel } from '../notifications/ScheduledAlertsPanel';
 import { storageService } from '../../services/storageService';
 import { postgresSyncService } from '../../services/postgresSyncService';
@@ -42,7 +51,9 @@ interface DetectedTelegramChat {
 
 const BOTFATHER_COMMANDS_TEMPLATE = `giaoban - Báo cáo giao ban đầy đủ
 tomtat - Tóm tắt số liệu & lịch nghỉ
-nho - Dạy Trợ lý ghi nhớ quy ước
+xacthuc - Xác thực OTP tài khoản Web
+nho - Ghi nhớ quy ước chung của khoa
+toi - Xem trạng thái liên kết cá nhân
 help - Xem hướng dẫn sử dụng`;
 
 function formatTelegramTimestampVN(iso?: string): string {
@@ -84,6 +95,13 @@ export const TelegramSettingsView: React.FC<TelegramSettingsViewProps> = ({ onSh
   const [detectedChats, setDetectedChats] = useState<DetectedTelegramChat[]>([]);
   const [detectHint, setDetectHint] = useState<{ type: 'error' | 'info'; message: string } | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [activeOtpCode, setActiveOtpCode] = useState<TelegramPairingCodeResponse | null>(null);
+  const [verifiedPairings, setVerifiedPairings] = useState<TelegramPairingRecord[]>([]);
+  const [pairingIsAdmin, setPairingIsAdmin] = useState(false);
+  const [isLoadingPairings, setIsLoadingPairings] = useState(false);
+  const [isGeneratingOtp, setIsGeneratingOtp] = useState(false);
+  const [revokingSenderId, setRevokingSenderId] = useState<string | null>(null);
+  const [otpRemainingSeconds, setOtpRemainingSeconds] = useState<number>(0);
 
   const hasServerOrSavedToken = Boolean(
     tokenInput.trim().length > 10 ||
@@ -96,8 +114,23 @@ export const TelegramSettingsView: React.FC<TelegramSettingsViewProps> = ({ onSh
     if (st) setTelegramStatus(st);
   };
 
+  const refreshPairingStatus = async () => {
+    setIsLoadingPairings(true);
+    try {
+      const data = await aiService.getTelegramPairingStatus();
+      setActiveOtpCode(data.activeCode || null);
+      setVerifiedPairings(Array.isArray(data.pairings) ? data.pairings : []);
+      setPairingIsAdmin(Boolean(data.isAdmin));
+    } catch {
+      // ignore if session not active
+    } finally {
+      setIsLoadingPairings(false);
+    }
+  };
+
   useEffect(() => {
     void refreshStatus(true);
+    void refreshPairingStatus();
     const pollInterval = window.setInterval(() => {
       if (document.visibilityState !== 'visible' || isRateLimitCooldownActive()) return;
       void refreshStatus(false);
@@ -110,6 +143,24 @@ export const TelegramSettingsView: React.FC<TelegramSettingsViewProps> = ({ onSh
       unsub();
     };
   }, []);
+
+  useEffect(() => {
+    if (!activeOtpCode?.expiresAt) {
+      setOtpRemainingSeconds(0);
+      return;
+    }
+    const updateCountdown = () => {
+      const diff = Math.max(0, Math.floor((Date.parse(activeOtpCode.expiresAt) - Date.now()) / 1000));
+      setOtpRemainingSeconds(diff);
+      if (diff <= 0) {
+        setActiveOtpCode(null);
+        void refreshPairingStatus();
+      }
+    };
+    updateCountdown();
+    const timer = window.setInterval(updateCountdown, 1000);
+    return () => window.clearInterval(timer);
+  }, [activeOtpCode]);
 
   const handleCopyText = async (text: string, key: string, label: string) => {
     try {
@@ -383,6 +434,48 @@ export const TelegramSettingsView: React.FC<TelegramSettingsViewProps> = ({ onSh
       );
     } finally {
       setIsVerifyingExclusivity(false);
+    }
+  };
+
+  const handleGenerateOtpCode = async () => {
+    setIsGeneratingOtp(true);
+    try {
+      const created = await aiService.createTelegramPairingCode();
+      setActiveOtpCode(created);
+      onShowToast(
+        'Đã tạo mã xác thực OTP',
+        `Gửi "/xacthuc ${created.code}" trực tiếp cho Bot Telegram trong vòng 10 phút.`,
+        'success'
+      );
+    } catch (err) {
+      onShowToast(
+        'Không thể tạo mã OTP',
+        err instanceof Error ? err.message : String(err),
+        'error'
+      );
+    } finally {
+      setIsGeneratingOtp(false);
+    }
+  };
+
+  const handleRevokePairing = async (senderId: string, label?: string) => {
+    setRevokingSenderId(senderId);
+    try {
+      await aiService.revokeTelegramPairing(senderId);
+      setVerifiedPairings(prev => prev.filter(p => p.senderId !== senderId));
+      onShowToast(
+        'Đã hủy liên kết Telegram',
+        `Tài khoản Telegram ${label || senderId} sẽ cần xác thực OTP lại nếu muốn truy cập dữ liệu nội bộ.`,
+        'info'
+      );
+    } catch (err) {
+      onShowToast(
+        'Không thể hủy liên kết',
+        err instanceof Error ? err.message : String(err),
+        'error'
+      );
+    } finally {
+      setRevokingSenderId(null);
     }
   };
 
@@ -891,6 +984,133 @@ export const TelegramSettingsView: React.FC<TelegramSettingsViewProps> = ({ onSh
         </div>
       </form>
 
+      {/* 2A. PERSONAL TELEGRAM OTP PAIRING (2-STEP SECURITY) */}
+      <section className="bg-white dark:bg-slate-900 rounded-xl p-5 border border-[#DFE7F0] dark:border-slate-800 shadow-xs space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-[#DFE7F0] dark:border-slate-800 pb-3">
+          <div className="flex items-start gap-2.5">
+            <div className="w-8 h-8 rounded-lg bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 flex items-center justify-center shrink-0">
+              <Shield className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+            </div>
+            <div>
+              <h3 className="text-sm font-bold text-[#263445] dark:text-white">
+                Xác Thực Tài Khoản Telegram Cá Nhân (OTP 2 Bước)
+              </h3>
+              <p className="text-[11px] text-[#718096] dark:text-slate-400 mt-0.5">
+                Trợ lý Telegram tự động áp dụng đúng phạm vi phân quyền RBAC của từng tài khoản sau khi xác thực bằng mã OTP dùng 1 lần.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => void refreshPairingStatus()}
+              disabled={isLoadingPairings}
+              className="px-3 py-1.5 rounded-lg bg-[#F4F7FB] hover:bg-[#EAF4FF] dark:bg-slate-800 dark:hover:bg-slate-700 text-[#263445] dark:text-slate-200 border border-[#DFE7F0] dark:border-slate-700 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isLoadingPairings ? 'animate-spin' : ''}`} />
+              <span>Làm mới</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleGenerateOtpCode()}
+              disabled={isGeneratingOtp}
+              className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-xs cursor-pointer disabled:opacity-50"
+            >
+              <Link2 className="w-3.5 h-3.5" />
+              <span>{isGeneratingOtp ? 'Đang tạo mã...' : 'Tạo mã xác thực OTP'}</span>
+            </button>
+          </div>
+        </div>
+
+        {activeOtpCode && (
+          <div className="p-4 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/70 flex flex-col md:flex-row md:items-center justify-between gap-3">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2 text-xs font-bold text-emerald-900 dark:text-emerald-200">
+                <Clock className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                <span>
+                  Mã OTP xác thực cá nhân · Còn hiệu lực{' '}
+                  <span className="font-mono">
+                    {Math.floor(otpRemainingSeconds / 60)}:{String(otpRemainingSeconds % 60).padStart(2, '0')}
+                  </span>
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                <code className="px-3 py-1 rounded-lg bg-white dark:bg-slate-900 border border-emerald-300 dark:border-emerald-700 font-mono text-base font-black tracking-widest text-emerald-700 dark:text-emerald-300">
+                  {activeOtpCode.code}
+                </code>
+                <span className="text-xs text-emerald-800 dark:text-emerald-300">
+                  Mở chat riêng 1-1 với Bot{telegramStatus?.botUsername ? ` (@${telegramStatus.botUsername})` : ''} và gửi:{' '}
+                  <code className="font-mono font-bold">/xacthuc {activeOtpCode.code}</code>
+                </span>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => void handleCopyText(`/xacthuc ${activeOtpCode.code}`, 'otp_cmd', 'lệnh xác thực OTP')}
+              className="px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 hover:bg-emerald-100 dark:hover:bg-slate-800 border border-emerald-300 dark:border-emerald-700 text-emerald-800 dark:text-emerald-200 text-xs font-bold inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+            >
+              {copiedKey === 'otp_cmd' ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+              <span>Copy /xacthuc {activeOtpCode.code}</span>
+            </button>
+          </div>
+        )}
+
+        <div className="space-y-2">
+          <div className="text-xs font-bold text-[#263445] dark:text-slate-200 flex items-center justify-between">
+            <span>
+              {pairingIsAdmin
+                ? `Tài khoản Telegram đã xác thực toàn khoa (${verifiedPairings.length})`
+                : `Thiết bị Telegram đã xác thực của bạn (${verifiedPairings.length})`}
+            </span>
+          </div>
+
+          {verifiedPairings.length === 0 ? (
+            <div className="p-3.5 rounded-lg bg-[#F4F7FB] dark:bg-slate-800/50 border border-[#DFE7F0] dark:border-slate-700 text-xs text-[#718096] dark:text-slate-400">
+              Chưa có tài khoản Telegram nào xác thực OTP. Tài khoản chưa xác thực khi nhắn riêng với Bot sẽ bị giới hạn không thể xem phép năm, chấm công hay dữ liệu nội bộ.
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+              {verifiedPairings.map((item) => (
+                <div
+                  key={item.senderId}
+                  className="p-3 rounded-lg bg-[#F4F7FB] dark:bg-slate-800/60 border border-[#DFE7F0] dark:border-slate-700 flex items-center justify-between gap-3 text-xs"
+                >
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="font-bold text-[#263445] dark:text-white truncate flex items-center gap-1.5">
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                      <span>{item.matchedName || item.fullName}</span>
+                      {item.telegramUsername && (
+                        <span className="font-mono text-[11px] font-normal text-[#1976D2] dark:text-blue-400">
+                          @{item.telegramUsername}
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-[11px] text-[#718096] dark:text-slate-400 truncate">
+                      ID: <code className="font-mono">{item.senderId}</code>
+                      {item.department ? ` · ${item.department}` : ''}
+                      {item.role ? ` · ${item.role}` : ''}
+                    </div>
+                    <div className="text-[10px] text-[#718096] dark:text-slate-500">
+                      Xác thực lúc: {formatTelegramTimestampVN(item.updatedAt)}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleRevokePairing(item.senderId, item.matchedName || item.fullName)}
+                    disabled={revokingSenderId === item.senderId}
+                    className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 hover:bg-rose-50 dark:hover:bg-rose-950/50 text-rose-600 dark:text-rose-400 border border-rose-200 dark:border-rose-800 text-[11px] font-bold inline-flex items-center gap-1 shrink-0 cursor-pointer disabled:opacity-50"
+                  >
+                    <Unlink className="w-3 h-3" />
+                    <span>{revokingSenderId === item.senderId ? 'Đang hủy...' : 'Hủy liên kết'}</span>
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </section>
+
       {/* 2B. SCHEDULED DAILY TELEGRAM DISPATCHES (EDITABLE TIMES & CHANNELS) */}
       <ScheduledAlertsPanel onShowToast={onShowToast} showHistory={true} />
 
@@ -910,7 +1130,7 @@ export const TelegramSettingsView: React.FC<TelegramSettingsViewProps> = ({ onSh
               <span>Chat riêng trực tiếp với Bot (1-1)</span>
             </div>
             <p className="text-[#718096] dark:text-slate-300 leading-relaxed">
-              Nhắn bất kỳ câu hỏi tiếng Việt nào, ví dụ: <em>&ldquo;Số ca ngày gần nhất và tổng tháng này?&rdquo;</em>, <em>&ldquo;Máy nào sắp hết hạn bảo trì / kiểm định?&rdquo;</em>, <em>&ldquo;Hôm nay ai trực và ai đang nghỉ phép?&rdquo;</em>.
+              Trước tiên gửi <code className="font-mono font-bold text-emerald-700 dark:text-emerald-400">/xacthuc &lt;MÃ_OTP&gt;</code> để xác minh danh tính, dùng <code className="font-mono font-bold text-[#1976D2] dark:text-blue-400">/toi</code> xem quyền hiện tại hoặc <code className="font-mono font-bold text-rose-600 dark:text-rose-400">/huy_lienket</code> để hủy, sau đó hỏi trực tiếp bằng tiếng Việt.
             </p>
           </div>
 
@@ -923,7 +1143,7 @@ export const TelegramSettingsView: React.FC<TelegramSettingsViewProps> = ({ onSh
               Dùng lệnh <code className="font-mono font-bold text-[#1976D2] dark:text-blue-400">/tomtat</code>,{' '}
               <code className="font-mono font-bold text-[#1976D2] dark:text-blue-400">/giaoban</code>,{' '}
               <code className="font-mono font-bold text-[#1976D2] dark:text-blue-400">/nho &lt;quy ước&gt;</code> hoặc tag{' '}
-              <code className="font-mono font-bold text-[#1976D2] dark:text-blue-400">@ten_bot &lt;câu hỏi&gt;</code> để Bot trả lời trực tiếp.
+              <code className="font-mono font-bold text-[#1976D2] dark:text-blue-400">@ten_bot &lt;câu hỏi&gt;</code> để Bot trả lời trực tiếp (dữ liệu nhạy cảm cá nhân được ẩn trong nhóm chung).
             </p>
           </div>
         </div>

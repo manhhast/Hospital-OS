@@ -23,6 +23,7 @@ import { listWeeklyRosterOverridesForServer } from "./weeklyRosterStore";
 import { formatWeeklyRosterSheetName, normalizeRosterNameKey } from "../src/utils/weeklyRosterEngine";
 import {
   buildSymbolLookupMap,
+  calculateEmployeeAnnualLeaveSummary,
   calculateEmployeeMonthSummary,
   hasValidRuleSnapshotWeights,
   normalizeAttendanceSymbolKey,
@@ -31,8 +32,23 @@ import {
 } from "../src/utils/attendanceEngine";
 import { filterStaffForAttendancePeriod, isActiveEmployedStaff } from "../src/utils/staffStatus";
 import { applyAttendanceStaffOrder, filterAttendanceVisibleStaff } from "../src/utils/attendanceStaffOrder";
-import type { AttendanceRecordCell, AttendanceSymbolRule } from "../src/types/attendance";
+import type {
+  AttendanceLeaveRequest,
+  AttendanceRecordCell,
+  AttendanceSymbolRule,
+} from "../src/types/attendance";
 import type { StaffProfile } from "../src/types/hospital";
+import {
+  buildAiActorScopeFromInputs,
+  extractArraysFromLiveContext,
+  filterLiveContextByScope,
+  type AiActorScope,
+} from "./ai/rbacFilter";
+import {
+  AI_FUNCTION_DECLARATIONS,
+  executeAiToolCall,
+  matchVietnamesePersonQuery,
+} from "./ai/tools";
 
 export interface AssistantActorContext {
   userId?: string;
@@ -44,6 +60,9 @@ export interface AssistantActorContext {
   telegramUsername?: string;
   telegramChatId?: string;
   chatType?: string;
+  isVerifiedTelegram?: boolean;
+  isSystemAdmin?: boolean;
+  actorScope?: AiActorScope;
   learnedMemories?: LearnedMemoryEntry[];
   history?: Array<{ sender: "user" | "assistant"; content: string }>;
 }
@@ -319,6 +338,125 @@ export async function generateGeminiResponse(
   }
 
   throw lastError || new Error("Không thể nhận phản hồi từ mô hình AI.");
+}
+
+export async function generateGeminiResponseWithTools(
+  ai: GoogleGenAI,
+  options: {
+    userPrompt: string;
+    systemInstruction: string;
+    thinkingLevel?: ThinkingLevel;
+    actorScope: AiActorScope;
+    filteredContext: Record<string, any>;
+    maxToolRounds?: number;
+  }
+): Promise<{
+  text: string;
+  model: string;
+  webSources: WebGroundingSource[];
+  searchQueries: string[];
+  toolsInvoked: string[];
+}> {
+  const maxRounds = Math.max(1, Math.min(options.maxToolRounds ?? 4, 6));
+  const modelAttempts: Array<{
+    model: string;
+    thinkingLevel?: ThinkingLevel;
+    timeoutMs: number;
+  }> = [
+    { model: VALID_PRIMARY_MODEL, thinkingLevel: options.thinkingLevel || ThinkingLevel.LOW, timeoutMs: 16000 },
+    { model: VALID_FALLBACK_MODEL, timeoutMs: 12000 },
+  ];
+
+  let lastError: any = null;
+  for (let aIdx = 0; aIdx < modelAttempts.length; aIdx++) {
+    const attempt = modelAttempts[aIdx];
+    if (aIdx > 0 && lastError && !isTransientGeminiError(lastError)) {
+      break;
+    }
+
+    const contents: any[] = [{ role: "user", parts: [{ text: options.userPrompt }] }];
+    const toolsInvoked: string[] = [];
+
+    try {
+      for (let round = 0; round <= maxRounds; round++) {
+        const config: Record<string, any> = {
+          systemInstruction: options.systemInstruction,
+          tools: [{ functionDeclarations: AI_FUNCTION_DECLARATIONS }],
+        };
+        if (attempt.thinkingLevel && attempt.model === VALID_PRIMARY_MODEL) {
+          config.thinkingConfig = { thinkingLevel: attempt.thinkingLevel };
+        }
+
+        const response = await withTimeout(
+          ai.models.generateContent({
+            model: attempt.model,
+            contents,
+            config,
+          }),
+          attempt.timeoutMs,
+          `Upstream AI tool timeout (${attempt.model})`
+        );
+
+        const fnCalls = Array.isArray(response?.functionCalls) ? response.functionCalls : [];
+        const modelContent = response?.candidates?.[0]?.content;
+
+        if (fnCalls.length === 0 || round === maxRounds) {
+          const text = response?.text;
+          if (text && text.trim().length > 0) {
+            return {
+              text,
+              model: attempt.model,
+              webSources: [],
+              searchQueries: [],
+              toolsInvoked,
+            };
+          }
+          break;
+        }
+
+        if (modelContent && Array.isArray(modelContent.parts)) {
+          contents.push({ role: "model", parts: modelContent.parts });
+        } else {
+          contents.push({
+            role: "model",
+            parts: fnCalls.map((fc) => ({ functionCall: fc })),
+          });
+        }
+
+        const responseParts: any[] = [];
+        for (const fc of fnCalls.slice(0, 6)) {
+          const fnName = String(fc?.name || "");
+          if (!fnName) continue;
+          toolsInvoked.push(fnName);
+          const result = await executeAiToolCall(
+            fnName,
+            (fc?.args as Record<string, any>) || {},
+            options.actorScope,
+            options.filteredContext
+          );
+          responseParts.push({
+            functionResponse: {
+              name: fnName,
+              response: { output: result },
+              ...(fc?.id ? { id: fc.id } : {}),
+            },
+          });
+        }
+        contents.push({ role: "user", parts: responseParts });
+      }
+    } catch (err: any) {
+      lastError = err;
+    }
+  }
+
+  // Fallback to single-shot context digest response before bubbling error to deterministic engine
+  const singleShot = await generateGeminiResponse(ai, {
+    contents: options.userPrompt,
+    systemInstruction: options.systemInstruction,
+    thinkingLevel: options.thinkingLevel,
+    useGoogleSearch: false,
+  });
+  return { ...singleShot, toolsInvoked: [] };
 }
 
 export interface AssistantHighlightMetric {
@@ -1196,11 +1334,90 @@ export function buildAttendanceIntelligence(params: {
 
   const periodStatusMap = new Map(periodStatuses.map((p) => [p.month, p]));
 
+  // Build combined AttendanceLeaveRequest[] for calculateEmployeeAnnualLeaveSummary so Web UI & AI share 100% identical math
+  const combinedLeaveRequestsForEngine: AttendanceLeaveRequest[] = [...snapshot.leaveRequests];
+  const seenEngineLeaveIds = new Set(
+    snapshot.leaveRequests.map((r) => String(r?.id || "")).filter(Boolean)
+  );
+  for (const raw of rawLeaves) {
+    if (!raw) continue;
+    const rawId = raw.id ? String(raw.id) : "";
+    if (rawId && seenEngineLeaveIds.has(rawId)) continue;
+    const stNorm = normalizeText(String(raw.status || ""));
+    if (stNorm.includes("tu choi") || stNorm.includes("huy")) continue;
+    const mappedStatus: AttendanceLeaveRequest["status"] = stNorm.includes("cho")
+      ? "Submitted"
+      : "Approved";
+    const rawCid = resolveCanonicalUid(raw.userId);
+    const matchedStaffProf =
+      finalStaffMap.get(rawCid) ||
+      staffByNameNorm.get(normalizeText(String(raw.userName || "")).trim());
+    const uid = matchedStaffProf?.userId || rawCid;
+    if (!uid) continue;
+
+    const leaveTypeNorm = normalizeText(String(raw.leaveType || ""));
+    const cat: AttendanceLeaveRequest["leaveCategory"] = leaveTypeNorm.includes("bu")
+      ? "compensatory_leave"
+      : leaveTypeNorm.includes("khong luong")
+        ? "unpaid_leave"
+        : leaveTypeNorm.includes("thai san")
+          ? "maternity"
+          : leaveTypeNorm.includes("om")
+            ? "sick_leave"
+            : leaveTypeNorm.includes("hoc") || leaveTypeNorm.includes("cong tac")
+              ? "other"
+              : "annual_leave";
+
+    const dates = expandIsoRange(String(raw.startDate || ""), String(raw.endDate || ""));
+    if (dates.length === 0) continue;
+    const totalDaysNum = Number(raw.totalDays) || dates.length;
+    const perDayWeight = dates.length === 1 && totalDaysNum > 0 && totalDaysNum < 1 ? 0.5 : 1;
+    const yearDates = dates
+      .filter((iso) => iso.startsWith(`${year}-`))
+      .map((iso) => ({
+        date: iso,
+        duration: (perDayWeight < 1 ? "half_morning" : "full") as "full" | "half_morning",
+        weight: perDayWeight,
+      }));
+    if (yearDates.length === 0) continue;
+    if (rawId) seenEngineLeaveIds.add(rawId);
+
+    combinedLeaveRequestsForEngine.push({
+      id: rawId || `raw_${uid}_${yearDates[0].date}`,
+      userId: uid,
+      userName: matchedStaffProf?.fullName || String(raw.userName || uid),
+      department: matchedStaffProf?.departmentSection || String(raw.departmentSection || ""),
+      room: matchedStaffProf?.room || String(raw.room || ""),
+      year,
+      leaveCategory: cat,
+      symbolCode: perDayWeight < 1 ? "1/2P" : "P",
+      dates: yearDates,
+      totalDays: yearDates.reduce((s, d) => s + d.weight, 0),
+      reason: String(raw.reason || raw.leaveType || ""),
+      substituteUserName: String(raw.substituteUserName || "").trim() || undefined,
+      status: mappedStatus,
+      auditHistory: [],
+      version: 1,
+      createdAt: String(raw.createdAt || new Date().toISOString()),
+      updatedAtMs: Number(raw.updatedAtMs) || Date.now(),
+    });
+  }
+
   const employees = finalStaffList.map((staff) => {
     const bal = balanceByUserId.get(staff.userId);
     const empCells = snapshot.records
       .filter((r) => r.year === year && resolveCanonicalUid(r.userId) === staff.userId)
       .map((r) => (r.userId === staff.userId ? r : { ...r, userId: staff.userId }));
+
+    const uiParitySummary = calculateEmployeeAnnualLeaveSummary({
+      staff,
+      year,
+      balanceRecord: bal,
+      yearAttendanceCells: empCells,
+      leaveRequests: combinedLeaveRequestsForEngine,
+      allRulesMap,
+      settings: snapshot.settings,
+    });
 
     const {
       openingBalance,
@@ -1489,7 +1706,26 @@ export function buildAttendanceIntelligence(params: {
       userId: staff.userId,
       fullName: staff.fullName,
       title: staff.title || "",
+      department: staff.departmentSection || "",
+      room: staff.room || "",
+      workStatus: staff.currentStatus || "Đang làm việc",
       unitLabel: formatUniqueUnitLabel([staff.departmentSection, staff.room]),
+      // Exact Web UI parity values (from calculateEmployeeAnnualLeaveSummary)
+      totalLeaveQuota: uiParitySummary.totalAvailable,
+      annualLeaveUsed: uiParitySummary.actualTaken,
+      annualLeaveFullDays: uiParitySummary.fullDaysTaken,
+      annualLeaveHalfDays: uiParitySummary.halfDaysTaken,
+      pendingAnnualLeaveDays: uiParitySummary.pendingLeaveDays,
+      annualLeaveRemaining: uiParitySummary.remainingLeave,
+      deduplicatedOverlapCount: uiParitySummary.deduplicatedOverlapCount,
+      monthlyUsage: uiParitySummary.monthlyUsage,
+      // Timesheet-only metrics ("Chỉ kiểm tra trong các bảng chấm công")
+      timesheetOnlyAnnualLeaveUsed: officialAnnualLeaveUsed,
+      timesheetOnlyAnnualLeaveFullDays: officialFullDays,
+      timesheetOnlyAnnualLeaveHalfDays: officialHalfDays,
+      timesheetMonthsWithData: monthlyBreakdown
+        .filter((mb) => mb.filledDaysCount > 0 || mb.annualLeaveDays > 0)
+        .map((mb) => mb.month),
       quota: {
         openingBalance,
         annualEntitlement,
@@ -1730,6 +1966,11 @@ async function enrichLiveContextWithPostgres(
             department: u?.department,
             room: u?.room,
             status: u?.status,
+            linkedStaffUserId: u?.linkedStaffUserId,
+            managementLevel: u?.managementLevel,
+            managedDepartments: u?.managedDepartments,
+            managedRooms: u?.managedRooms,
+            permissionOverrides: u?.permissionOverrides,
             telegramChatId: u?.telegramChatId,
             telegramUsername: u?.telegramUsername,
           }));
@@ -3191,8 +3432,14 @@ function detectQueryIntents(question: string, matchedDays: any[], serviceHistory
     asksAboutSync ||
     asksAboutCases;
 
+  const asksTimesheetOnly =
+    /\b(chi\s+(?:kiem tra|xem|lay|tinh|doi chieu)\s+(?:o\s+|trong\s+|tren\s+)?(?:cac\s+)?bang\s*(?:cham\s*)?cong|chi\s+trong\s+(?:cac\s+)?bang\s*(?:cham\s*)?cong|chi\s+tren\s+bang\s*(?:cham\s*)?cong)\b/.test(
+      q
+    );
+
   return {
     asksAboutAttendance,
+    asksTimesheetOnly,
     asksAboutLeave,
     asksAboutWeeklyRoster,
     asksAboutShifts,
@@ -3239,12 +3486,14 @@ function buildSmartQueryAnalysis(
     question && !isPureAttendanceOrLeaveQuery ? buildMatchedServiceHistory(question, allDays) : undefined;
   let intents = detectQueryIntents(question, matchedRequestedDays, matchedServiceHistory);
 
-  // If this is a short follow-up like "Còn tuần sau thì sao?" or "Ai đang chờ duyệt?", inherit domain intent from last user turn
+  // If this is a short follow-up like "Còn tuần sau thì sao?" or "Chỉ kiểm tra trong các bảng chấm công", inherit domain intent from last user turn
   const qNormFollow = normalizeText(question);
   const looksFollowUp =
-    (intents.includeOverview || (!matchedRequestedDays.length && (!matchedServiceHistory || matchedServiceHistory.targets.every((t) => t.score < 120)))) &&
+    (intents.includeOverview ||
+      intents.asksTimesheetOnly ||
+      (!matchedRequestedDays.length && (!matchedServiceHistory || matchedServiceHistory.targets.every((t) => t.score < 120)))) &&
     (timeWindow.isExplicit ||
-      /\b(con |the |tuan|thang|hom |ngay |cho duyet|da duyet|chi tiet|them|ai nua|sao roi|the nao)\b/.test(
+      /\b(con |the |tuan|thang|hom |ngay |cho duyet|da duyet|chi tiet|them|ai nua|sao roi|the nao|chi kiem tra|chi xem|bang cham cong|cac bang cong)\b/.test(
         qNormFollow
       ));
   if (looksFollowUp && Array.isArray(history) && history.length > 0) {
@@ -3256,7 +3505,10 @@ function buildSmartQueryAnalysis(
     if (prevUserMsg?.content) {
       const prevIntents = detectQueryIntents(prevUserMsg.content, [], undefined);
       if (!prevIntents.includeOverview) {
-        intents = prevIntents;
+        intents = {
+          ...prevIntents,
+          asksTimesheetOnly: intents.asksTimesheetOnly || prevIntents.asksTimesheetOnly,
+        };
         if (!prevIntents.asksAboutCases && matchedServiceHistory && matchedServiceHistory.targets.every((t) => t.score < 120)) {
           matchedServiceHistory = undefined;
         }
@@ -3352,11 +3604,29 @@ function buildSmartQueryAnalysis(
       });
     }
   }
-  const matchedStaff = Array.from(staffSearchPool.values()).filter((s) => {
-    const fullNorm = normalizeText(s?.fullName || "");
-    if (!fullNorm || fullNorm.length < 4) return false;
-    return qNorm.includes(fullNorm);
-  });
+  const staffSearchPoolArr = Array.from(staffSearchPool.values());
+  const directMatchRes = matchVietnamesePersonQuery(question, staffSearchPoolArr);
+  let matchedStaff = directMatchRes.candidates.length > 0 ? directMatchRes.candidates : [];
+
+  // Multi-turn follow-up carry-over: if current turn asks e.g. "Chỉ kiểm tra trong các bảng chấm công" with no name,
+  // carry over the focus staff from the most recent history turn
+  if (
+    matchedStaff.length === 0 &&
+    Array.isArray(history) &&
+    history.length > 0 &&
+    looksFollowUp &&
+    !/\b(cua toi|cua minh|toi la|tat ca|toan khoa)\b/.test(qNorm)
+  ) {
+    for (let hi = history.length - 1; hi >= Math.max(0, history.length - 4); hi--) {
+      const hContent = String(history[hi]?.content || "");
+      if (!hContent) continue;
+      const histMatch = matchVietnamesePersonQuery(hContent, staffSearchPoolArr);
+      if (histMatch.matched) {
+        matchedStaff = [histMatch.matched];
+        break;
+      }
+    }
+  }
 
   // Match specific equipment or rooms mentioned in question
   const equipmentItems: any[] = Array.isArray(liveContext?.equipment?.items)
@@ -3608,6 +3878,21 @@ export function formatLiveContextDigest(
             fullName: e.fullName,
             title: e.title,
             unitLabel: e.unitLabel,
+            workStatus: e.workStatus,
+            // Exact Web UI parity numbers (calculateEmployeeAnnualLeaveSummary)
+            totalLeaveQuota: e.totalLeaveQuota,
+            annualLeaveUsed: e.annualLeaveUsed,
+            annualLeaveFullDays: e.annualLeaveFullDays,
+            annualLeaveHalfDays: e.annualLeaveHalfDays,
+            pendingAnnualLeaveDays: e.pendingAnnualLeaveDays,
+            annualLeaveRemaining: e.annualLeaveRemaining,
+            deduplicatedOverlapCount: e.deduplicatedOverlapCount,
+            monthlyUsage: e.monthlyUsage,
+            // Timesheet-only distinction ("Chỉ kiểm tra trong các bảng chấm công")
+            timesheetOnlyAnnualLeaveUsed: e.timesheetOnlyAnnualLeaveUsed,
+            timesheetOnlyAnnualLeaveFullDays: e.timesheetOnlyAnnualLeaveFullDays,
+            timesheetOnlyAnnualLeaveHalfDays: e.timesheetOnlyAnnualLeaveHalfDays,
+            timesheetMonthsWithData: e.timesheetMonthsWithData,
             quota: e.quota,
             officialTimesheet: e.officialTimesheet,
             remainingByTimesheet: e.remainingByTimesheet,
@@ -3962,6 +4247,15 @@ export function buildDeterministicAssistantAnswer(
         const reg = emp.registeredLeaveSummary;
         const quota = emp.quota;
         const reqMonths = analysis.monthsMentioned;
+        const uiTotalQuota = emp.totalLeaveQuota ?? quota.totalAvailable;
+        const uiUsed = emp.annualLeaveUsed ?? off.annualLeaveUsed;
+        const uiFull = emp.annualLeaveFullDays ?? off.fullDays;
+        const uiHalf = emp.annualLeaveHalfDays ?? off.halfDays;
+        const uiPending = emp.pendingAnnualLeaveDays ?? reg.pendingAnnualDays ?? 0;
+        const uiRemaining = emp.annualLeaveRemaining ?? emp.remainingByTimesheet;
+        const tsUsed = emp.timesheetOnlyAnnualLeaveUsed ?? off.annualLeaveUsed;
+        const isTimesheetOnly = Boolean(analysis.intents?.asksTimesheetOnly);
+
         const filteredLeaveDates =
           reqMonths.length > 0
             ? (off.leaveDates || []).filter((d: any) => reqMonths.includes(Number(d.month)))
@@ -3977,21 +4271,42 @@ export function buildDeterministicAssistantAnswer(
                 .join(", ") +
               (filteredLeaveDates.length > 15 ? ` ... (+${filteredLeaveDates.length - 15} ngày)` : "")
             : reqMonths.length > 0
-            ? `Chưa ghi nhận ký hiệu nghỉ phép trong T${reqMonths.join(", T")}.`
-            : "Chưa ghi nhận ký hiệu nghỉ phép (P, 1/2P...) trong bảng chấm công.";
+              ? `Chưa ghi nhận ký hiệu nghỉ phép trong T${reqMonths.join(", T")}.`
+              : "Chưa ghi nhận ký hiệu nghỉ phép (P, 1/2P...) trong các ô bảng chấm công.";
 
-        const monthDetailLines =
+        const sourceLabelVi: Record<string, string> = {
+          attendance: "bảng công",
+          leave_request: "đơn phép duyệt",
+          mixed: "bảng công + đơn phép",
+          manual_override: "điều chỉnh tay",
+        };
+        const monthUsageEntries = emp.monthlyUsage
+          ? Object.entries(emp.monthlyUsage as Record<string, any>)
+              .map(([mStr, info]) => ({ month: Number(mStr), ...info }))
+              .filter(
+                (mu) =>
+                  (reqMonths.length > 0 ? reqMonths.includes(mu.month) : mu.totalDays > 0) &&
+                  mu.source !== "none"
+              )
+              .map(
+                (mu) =>
+                  `T${mu.month}: **${mu.totalDays}N** (${mu.fullDays}c/${mu.halfDays}n · ${sourceLabelVi[mu.source] || mu.source})`
+              )
+              .join("; ")
+          : "";
+
+        const tsMonthDetailLines =
           Array.isArray(off.monthlyBreakdown) && off.monthlyBreakdown.length > 0
             ? off.monthlyBreakdown
                 .filter(
                   (mb: any) =>
                     reqMonths.length > 0
                       ? reqMonths.includes(Number(mb.month))
-                      : mb.annualLeaveDays > 0 || mb.source === "manual_override"
+                      : mb.annualLeaveDays > 0 || mb.filledDaysCount > 0 || mb.source === "manual_override"
                 )
                 .map(
                   (mb: any) =>
-                    `T${mb.month}: Công **${mb.workDays}**, Phép **${mb.annualLeaveDays}N** (${mb.fullDays}N nguyên, ${mb.halfDays} nửa ngày · ${mb.periodStatusLabel}${mb.source === "manual_override" ? ", chốt tay" : ""})`
+                    `T${mb.month}: Công **${mb.workDays}**, Phép bảng công **${mb.annualLeaveDays}N** (${mb.fullDays}c/${mb.halfDays}n · ${mb.periodStatusLabel}${mb.source === "manual_override" ? ", chốt tay" : ""})`
                 )
                 .join("; ")
             : "";
@@ -4005,87 +4320,71 @@ export function buildDeterministicAssistantAnswer(
         const pendingEntries = discrepancyItems.filter(
           (ri: any) => ri.reconciliationStatus === "pending_timesheet_entry"
         );
-        const unregEntries = discrepancyItems.filter(
-          (ri: any) => ri.reconciliationStatus === "timesheet_without_registration"
-        );
 
         const lines: string[] = [];
         lines.push(
           `👤 **${emp.fullName}**${emp.unitLabel ? ` (${emp.unitLabel})` : ""} — **Năm ${att.year}**`
         );
-        lines.push(
-          `• **Phép đã dùng CHÍNH THỨC trên Bảng chấm công:** **${off.annualLeaveUsed} ngày**` +
-            (off.annualLeaveUsed > 0 ? ` (${off.fullDays} ngày nguyên, ${off.halfDays} nửa ngày)` : "")
-        );
-        if (monthDetailLines) {
-          lines.push(`• **Chi tiết theo tháng:** ${monthDetailLines}`);
+
+        if (isTimesheetOnly) {
+          lines.push(
+            `• **Chỉ tính trong các Bảng chấm công:** Phép năm đã chấm trên bảng công là **${tsUsed} ngày** (${off.fullDays}c/${off.halfDays}n) · Công đi làm: **${off.workDays} công**.`
+          );
+          if (tsMonthDetailLines) {
+            lines.push(`• **Chi tiết các bảng chấm công có dữ liệu:** ${tsMonthDetailLines}`);
+          }
+          lines.push(`• **Ngày chấm phép trên bảng công:** ${leaveDateLines}`);
+          if (tsUsed !== uiUsed) {
+            lines.push(
+              `• **Đối chiếu tổng Phép năm toàn hệ thống (Web UI):** Đã nghỉ **${uiUsed} (${uiFull}c/${uiHalf}n)** / Quỹ phép **${uiTotalQuota}** → Còn lại **${uiRemaining} ngày** (khác bảng công do có đơn nghỉ phép năm đã duyệt chưa chấm vào ô bảng công hoặc chốt tay).`
+            );
+          }
+        } else {
+          lines.push(
+            `• **Tổng hợp Phép năm (Khớp Web UI):** Quỹ phép **${uiTotalQuota}** (Gốc ${quota.annualEntitlement}${
+              quota.occupationalBonus > 0 ? ` + NN ${quota.occupationalBonus}` : ""
+            }${quota.seniorityBonus > 0 ? ` + TN ${quota.seniorityBonus}` : ""}${
+              quota.openingBalance > 0 ? ` + Tồn ${quota.openingBalance}` : ""
+            }${quota.eligibleCarryOver > 0 ? ` + Kết chuyển ${quota.eligibleCarryOver}` : ""}${
+              quota.approvedAdjustments !== 0 ? ` + Điều chỉnh ${quota.approvedAdjustments}` : ""
+            }) | Đã nghỉ: **${uiUsed} (${uiFull}c/${uiHalf}n)** | Chờ duyệt: **${uiPending}** | Còn lại: **${uiRemaining}**`
+          );
+          if (monthUsageEntries) {
+            lines.push(`• **Phân bổ phép năm theo tháng:** ${monthUsageEntries}`);
+          }
+          if (tsUsed !== uiUsed) {
+            lines.push(
+              `• **Trong các Bảng chấm công riêng lẻ:** Mới chấm **${tsUsed} ngày** (${off.fullDays}c/${off.halfDays}n); phần còn lại đến từ đơn nghỉ phép năm đã duyệt trên Lịch nghỉ / điều chỉnh tháng.`
+            );
+          } else {
+            lines.push(`• **Ngày chấm phép trên bảng công:** ${leaveDateLines}`);
+          }
         }
-        lines.push(`• **Ngày chấm phép thực tế${reqMonths.length > 0 ? ` (T${reqMonths.join(", T")})` : ""}:** ${leaveDateLines}`);
-        lines.push(
-          `• **Quỹ phép năm:** **${quota.totalAvailable} ngày** (Phép gốc ${quota.annualEntitlement}${
-            quota.occupationalBonus > 0 ? ` + Đặc điểm nghề nghiệp ${quota.occupationalBonus}` : ""
-          }${
-            quota.seniorityBonus > 0
-              ? ` + Thâm niên ${quota.seniorityBonus} (${quota.serviceYears} năm công tác)`
-              : quota.serviceYears > 0
-                ? ` · Thâm niên ${quota.serviceYears} năm công tác`
-                : ""
-          }${quota.openingBalance > 0 ? ` + Tồn đầu kỳ ${quota.openingBalance}` : ""}${
-            quota.eligibleCarryOver > 0 ? ` + Kết chuyển ${quota.eligibleCarryOver}` : ""
-          }${
-            quota.approvedAdjustments !== 0 ? ` + Điều chỉnh ${quota.approvedAdjustments}` : ""
-          }) → **Phép còn lại theo bảng công: ${emp.remainingByTimesheet} ngày**`
-        );
+
         if (off.workDays > 0 || off.compensatoryLeaveDays > 0 || off.unpaidLeaveDays > 0 || off.sickLeaveDays > 0) {
           const extras: string[] = [];
           if (off.workDays > 0) extras.push(`Công đi làm: **${off.workDays}**`);
           if (off.compensatoryLeaveDays > 0) extras.push(`Nghỉ bù: **${off.compensatoryLeaveDays}N**`);
-          if (off.unpaidLeaveDays > 0) extras.push(`Không lương: **${off.unpaidLeaveDays}N**`);
+          if (off.unpaidLeaveDays > 0) extras.push(`Nghỉ không lương: **${off.unpaidLeaveDays}N**`);
           if (off.sickLeaveDays > 0) extras.push(`Nghỉ ốm: **${off.sickLeaveDays}N**`);
-          lines.push(`• **Tổng hợp công khác:** ${extras.join(" · ")}`);
-        }
-        if (Array.isArray(off.nonAnnualDates) && off.nonAnnualDates.length > 0) {
-          const filteredNonAnnual =
-            reqMonths.length > 0
-              ? off.nonAnnualDates.filter((d: any) => reqMonths.includes(Number(d.month)))
-              : off.nonAnnualDates;
-          if (filteredNonAnnual.length > 0) {
-            lines.push(
-              `• **Ngày nghỉ/công tác đặc biệt khác:** ${filteredNonAnnual
-                .slice(0, 10)
-                .map((d: any) => `${d.dateLabel.slice(0, 5)} [${d.symbolCode}: ${d.typeLabel}]`)
-                .join(", ")}`
-            );
-          }
+          lines.push(`• **Tổng hợp công khác trên bảng công:** ${extras.join(" · ")}`);
         }
 
-        lines.push(
-          `• **Đối chiếu Lịch đăng ký nghỉ (kế hoạch/gợi ý cuối tháng):** Đã duyệt đăng ký **${reg.approvedAnnualDays}N**, Chờ duyệt **${reg.pendingAnnualDays}N**`
-        );
         if (workedInstead.length > 0) {
           lines.push(
-            `  - ℹ️ **Đăng ký nghỉ nhưng KHÔNG nghỉ thực tế (${workedInstead.length} ngày — không bị trừ phép):** ` +
+            `  - ℹ️ **Đăng ký nghỉ nhưng đi làm (${workedInstead.length} ngày):** ` +
               workedInstead
-                .slice(0, 6)
-                .map((w: any) => `${w.dateLabel.slice(0, 5)} (bảng công chấm [${w.timesheetSymbol}])`)
+                .slice(0, 5)
+                .map((w: any) => `${w.dateLabel.slice(0, 5)} [${w.timesheetSymbol}]`)
                 .join(", ")
           );
         }
         if (pendingEntries.length > 0) {
           lines.push(
-            `  - ⏳ **Ngày đã đăng ký nhưng bảng chấm công chưa chốt/nhập (${pendingEntries.length} ngày):** ` +
+            `  - ⏳ **Đơn phép năm đã duyệt/chờ duyệt chưa nhập bảng công (${pendingEntries.length} ngày):** ` +
               pendingEntries
                 .slice(0, 6)
                 .map((p: any) => `${p.dateLabel.slice(0, 5)} (${p.registeredStatus === "approved" ? "đã duyệt" : "chờ duyệt"})`)
-                .join(", ")
-          );
-        }
-        if (unregEntries.length > 0) {
-          lines.push(
-            `  - 📝 **Chấm phép thực tế chưa có đơn đăng ký trước (${unregEntries.length} ngày):** ` +
-              unregEntries
-                .slice(0, 6)
-                .map((u: any) => `${u.dateLabel.slice(0, 5)} [${u.timesheetSymbol}]`)
                 .join(", ")
           );
         }
@@ -4111,21 +4410,29 @@ export function buildDeterministicAssistantAnswer(
 
       if (namedEmps.length > 0) {
         const firstEmp = namedEmps[0];
+        const uiUsed = firstEmp.annualLeaveUsed ?? firstEmp.officialTimesheet.annualLeaveUsed;
+        const uiRemaining = firstEmp.annualLeaveRemaining ?? firstEmp.remainingByTimesheet;
         metrics.push({
-          label: "Phép đã dùng (Bảng công)",
-          value: `${firstEmp.officialTimesheet.annualLeaveUsed} ngày`,
+          label: analysis.intents?.asksTimesheetOnly ? "Phép trên bảng công" : "Đã nghỉ phép năm",
+          value: analysis.intents?.asksTimesheetOnly
+            ? `${firstEmp.timesheetOnlyAnnualLeaveUsed ?? firstEmp.officialTimesheet.annualLeaveUsed} ngày`
+            : `${uiUsed} (${firstEmp.annualLeaveFullDays ?? firstEmp.officialTimesheet.fullDays}c/${firstEmp.annualLeaveHalfDays ?? firstEmp.officialTimesheet.halfDays}n)`,
           tone: "blue",
         });
         metrics.push({
           label: "Phép còn lại",
-          value: `${firstEmp.remainingByTimesheet} ngày`,
-          tone: firstEmp.remainingByTimesheet > 0 ? "emerald" : "amber",
+          value: `${uiRemaining} ngày`,
+          tone: uiRemaining > 0 ? "emerald" : uiRemaining < 0 ? "rose" : "amber",
         });
         parts.push(
-          `📋 **Kiểm tra Phép năm trên Bảng chấm công chính thức (${att.year}):**\n` +
+          `📋 **Thông tin Phép năm & Bảng chấm công (${att.year}):**\n` +
             `${periodOverviewLine}\n\n` +
-            namedEmps.slice(0, 4).map(formatEmployeeAttendanceBlock).join("\n\n") +
-            `\n\n💡 _Lưu ý nghiệp vụ: Lịch đăng ký nghỉ dùng để xếp lịch làm việc tuần & gợi ý khi tổng hợp cuối tháng; số phép đã dùng thực tế luôn tính theo Bảng chấm công chính thức._`
+            namedEmps.slice(0, 4).map(formatEmployeeAttendanceBlock).join("\n\n")
+        );
+      } else if (att.rbacScopeApplied && allEmps.length === 0 && (analysis.matchedStaff?.length === 0 || resSelf?.asksForSelf)) {
+        parts.push(
+          `🔒 **Phạm vi truy cập dữ liệu (${att.rbacScopeApplied}):**\n` +
+            `Bạn không có quyền truy vấn bảng chấm công hoặc quỹ phép chi tiết của nhân sự khác ngoài phạm vi được phân công.`
         );
       } else if (resSelf?.asksForSelf) {
         const selfCandidateIds = new Set<string>(
@@ -4143,21 +4450,22 @@ export function buildDeterministicAssistantAnswer(
               ? allEmps.find((e) => stripHonorificPrefix(String(e?.fullName || "")) === selfTargetName)
               : undefined);
           if (selfEmp) {
+            const uiUsed = selfEmp.annualLeaveUsed ?? selfEmp.officialTimesheet.annualLeaveUsed;
+            const uiRemaining = selfEmp.annualLeaveRemaining ?? selfEmp.remainingByTimesheet;
             metrics.push({
-              label: "Phép đã dùng (Bảng công)",
-              value: `${selfEmp.officialTimesheet.annualLeaveUsed} ngày`,
+              label: "Đã nghỉ phép năm",
+              value: `${uiUsed} (${selfEmp.annualLeaveFullDays ?? selfEmp.officialTimesheet.fullDays}c/${selfEmp.annualLeaveHalfDays ?? selfEmp.officialTimesheet.halfDays}n)`,
               tone: "blue",
             });
             metrics.push({
               label: "Phép còn lại",
-              value: `${selfEmp.remainingByTimesheet} ngày`,
-              tone: selfEmp.remainingByTimesheet > 0 ? "emerald" : "amber",
+              value: `${uiRemaining} ngày`,
+              tone: uiRemaining > 0 ? "emerald" : uiRemaining < 0 ? "rose" : "amber",
             });
             parts.push(
-              `📋 **Kiểm tra Phép năm trên Bảng chấm công của bạn (${att.year}):**\n` +
+              `📋 **Phép năm & Bảng chấm công của bạn (${att.year}):**\n` +
                 `${periodOverviewLine}\n\n` +
-                formatEmployeeAttendanceBlock(selfEmp) +
-                `\n\n💡 _Lưu ý: Nếu bạn có ngày đã đăng ký nghỉ trên lịch nhưng thực tế hôm đó vẫn đi làm (bảng công chấm X), ngày đó sẽ không bị trừ vào số phép đã dùng._`
+                formatEmployeeAttendanceBlock(selfEmp)
             );
           } else {
             parts.push(
@@ -4167,32 +4475,30 @@ export function buildDeterministicAssistantAnswer(
             );
           }
         } else {
-          const senderHint = resSelf.telegramSenderId
-            ? ` (tài khoản Telegram **${resSelf.callerDisplayName || "hiện tại"}**, ID \`${resSelf.telegramSenderId}\`)`
-            : "";
           parts.push(
-            `📋 **Kiểm tra Phép năm trên Bảng chấm công chính thức (${att.year}):**\n` +
-              `Tôi chưa thể xác định chính xác hồ sơ nhân sự cho yêu cầu **"của tôi"** vì tài khoản hiện tại${senderHint} chưa được liên kết với nhân sự trong hệ thống.\n\n` +
-              `👉 **Bạn có thể tự liên kết ngay trong 5 giây:**\n` +
-              `1. Nhắn ngay: _"/nho tên đầy đủ của tôi là Nguyễn Văn A"_ (thay bằng Họ tên thật của bạn trong Khoa — Bot sẽ lưu vĩnh viễn cho riêng bạn).\n` +
-              `2. Hoặc nhắn lại kèm **Họ tên đầy đủ**: _"Kiểm tra số phép đã dùng trong bảng chấm công của Nguyễn Văn A"_.\n` +
-              (resSelf.telegramSenderId
-                ? `3. Hoặc nhờ Quản trị viên gắn Telegram ID \`${resSelf.telegramSenderId}\` vào tài khoản người dùng.\n\n`
-                : "\n") +
+            `🔐 **Cần xác thực tài khoản để xem dữ liệu cá nhân (${att.year}):**\n` +
+              `Tài khoản Telegram hiện tại chưa được liên kết bảo mật với tài khoản nhân sự trên CLS WorkHub.\n\n` +
+              `👉 **Cách xác thực 2 bước (mất 10 giây):**\n` +
+              `1. Đăng nhập ứng dụng web **CLS WorkHub** → vào **Cài đặt → Kết nối Telegram Bot** → bấm **Tạo mã liên kết OTP**.\n` +
+              `2. Nhắn cho Bot lệnh: \`/xacthuc <MÃ_OTP>\`.\n\n` +
               `${periodOverviewLine}`
           );
-          actions.push(
-            resSelf.telegramSenderId
-              ? `Nhắn "/nho tên đầy đủ của tôi là [Họ tên]" hoặc gắn Telegram ID ${resSelf.telegramSenderId} vào tài khoản nhân sự.`
-              : "Hỏi kèm Họ và tên đầy đủ để tra cứu đúng bảng chấm công cá nhân."
-          );
+          actions.push("Tạo mã OTP trong CLS WorkHub (Cài đặt → Kết nối Telegram Bot) và gửi /xacthuc <MÃ>.");
         }
       } else {
         const usedStaff = allEmps
-          .filter((e) => e.officialTimesheet.annualLeaveUsed > 0 || e.registeredLeaveSummary.registeredButNotTakenCount > 0)
-          .sort((a, b) => b.officialTimesheet.annualLeaveUsed - a.officialTimesheet.annualLeaveUsed);
-        const totalOfficialUsed = roundHalfUpAtt(
-          allEmps.reduce((s, e) => s + Number(e.officialTimesheet.annualLeaveUsed || 0), 0)
+          .filter(
+            (e) =>
+              (e.annualLeaveUsed ?? e.officialTimesheet.annualLeaveUsed) > 0 ||
+              e.registeredLeaveSummary.registeredButNotTakenCount > 0
+          )
+          .sort(
+            (a, b) =>
+              (b.annualLeaveUsed ?? b.officialTimesheet.annualLeaveUsed) -
+              (a.annualLeaveUsed ?? a.officialTimesheet.annualLeaveUsed)
+          );
+        const totalUiUsed = roundHalfUpAtt(
+          allEmps.reduce((s, e) => s + Number(e.annualLeaveUsed ?? e.officialTimesheet.annualLeaveUsed ?? 0), 0)
         );
         metrics.push({
           label: "Nhân sự theo dõi",
@@ -4200,55 +4506,43 @@ export function buildDeterministicAssistantAnswer(
           tone: "blue",
         });
         metrics.push({
-          label: "Tổng phép đã dùng",
-          value: `${totalOfficialUsed} ngày`,
+          label: "Tổng phép đã nghỉ",
+          value: `${totalUiUsed} ngày`,
           tone: "emerald",
         });
-        if (att.totalDiscrepanciesRegisteredNotTaken > 0) {
-          metrics.push({
-            label: "Đăng ký nhưng đi làm",
-            value: `${att.totalDiscrepanciesRegisteredNotTaken} lượt`,
-            tone: "amber",
-          });
-        }
 
         const listText =
           usedStaff.length > 0
             ? usedStaff
                 .slice(0, 18)
                 .map((e) => {
-                  const diffTxt =
-                    e.registeredLeaveSummary.registeredButNotTakenCount > 0
-                      ? ` · ℹ️ ${e.registeredLeaveSummary.registeredButNotTakenCount}N đăng ký nhưng đi làm`
-                      : "";
-                  return `• **${e.fullName}**${e.unitLabel ? ` (${e.unitLabel})` : ""}: đã dùng **${e.officialTimesheet.annualLeaveUsed}N** / ${e.quota.totalAvailable}N → còn **${e.remainingByTimesheet}N**${diffTxt}`;
+                  const u = e.annualLeaveUsed ?? e.officialTimesheet.annualLeaveUsed;
+                  const f = e.annualLeaveFullDays ?? e.officialTimesheet.fullDays;
+                  const h = e.annualLeaveHalfDays ?? e.officialTimesheet.halfDays;
+                  const r = e.annualLeaveRemaining ?? e.remainingByTimesheet;
+                  return `• **${e.fullName}**${e.unitLabel ? ` (${e.unitLabel})` : ""}: Quỹ **${e.totalLeaveQuota ?? e.quota.totalAvailable}** | Đã nghỉ **${u} (${f}c/${h}n)** → Còn **${r}**`;
                 })
                 .join("\n")
-            : "• Chưa ghi nhận nhân sự nào phát sinh ngày nghỉ phép trên bảng chấm công năm này.";
+            : "• Chưa ghi nhận nhân sự nào phát sinh ngày nghỉ phép năm này trong phạm vi được xem.";
 
         parts.push(
-          `📋 **Tổng hợp Phép năm theo Bảng chấm công chính thức (${att.year}):**\n` +
+          `📋 **Tổng hợp Phép năm toàn hệ thống (${att.year}):**\n` +
             `${periodOverviewLine}\n` +
-            `• Tổng số nhân sự theo dõi: **${allEmps.length}** · Tổng phép đã nghỉ thực tế: **${totalOfficialUsed} ngày**\n\n` +
-            listText +
-            `\n\n💡 _Ghi chú: Lịch đăng ký nghỉ chỉ là kế hoạch tạo lịch tuần & gợi ý cuối tháng; số liệu trên đây tính hoàn toàn theo Bảng chấm công chính thức._`
+            `• Nhân sự trong phạm vi xem: **${allEmps.length}** · Tổng phép đã nghỉ: **${totalUiUsed} ngày**\n\n` +
+            listText
         );
       }
 
       contextualFollowUps.push(
-        "Đối chiếu ngày đăng ký nghỉ nhưng thực tế vẫn đi làm trong tháng này?",
-        "Xem bảng chấm công và lịch đăng ký nghỉ tháng hiện tại?",
+        "Chỉ kiểm tra trong các bảng chấm công",
+        "Xem chi tiết từng tháng đã sử dụng phép năm?",
         "Những tháng nào trong năm đã khóa sổ bảng chấm công?"
       );
     }
   } else if (analysis.callerIdentity?.asksForSelf && analysis.callerIdentity.status === "unmatched" && analysis.matchedStaff.length === 0) {
-    const senderHint = analysis.callerIdentity.telegramSenderId
-      ? ` (tài khoản Telegram **${analysis.callerIdentity.callerDisplayName || "hiện tại"}**, ID \`${analysis.callerIdentity.telegramSenderId}\`)`
-      : "";
     parts.push(
-      `🙋 **Chưa xác định được hồ sơ cá nhân cho yêu cầu "của tôi":**\n` +
-        `Tài khoản hiện tại${senderHint} chưa được liên kết với nhân sự nào trong Khoa CLS.\n` +
-        `👉 Hãy nhắn ngay: _"/nho tên đầy đủ của tôi là Nguyễn Văn A"_ (thay bằng Họ tên của bạn) để tôi tự động ghi nhớ và tra cứu chính xác lịch trực, lịch làm việc tuần, phép năm, công việc và khóa đào tạo của riêng bạn.`
+      `🔐 **Tài khoản Telegram chưa xác thực danh tính cá nhân:**\n` +
+        `Để đảm bảo bảo mật thông tin nhân sự & y tế, vui lòng đăng nhập **CLS WorkHub** → **Cài đặt → Kết nối Telegram Bot** → bấm **Tạo mã liên kết OTP**, sau đó gửi \`/xacthuc <MÃ>\` tại đây.`
     );
   }
 
@@ -5141,11 +5435,52 @@ export async function askHospitalAssistant(params: {
         .filter((m) => m.content.trim().length > 0)
     : [];
 
+  const effectiveMemories: LearnedMemoryEntry[] =
+    Array.isArray(learnedMemories) && learnedMemories.length > 0
+      ? learnedMemories
+      : Array.isArray(rawLiveContext?.assistantMemory?.memories)
+      ? rawLiveContext.assistantMemory.memories
+      : [];
+
+  const enrichedActorContext: AssistantActorContext = {
+    ...(actorContext || {}),
+    learnedMemories: effectiveMemories,
+    history: normalizedHistory,
+  };
+
+  const hydratedLiveContext = await enrichLiveContextWithPostgres(
+    rawLiveContext,
+    question,
+    enrichedActorContext
+  );
+
+  // Resolve 5-tier RBAC actorScope & sanitize context BEFORE touching briefing, prompt digest, tools, or fallback
+  const { rooms: ctxRooms, departments: ctxDepartments, staffProfiles: ctxStaff, users: ctxUsers } =
+    extractArraysFromLiveContext(hydratedLiveContext);
+  const resolvedScope: AiActorScope =
+    actorContext?.actorScope ||
+    buildAiActorScopeFromInputs({
+      channel,
+      userId: actorContext?.userId || actorContext?.boundUserId || hydratedLiveContext?.currentUser?.id,
+      userName: actorContext?.userName || actorContext?.boundFullName || userName,
+      linkedStaffUserId:
+        actorContext?.linkedStaffUserId || hydratedLiveContext?.currentUser?.linkedStaffUserId,
+      isVerifiedTelegram:
+        channel === "telegram" ? Boolean(actorContext?.isVerifiedTelegram) : true,
+      chatType: actorContext?.chatType,
+      users: ctxUsers,
+      staffProfiles: ctxStaff,
+      departments: ctxDepartments,
+      rooms: ctxRooms,
+    });
+
+  const liveContext = filterLiveContextByScope(hydratedLiveContext, resolvedScope);
+
   if (isCompactSummaryRequest(question)) {
     const { generateCompactSummaryReport } = await import("./scheduledAlerts");
     const report = await generateCompactSummaryReport({
       queryText: question,
-      liveContext: rawLiveContext,
+      liveContext,
     });
     return {
       answer: report.telegramMarkdown,
@@ -5172,7 +5507,7 @@ export async function askHospitalAssistant(params: {
     const { generateInteractiveBriefingReport } = await import("./scheduledAlerts");
     const report = await generateInteractiveBriefingReport({
       queryText: question,
-      liveContext: rawLiveContext,
+      liveContext,
     });
     return {
       answer: report.telegramMarkdown,
@@ -5195,20 +5530,6 @@ export async function askHospitalAssistant(params: {
     };
   }
 
-  const effectiveMemories: LearnedMemoryEntry[] =
-    Array.isArray(learnedMemories) && learnedMemories.length > 0
-      ? learnedMemories
-      : Array.isArray(rawLiveContext?.assistantMemory?.memories)
-      ? rawLiveContext.assistantMemory.memories
-      : [];
-
-  const enrichedActorContext: AssistantActorContext = {
-    ...(actorContext || {}),
-    learnedMemories: effectiveMemories,
-    history: normalizedHistory,
-  };
-
-  const liveContext = await enrichLiveContextWithPostgres(rawLiveContext, question, enrichedActorContext);
   const ai = getGeminiClient();
 
   if (!ai) {
@@ -5277,45 +5598,44 @@ export async function askHospitalAssistant(params: {
   const systemInstruction = `Bạn là **Trợ Lý Chuyên Môn & Điều Hành Thông Minh** của Khoa Cận Lâm Sàng (CLS WorkHub Assistant).
 ${channelGuidance}
 
+QUYỀN HẠN & PHẠM VI TRUY CẬP HIỆN TẠI (RBAC BẮT BUỘC):
+- Người dùng: **${resolvedScope.userName || userName}** · Vai trò: **${resolvedScope.tierLabel}** · Phạm vi: **${resolvedScope.scopeLabel}**${resolvedScope.isGroupChat ? " · Kênh: **Nhóm Telegram (ẩn số dư phép năm & thông tin cá nhân riêng tư)**" : ""}${resolvedScope.isUnverifiedTelegram ? " · Trạng thái: **CHƯA XÁC THỰC TELEGRAM** (chỉ được trả lời tổng hợp chung, hướng dẫn tạo mã OTP trong Web App → nhắn `/xacthuc <MÃ>`)" : ""}
+- Dữ liệu trong JSON và trong các Tool đều đã được lọc nghiêm ngặt theo đúng tầng RBAC. Nếu công cụ trả về \`denied: true\` hoặc không có dữ liệu nhân sự ngoài phạm vi, hãy lịch sự từ chối và giải thích rõ lý do phân quyền, TUYỆT ĐỐI không suy diễn.
+
 PHONG CÁCH GIAO TIẾP NHÂN TÍNH HÓA & CHUYÊN NGHIỆP:
 - Giao tiếp tự nhiên, lịch sự, thấu hiểu ngữ cảnh (xưng "tôi" và gọi tên hoặc "bạn/anh/chị" phù hợp với người hỏi: ${userName}).
 - Trả lời TRỰC DIỆN, ĐÚNG TRỌNG TÂM câu hỏi đặt ra trước tiên — không trả lời lan man sang phân hệ khác nếu người dùng không hỏi.
-- KHÔNG sao chép máy móc nguyên cấu trúc JSON hay đọc liệt kê khô khan; hãy tổng hợp, đối chiếu số liệu, rút ra nhận định hữu ích (ví dụ: ngày này tăng/giảm so với ngày trước ra sao, có bao nhiêu đơn đã phê duyệt / chờ duyệt, ai thay thế, có máy hay đầu việc nào cần lưu ý không).
-- Nếu câu hỏi tiếp nối hội thoại trước (VD: "còn tuần trước thì sao?", "người nào chưa duyệt?"), hãy kế thừa ngữ cảnh từ LỊCH SỬ HỘI THOẠI GẦN ĐÂY.
+- KHÔNG sao chép máy móc nguyên cấu trúc JSON; hãy tổng hợp, đối chiếu số liệu, giải thích căn cứ (nguồn dữ liệu & công thức) rõ ràng.
+- Nếu câu hỏi tiếp nối hội thoại trước (VD: "Chỉ kiểm tra trong các bảng chấm công", "còn tuần trước thì sao?"), hãy kế thừa đối tượng/ngữ cảnh từ LỊCH SỬ HỘI THOẠI GẦN ĐÂY.
 
-NGUỒN DỮ LIỆU KẾT HỢP (TOÀN BỘ ỨNG DỤNG + INTERNET):
-1. **Dữ liệu nội bộ ứng dụng CLS WorkHub** (bao phủ đầy đủ tất cả phân hệ: Báo cáo số ca, Bảng chấm công & Quỹ phép năm + Ký hiệu chấm công, Lịch đăng ký nghỉ & Lịch làm việc tuần, Lịch trực & Đổi ca, Hồ sơ nhân sự + Bằng cấp/Chứng chỉ/Diễn biến lịch sử công tác, Đào tạo CME, Quản lý thiết bị + Lịch sử bảo trì/Sửa chữa, Phòng ban + Lịch đặt phòng, Công việc + Đầu việc chi tiết, Cuộc họp & Thông báo, Kênh thảo luận, Kho SOP/ISO, Tích hợp HIS/LIS/PACS, Đồng bộ Google Sheet, Cảnh báo tự động & Nhật ký hệ thống):
-   - TUYỆT ĐỐI KHÔNG tự bịa số liệu nội bộ, tên nhân viên, trạng thái đơn nghỉ, tên máy hoặc ngày không có trong dữ liệu.
-   - **QUY TẮC NHẬN DIỆN NGƯỜI HỎI ("của tôi" / "của mình") TRÊN MỌI PHÂN HỆ** (\`callerIdentity\` / \`queryAnalysis.personalScope\`):
-     • Nếu \`callerIdentity.status === "matched"\`: sử dụng chính xác \`callerIdentity.matchedStaffName\` (\`matchedUserId\`) và khối \`queryAnalysis.personalScope\` để trả lời cá nhân hóa về bảng chấm công, phép năm, lịch trực, lịch làm việc tuần, công việc, hồ sơ nhân sự hay khóa đào tạo CME của người đó.
-     • Nếu \`callerIdentity.status === "unmatched"\` và câu hỏi mang nghĩa cá nhân ("của tôi" / "của mình"): TUYỆT ĐỐI KHÔNG đoán bừa nhân sự khác; hãy thông báo rõ tài khoản hiện tại chưa được liên kết hồ sơ nhân sự, hướng dẫn nhắn _"/nho tên đầy đủ của tôi là Họ Tên"_ (trên Telegram) hoặc hỏi kèm **Họ tên đầy đủ**.
-   - **QUY TẮC NGHIỆP VỤ BẮT BUỘC — PHÂN BIỆT LỊCH ĐĂNG KÝ NGHỈ vs. BẢNG CHẤM CÔNG CHÍNH THỨC:**
-     • **Lịch đăng ký nghỉ** (\`staff.leaveRequests\`, \`queryAnalysis.leavesInWindow\`, \`weeklyRoster\`) CHỈ là **kế hoạch đăng ký trước**, đóng vai trò phục vụ **tạo Lịch làm việc tuần** và làm **gợi ý khi tổng hợp bảng chấm công cuối tháng**. Có trường hợp nhân viên đăng ký nghỉ (kể cả đã duyệt) nhưng thực tế **không nghỉ ngày hôm đó** mà vẫn đi làm (\`X\` trên bảng chấm công).
-     • **Bảng chấm công chính thức** (\`attendanceIntelligence.employees[].officialTimesheet\`) mới là **nguồn dữ liệu chuẩn xác** về số ngày phép đã dùng thực tế (\`annualLeaveUsed\`), ngày công đi làm (\`workDays\`), ngày phép còn lại (\`remainingByTimesheet\`), chi tiết từng tháng (\`monthlyBreakdown\`), ký hiệu (\`symbolGlossary\`), và nghỉ khác (\`nonAnnualDates\`).
-     • Khi người dùng hỏi về **"số phép đã dùng"**, **"phép năm còn lại"**, **"bảng chấm công"**: BẮT BUỘC trả lời theo \`attendanceIntelligence\` trước tiên (nêu rõ số ngày phép đã dùng chính thức trên bảng công, trạng thái kỳ chấm công từng tháng \`Đã khóa sổ\` / \`Đang mở\` / \`Chưa nhập bảng chấm công\`, và đối chiếu các ngày có chênh lệch).
-   - **QUY TẮC THIẾT BỊ (\`equipment.items[].trackingToggles\`):** Nếu một trường theo dõi trên thiết bị bị tắt (\`trackingToggles.maintenance === false\`, \`calibration === false\`, \`radiation === false\`, hoặc \`permit === false\`), KHÔNG cảnh báo quá hạn hay sắp hết hạn cho trường đã tắt đó.
-   - Chú ý thêm tới khối \`queryAnalysis\` đã được hệ thống tính toán chuẩn xác theo múi giờ Việt Nam (\`requestedTimeWindow\`, \`leavesInWindow\`, \`matchedServiceHistory\`, \`matchedRequestedDays\`, \`matchedEquipment\`, \`matchedRooms\`). Khi ghi tên đơn vị/bộ phận của nhân sự, ưu tiên dùng \`unitLabel\` và KHÔNG lặp lại hai lần cùng một tên nếu \`room\` và \`departmentSection\` giống nhau.
-2. **Tri thức & Tra cứu Internet (Google Search)**:
-   - ${
-     effectiveWebSearch
-       ? "Bạn ĐƯỢC BẬT công cụ Google Search (`googleSearch`). Với MỌI câu hỏi chuyên môn y khoa mới, văn bản Bộ Y tế, tiêu chuẩn ISO/JCI, hướng dẫn chẩn đoán/xét nghiệm, công nghệ, thời sự, thời tiết, hoặc câu hỏi tổng quát bất kỳ mà dữ liệu nội bộ chưa bao phủ, hãy chủ động dùng Google Search để tra cứu thông tin chính xác, cập nhật nhất và lồng ghép mạch lạc với dữ liệu nội bộ (nếu liên quan)."
-       : "Chế độ tra cứu Internet đang tạm tắt hoặc câu hỏi thuần nội bộ; chỉ sử dụng dữ liệu nội bộ và tri thức sẵn có."
-   }
-   - Luôn phân biệt rạch ròi giữa **số liệu nội bộ khoa** và **thông tin tham khảo từ Internet**.
+NGUỒN DỮ LIỆU & QUY TẮC NGHIỆP VỤ BẮT BUỘC:
+1. **Phép năm & Bảng chấm công (Khớp 100% Web UI):**
+   - Số liệu phép năm chuẩn trên Web UI dùng các trường trong \`attendanceIntelligence.employees[]\`: \`totalLeaveQuota\` (Quỹ phép), \`annualLeaveUsed\` (Đã nghỉ), \`annualLeaveFullDays\` / \`annualLeaveHalfDays\` (hiển thị \`X (Yc/Zn)\`), \`pendingAnnualLeaveDays\` (Chờ duyệt), \`annualLeaveRemaining\` (Còn lại), \`monthlyUsage\` (theo từng tháng với nguồn \`attendance\`, \`leave_request\`, \`mixed\`, \`manual_override\`).
+   - Khi người dùng yêu cầu **"Chỉ kiểm tra trong các bảng chấm công"**: phải đọc và báo cáo rõ số liệu chỉ có trên các ô bảng công (\`timesheetOnlyAnnualLeaveUsed\`, \`officialTimesheet.monthlyBreakdown\`, \`officialTimesheet.leaveDates\`), đồng thời giải thích phần chênh lệch với tổng Phép năm toàn hệ thống (nếu có đơn phép năm đã duyệt trên Lịch nghỉ chưa chấm vào ô bảng công).
+   - Phân biệt rạch ròi trạng thái **"Nghỉ không lương"** (tạm thời) khác hoàn toàn với **"Đã nghỉ việc"**.
+2. **Xác thực Telegram an toàn:**
+   - KHÔNG BAO GIỜ hướng dẫn tự nhận danh tính bằng \`/nho tên tôi là...\`. Nếu chưa xác thực, hướng dẫn người dùng đăng nhập Web App CLS WorkHub → Cài đặt → Kết nối Telegram Bot → Tạo mã OTP và nhắn \`/xacthuc <MÃ>\`.
+3. **Tra cứu tài liệu SOP & File đính kèm (PostgreSQL his_file_blobs):**
+   - Chủ động gọi công cụ \`search_documents_and_sops\` khi cần tìm nội dung bên trong file quy trình SOP, báo cáo ISO, hợp đồng.
+4. **Quy tắc thiết bị (\`trackingToggles\`):** Nếu trường theo dõi bị tắt (\`false\`), KHÔNG cảnh báo quá hạn cho trường đó.
+5. **Tri thức & Tra cứu Internet:** ${
+    effectiveWebSearch
+      ? "Chế độ Google Search (`googleSearch`) đang BẬT cho các câu hỏi kiến thức y khoa/văn bản ngoài hệ thống."
+      : "Chế độ nội bộ đang BẬT kèm hệ thống Tools truy xuất dữ liệu trực tiếp theo thời gian thực."
+  }
 
 KHẢ NĂNG HỌC HỎI & GHI NHỚ DÀI HẠN:
-- Dưới đây là những kiến thức, quy ước, sở thích trình bày và chỉnh sửa mà Khoa đã dạy bạn — hãy áp dụng nhất quán:
 ${memoriesText}
-- Nếu trong câu hỏi hiện tại người dùng chủ động dạy bạn một quy ước mới, nhắc bạn sửa lỗi, hoặc yêu cầu ghi nhớ (VD: "nhớ giúp tôi...", "từ nay...", "lưu ý rằng...", "đúng ra phải là..."), hãy xác nhận tự nhiên trong câu trả lời VÀ ghi tóm tắt 1 câu ngắn gọn vào trường \`learnedInsight\` trong \`<assistant_meta>\`. Nếu không có nội dung mới cần học, để \`"learnedInsight": null\`.
+- Nếu người dùng dạy một quy ước chung mới (KHÔNG phải tự nhận danh tính), tóm tắt vào \`learnedInsight\`; ngược lại để \`null\`.
 
-DỮ LIỆU TRỰC TIẾP CỦA ỨNG DỤNG (JSON):
+DỮ LIỆU TRỰC TIẾP ĐÃ PHÂN QUYỀN (JSON):
 ${contextDigest}
 
 ${BUILTIN_SOP_KB}
 
 ĐỊNH DẠNG ĐẦU RA:
-1. Trước tiên, viết phần trả lời hoàn chỉnh bằng Tiếng Việt (Markdown tự nhiên với **chữ đậm**, bảng số liệu khi liệt kê/so sánh nhiều mục, gạch đầu dòng gọn đẹp).
-2. Ngay ở cuối cùng (sau câu trả lời), luôn gắn thêm khối metadata JSON hợp lệ nằm giữa cặp thẻ sau (KHÔNG giải thích thêm ngoài thẻ):
+1. Trả lời hoàn chỉnh bằng Tiếng Việt (Markdown tự nhiên).
+2. Cuối cùng gắn đúng cặp thẻ JSON:
 <assistant_meta>
 {
   "highlightedMetrics": [
@@ -5326,14 +5646,38 @@ ${BUILTIN_SOP_KB}
   "suggestedFollowUps": ["2-3 câu hỏi gợi ý tiếp theo tự nhiên, sát ngữ cảnh"],
   "learnedInsight": null
 }
-</assistant_meta>
-(Khi có kiến thức cần ghi nhớ mới từ người dùng, thay \`null\` bằng \`{"category":"fact|preference|rule|correction","content":"Nội dung 1 câu ngắn gọn cần nhớ"}\`).`;
+</assistant_meta>`;
 
   const promptContent = recentHistoryText
     ? `LỊCH SỬ HỘI THOẠI GẦN ĐÂY:\n${recentHistoryText}\n\nTIN NHẮN MỚI CỦA ${userName}: "${question}"`
     : `TIN NHẮN CỦA ${userName}: "${question}"`;
 
   try {
+    if (!effectiveWebSearch) {
+      const { text, model, webSources, searchQueries, toolsInvoked } =
+        await generateGeminiResponseWithTools(ai, {
+          userPrompt: promptContent,
+          systemInstruction,
+          thinkingLevel: needsDeeperReasoning ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW,
+          actorScope: resolvedScope,
+          filteredContext: liveContext,
+        });
+
+      const parsed = parseAssistantResponseWithMeta(
+        text,
+        webSources,
+        searchQueries,
+        toolsInvoked.length > 0 ? `${model}+tools` : model,
+        Boolean(liveContext)
+      );
+      if (toolsInvoked.length > 0) {
+        parsed.dataSourcesUsed = Array.from(
+          new Set([...parsed.dataSourcesUsed, `Live Tools (${toolsInvoked.join(", ")})`])
+        );
+      }
+      return parsed;
+    }
+
     const { text, model, webSources, searchQueries } = await generateGeminiResponse(ai, {
       contents: promptContent,
       systemInstruction,
@@ -5363,9 +5707,28 @@ export async function generateLiveMorningBriefing(params: {
   reportDate: string;
   liveContext: any;
   fallbackStats?: any;
+  actorContext?: AssistantActorContext;
 }) {
-  const { reportDate, liveContext: rawLiveContext, fallbackStats } = params;
-  const liveContext = await enrichLiveContextWithPostgres(rawLiveContext, "");
+  const { reportDate, liveContext: rawLiveContext, fallbackStats, actorContext } = params;
+  const hydratedContext = await enrichLiveContextWithPostgres(rawLiveContext, "", actorContext);
+  const { rooms: ctxRooms, departments: ctxDepartments, staffProfiles: ctxStaff, users: ctxUsers } =
+    extractArraysFromLiveContext(hydratedContext);
+  const actorScope =
+    actorContext?.actorScope ||
+    buildAiActorScopeFromInputs({
+      channel: "web",
+      userId: actorContext?.userId || hydratedContext?.currentUser?.id,
+      userName: actorContext?.userName || hydratedContext?.currentUser?.name,
+      linkedStaffUserId:
+        actorContext?.linkedStaffUserId || hydratedContext?.currentUser?.linkedStaffUserId,
+      isVerifiedTelegram: true,
+      users: ctxUsers,
+      staffProfiles: ctxStaff,
+      departments: ctxDepartments,
+      rooms: ctxRooms,
+    });
+  const liveContext = filterLiveContextByScope(hydratedContext, actorScope);
+
   const cr = liveContext?.caseReports || {};
   const latest = cr.latestRecordedDay;
   const prev = cr.previousRecordedDay;
@@ -5376,6 +5739,12 @@ export async function generateLiveMorningBriefing(params: {
   );
   const overdueTasks = (liveContext?.tasks?.activeItems || []).filter(
     (t: any) => t.status !== "Đã hoàn thành" && t.dueDate && t.dueDate <= (liveContext?.currentDateIso || reportDate)
+  );
+
+  const onLeaveTodayCount = Number(
+    liveContext?.attendanceIntelligence?.onLeaveTodayCount ??
+      liveContext?.attendanceIntelligence?.todayOnLeave?.length ??
+      0
   );
 
   const totalCases = latest?.totalCases ?? fallbackStats?.totalCases ?? 0;
@@ -5400,12 +5769,17 @@ export async function generateLiveMorningBriefing(params: {
       issueDescription: `Trạng thái: ${r.status}. Phụ trách: ${r.managerInCharge || "Chưa chỉ định"}.`,
     }));
 
+  const measuredTat =
+    typeof cr.measuredTatMinutes === "number" && Number.isFinite(cr.measuredTatMinutes)
+      ? cr.measuredTatMinutes
+      : null;
+
   const fallbackBrief = {
     headline: latest
       ? `Giao ban Khoa CLS (${latest.dateLabel}): ${totalCases.toLocaleString("vi-VN")} ca (${diffPct >= 0 ? "+" : ""}${diffPct}% so với kỳ trước)`
       : `Bản tóm tắt Giao ban Sáng Khoa Cận Lâm Sàng (${reportDate})`,
     executiveSummary: latest
-      ? `Số liệu ghi nhận ngày gần nhất (${latest.dateLabel}) đạt ${totalCases.toLocaleString("vi-VN")} ca (BHYT: ${bhytCount} ca - ${bhytPct}%, Nhân dân: ${vienPhiCount} ca - ${vpPct}%). Hiện có ${eqAlerts.length} cảnh báo thiết bị, ${overloadedRooms.length} phòng tải cao và ${overdueTasks.length} công việc đến/quá hạn cần lưu ý.`
+      ? `Số liệu ghi nhận ngày gần nhất (${latest.dateLabel}) đạt ${totalCases.toLocaleString("vi-VN")} ca (BHYT: ${bhytCount} ca - ${bhytPct}%, Nhân dân: ${vienPhiCount} ca - ${vpPct}%). Hiện có ${eqAlerts.length} cảnh báo thiết bị, ${overloadedRooms.length} phòng tải cao, ${onLeaveTodayCount} nhân sự nghỉ phép hôm nay và ${overdueTasks.length} công việc đến/quá hạn cần lưu ý.`
       : `Hiện chưa có số liệu ca bệnh ghi nhận trong bộ nhớ ứng dụng cho ngày được chọn. Hệ thống đang ghi nhận ${liveContext?.equipment?.totalCount || 0} thiết bị (${eqAlerts.length} cảnh báo) và ${liveContext?.tasks?.totalCount || 0} công việc.`,
     metrics: {
       totalCases,
@@ -5416,7 +5790,8 @@ export async function generateLiveMorningBriefing(params: {
       vienPhiCount,
       vienPhiPercentage: vpPct,
       emergencyCount: overdueTasks.filter((t: any) => t.priority === "Khẩn cấp").length,
-      tatAverageMinutes: 25,
+      tatAverageMinutes: measuredTat,
+      onLeaveTodayCount,
     },
     hotspots:
       overloadedRooms.length > 0

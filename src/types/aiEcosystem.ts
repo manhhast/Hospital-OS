@@ -7,7 +7,8 @@ export interface KeyMetricsSummary {
   vienPhiCount: number;
   vienPhiPercentage: number;
   emergencyCount: number;
-  tatAverageMinutes: number;
+  tatAverageMinutes: number | null;
+  onLeaveTodayCount?: number;
 }
 
 export interface OperationalHotspot {
@@ -86,11 +87,21 @@ export interface WorkloadForecastResponse {
   peakDay: string;
   dailyForecasts: DayForecast[];
   hourlyRostering: HourlyRosterSlot[];
+  hourlyRosteringByDay?: Record<string, HourlyRosterSlot[]>;
   departmentBreakdown: {
     cdha: number;
     xetNghiem: number;
     thamDoChucNang: number;
   };
+  departmentSharePercentages?: {
+    xetNghiem: number;
+    cdha: number;
+    thamDoChucNang: number;
+  };
+  weekendRangeText?: string;
+  weekOverWeekDeltaPct?: number | null;
+  expectedTATMinutes?: number | null;
+  tatComparisonNote?: string;
   tatOptimizationInsights: string[];
 }
 
@@ -235,3 +246,34 @@ export interface TelegramExclusivityReport {
   leaseHeldByThisInstance: boolean;
 }
 
+export interface TelegramPairingCodeResponse {
+  code: string;
+  createdAt: string;
+  expiresAt: string;
+  expiresInSeconds?: number;
+  botUsername?: string;
+  userId?: string;
+  userName?: string;
+}
+
+export interface TelegramPairingRecord {
+  senderId: string;
+  fullName: string;
+  matchedName?: string;
+  userId?: string;
+  linkedStaffUserId?: string;
+  department?: string;
+  role?: string;
+  telegramUsername?: string;
+  updatedAt: string;
+  verified?: boolean;
+  pairedVia?: 'otp_pairing' | 'admin_config';
+}
+
+export interface TelegramPairingStatusResponse {
+  userId: string;
+  userName: string;
+  isAdmin: boolean;
+  activeCode: TelegramPairingCodeResponse | null;
+  pairings: TelegramPairingRecord[];
+}

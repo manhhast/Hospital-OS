@@ -25,6 +25,12 @@ export const PredictiveForecastingTab: React.FC<PredictiveForecastingTabProps> =
     try {
       const data = await aiService.getWorkloadForecast();
       setForecastData(data);
+      if (data?.dailyForecasts?.length) {
+        const matched = data.dailyForecasts.find((d) => d.dayOfWeek === selectedDay);
+        if (!matched) {
+          setSelectedDay(data.peakDay || data.dailyForecasts[0].dayOfWeek);
+        }
+      }
       if (onShowToast) {
         onShowToast('Dự Báo AI Cập Nhật', 'Đã tính toán xong chuỗi thời gian tải lượng 7 ngày tới', 'info');
       }
@@ -82,92 +88,122 @@ export const PredictiveForecastingTab: React.FC<PredictiveForecastingTabProps> =
       ) : forecastData ? (
         <div className="space-y-4">
           {/* Key Forecast Summary Row */}
-          <div className="grid grid-cols-1 sm:grid-cols-4 gap-3.5">
-            <div className="bg-white dark:bg-slate-900 p-4 rounded-xl border border-[#DFE7F0] dark:border-slate-800 shadow-xs">
-              <div className="text-[11px] font-bold text-[#718096] uppercase tracking-wider">Tổng dự báo 7 ngày</div>
-              <div className="text-2xl font-black text-[#1976D2] dark:text-blue-400 mt-1">
-                {forecastData.totalPredictedWeek.toLocaleString()}{' '}
-                <span className="text-xs font-medium text-[#718096]">ca</span>
-              </div>
-              <div className="text-[11px] text-emerald-600 dark:text-emerald-400 font-semibold mt-1 flex items-center gap-1">
-                <ArrowUpRight className="w-3.5 h-3.5" />
-                +6.2% so với tuần trước
-              </div>
-            </div>
+          {(() => {
+            const peakForecast =
+              forecastData.dailyForecasts?.find((d) => d.dayOfWeek === forecastData.peakDay) ||
+              forecastData.dailyForecasts?.[0];
+            const breakdown = forecastData.departmentBreakdown || {
+              xetNghiem: forecastData.dailyForecasts?.reduce((sum, d) => sum + (d.xetNghiemPredicted || 0), 0) || 0,
+              cdha: forecastData.dailyForecasts?.reduce((sum, d) => sum + (d.cdhaPredicted || 0), 0) || 0,
+              thamDoChucNang: forecastData.dailyForecasts?.reduce((sum, d) => sum + (d.thamDoCnPredicted || 0), 0) || 0
+            };
+            const totalBreakdown = (breakdown.xetNghiem || 0) + (breakdown.cdha || 0) + (breakdown.thamDoChucNang || 0);
+            const pctXn =
+              forecastData.departmentSharePercentages?.xetNghiem ??
+              (totalBreakdown > 0 ? Math.round(((breakdown.xetNghiem || 0) / totalBreakdown) * 100) : 0);
+            const pctCdha =
+              forecastData.departmentSharePercentages?.cdha ??
+              (totalBreakdown > 0 ? Math.round(((breakdown.cdha || 0) / totalBreakdown) * 100) : 0);
+            const pctTdcn =
+              forecastData.departmentSharePercentages?.thamDoChucNang ??
+              (totalBreakdown > 0 ? Math.max(0, 100 - pctXn - pctCdha) : 0);
+            const deltaPct = forecastData.weekOverWeekDeltaPct;
 
-            <div className="bg-white dark:bg-slate-900 p-4 rounded-xl border border-[#DFE7F0] dark:border-slate-800 shadow-xs">
-              <div className="text-[11px] font-bold text-[#718096] uppercase tracking-wider">Ngày cao điểm nhất</div>
-              <div className="text-2xl font-black text-rose-600 dark:text-rose-400 mt-1">
-                {forecastData.peakDay}
-              </div>
-              <div className="text-[11px] text-[#718096] font-medium mt-1">
-                Tái khám BHYT & Đoàn KSK định kỳ
-              </div>
-            </div>
+            return (
+              <>
+                <div className="grid grid-cols-1 sm:grid-cols-4 gap-3.5">
+                  <div className="bg-white dark:bg-slate-900 p-4 rounded-xl border border-[#DFE7F0] dark:border-slate-800 shadow-xs">
+                    <div className="text-[11px] font-bold text-[#718096] uppercase tracking-wider">Tổng dự báo 7 ngày</div>
+                    <div className="text-2xl font-black text-[#1976D2] dark:text-blue-400 mt-1">
+                      {forecastData.totalPredictedWeek.toLocaleString()}{' '}
+                      <span className="text-xs font-medium text-[#718096]">ca</span>
+                    </div>
+                    <div
+                      className={`text-[11px] font-semibold mt-1 flex items-center gap-1 ${
+                        typeof deltaPct === 'number'
+                          ? deltaPct >= 0
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : 'text-amber-600 dark:text-amber-400'
+                          : 'text-[#718096] dark:text-slate-400'
+                      }`}
+                    >
+                      <ArrowUpRight className="w-3.5 h-3.5 shrink-0" />
+                      {typeof deltaPct === 'number'
+                        ? `${deltaPct >= 0 ? '+' : ''}${deltaPct}% so với tuần trước`
+                        : 'Ước tính từ dữ liệu lịch sử khoa'}
+                    </div>
+                  </div>
 
-            <div className="bg-white dark:bg-slate-900 p-4 rounded-xl border border-[#DFE7F0] dark:border-slate-800 shadow-xs">
-              <div className="text-[11px] font-bold text-[#718096] uppercase tracking-wider">Thời gian trả KQ dự kiến (TAT)</div>
-              <div className="text-2xl font-black text-emerald-600 dark:text-emerald-400 mt-1">
-                28 <span className="text-xs font-medium text-[#718096]">phút</span>
-              </div>
-              <div className="text-[11px] text-emerald-600 font-semibold mt-1 flex items-center gap-1">
-                <Zap className="w-3.5 h-3.5" />
-                Giảm 37% so với mức 45 phút chuẩn
-              </div>
-            </div>
+                  <div className="bg-white dark:bg-slate-900 p-4 rounded-xl border border-[#DFE7F0] dark:border-slate-800 shadow-xs">
+                    <div className="text-[11px] font-bold text-[#718096] uppercase tracking-wider">Ngày cao điểm nhất</div>
+                    <div className="text-2xl font-black text-rose-600 dark:text-rose-400 mt-1">
+                      {forecastData.peakDay}
+                    </div>
+                    <div className="text-[11px] text-[#718096] font-medium mt-1 truncate" title={peakForecast?.weatherOrEventContext || ''}>
+                      {peakForecast?.weatherOrEventContext || 'Đỉnh tải ngoại trú & cận lâm sàng'}
+                    </div>
+                  </div>
 
-            <div className="bg-white dark:bg-slate-900 p-4 rounded-xl border border-[#DFE7F0] dark:border-slate-800 shadow-xs">
-              <div className="text-[11px] font-bold text-[#718096] uppercase tracking-wider">Cơ cấu dự báo chuyên khoa</div>
-              <div className="text-xs font-bold text-[#263445] dark:text-slate-200 mt-2 space-y-1">
-                {(() => {
-                  const breakdown = forecastData.departmentBreakdown || {
-                    xetNghiem: forecastData.dailyForecasts?.reduce((sum, d) => sum + (d.xetNghiemPredicted || 0), 0) || 4680,
-                    cdha: forecastData.dailyForecasts?.reduce((sum, d) => sum + (d.cdhaPredicted || 0), 0) || 3450,
-                    thamDoChucNang: forecastData.dailyForecasts?.reduce((sum, d) => sum + (d.thamDoCnPredicted || 0), 0) || 810
-                  };
-                  return (
-                    <>
+                  <div className="bg-white dark:bg-slate-900 p-4 rounded-xl border border-[#DFE7F0] dark:border-slate-800 shadow-xs">
+                    <div className="text-[11px] font-bold text-[#718096] uppercase tracking-wider">Thời gian trả KQ dự kiến (TAT)</div>
+                    <div className="text-2xl font-black text-emerald-600 dark:text-emerald-400 mt-1">
+                      {typeof forecastData.expectedTATMinutes === 'number' ? (
+                        <>
+                          {forecastData.expectedTATMinutes} <span className="text-xs font-medium text-[#718096]">phút</span>
+                        </>
+                      ) : (
+                        <span className="text-base font-bold text-[#718096] dark:text-slate-300">Chưa đo LIS</span>
+                      )}
+                    </div>
+                    <div className="text-[11px] text-emerald-600 dark:text-emerald-400 font-semibold mt-1 flex items-center gap-1">
+                      <Zap className="w-3.5 h-3.5 shrink-0" />
+                      <span className="truncate">{forecastData.tatComparisonNote || 'Định mức chuẩn 45 phút'}</span>
+                    </div>
+                  </div>
+
+                  <div className="bg-white dark:bg-slate-900 p-4 rounded-xl border border-[#DFE7F0] dark:border-slate-800 shadow-xs">
+                    <div className="text-[11px] font-bold text-[#718096] uppercase tracking-wider">Cơ cấu dự báo chuyên khoa</div>
+                    <div className="text-xs font-bold text-[#263445] dark:text-slate-200 mt-2 space-y-1">
                       <div className="flex justify-between">
                         <span>Xét nghiệm:</span>
-                        <span className="text-[#1976D2] font-black">{(breakdown.xetNghiem || 0).toLocaleString()} ca (52%)</span>
+                        <span className="text-[#1976D2] font-black">{(breakdown.xetNghiem || 0).toLocaleString()} ca ({pctXn}%)</span>
                       </div>
                       <div className="flex justify-between">
                         <span>Chẩn đoán H.Ảnh:</span>
-                        <span className="text-[#155A9C] font-black">{(breakdown.cdha || 0).toLocaleString()} ca (39%)</span>
+                        <span className="text-[#155A9C] font-black">{(breakdown.cdha || 0).toLocaleString()} ca ({pctCdha}%)</span>
                       </div>
                       <div className="flex justify-between">
-                        <span>Thăm dò CN & Nội soi:</span>
-                        <span className="text-emerald-600 font-black">{(breakdown.thamDoChucNang || 0).toLocaleString()} ca (9%)</span>
+                        <span>Thăm dò CN &amp; Nội soi:</span>
+                        <span className="text-emerald-600 font-black">{(breakdown.thamDoChucNang || 0).toLocaleString()} ca ({pctTdcn}%)</span>
                       </div>
-                    </>
-                  );
-                })()}
-              </div>
-            </div>
-          </div>
+                    </div>
+                  </div>
+                </div>
 
-          {/* Time Series Recharts Chart */}
-          <div className="bg-white dark:bg-slate-900 p-5 rounded-xl border border-[#DFE7F0] dark:border-slate-800 shadow-xs space-y-4">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-              <div>
-                <h3 className="text-sm font-bold text-slate-800 dark:text-slate-100 flex items-center gap-2">
-                  <BarChart2 className="w-4 h-4 text-blue-500" />
-                  Đồ Thị Dự Báo Tải Lượng 7 Ngày Tới (Có Dải Tin Cậy 95%)
-                </h3>
-                <p className="text-xs text-slate-500">
-                  Đường màu xanh đậm biểu diễn dự báo trung tâm, dải mờ là dung sai dao động ngẫu nhiên
-                </p>
-              </div>
+                {/* Time Series Recharts Chart */}
+                <div className="bg-white dark:bg-slate-900 p-5 rounded-xl border border-[#DFE7F0] dark:border-slate-800 shadow-xs space-y-4">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-bold text-slate-800 dark:text-slate-100 flex items-center gap-2">
+                        <BarChart2 className="w-4 h-4 text-blue-500" />
+                        Đồ Thị Dự Báo Tải Lượng 7 Ngày Tới (Có Dải Tin Cậy 95%)
+                      </h3>
+                      <p className="text-xs text-slate-500">
+                        Đường màu xanh đậm biểu diễn dự báo trung tâm, dải mờ là dung sai dao động ngẫu nhiên
+                      </p>
+                    </div>
 
-              <div className="flex items-center gap-2">
-                <span className="text-[11px] font-bold px-2 py-1 bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 rounded-lg border border-rose-200 dark:border-rose-800">
-                  🔥 Đỉnh Thứ Hai: ~1.680 ca
-                </span>
-                <span className="text-[11px] font-bold px-2 py-1 bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 rounded-lg">
-                  Cuối tuần: 800 - 880 ca
-                </span>
-              </div>
-            </div>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-[11px] font-bold px-2 py-1 bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 rounded-lg border border-rose-200 dark:border-rose-800">
+                        Đỉnh {forecastData.peakDay}: ~{(peakForecast?.predictedTotal || 0).toLocaleString()} ca
+                      </span>
+                      {forecastData.weekendRangeText && (
+                        <span className="text-[11px] font-bold px-2 py-1 bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 rounded-lg">
+                          Cuối tuần: {forecastData.weekendRangeText}
+                        </span>
+                      )}
+                    </div>
+                  </div>
 
             <div className="h-72 w-full">
               <ResponsiveContainer width="100%" height="100%">
@@ -187,7 +223,7 @@ export const PredictiveForecastingTab: React.FC<PredictiveForecastingTabProps> =
                   <YAxis 
                     tick={{ fontSize: 12, fill: '#64748b' }} 
                     axisLine={{ stroke: '#cbd5e1' }}
-                    domain={[600, 1900]}
+                    domain={['auto', 'auto']}
                   />
                   <Tooltip 
                     contentStyle={{ 
@@ -246,6 +282,9 @@ export const PredictiveForecastingTab: React.FC<PredictiveForecastingTabProps> =
               </ResponsiveContainer>
             </div>
           </div>
+              </>
+            );
+          })()}
 
           {/* Section: Hourly Peak Rostering AI Grid */}
           <div className="bg-white dark:bg-slate-900 p-5 rounded-xl border border-[#DFE7F0] dark:border-slate-800 shadow-xs space-y-4">
@@ -269,19 +308,19 @@ export const PredictiveForecastingTab: React.FC<PredictiveForecastingTabProps> =
                   onChange={(e) => setSelectedDay(e.target.value)}
                   className="px-3 py-1.5 text-xs font-bold bg-[#F4F7FB] dark:bg-slate-800 text-[#263445] dark:text-slate-100 rounded-lg border border-[#DFE7F0] dark:border-slate-700 outline-none"
                 >
-                  <option value="Thứ Hai">Thứ Hai (Cao điểm nhất - 1.680 ca)</option>
-                  <option value="Thứ Ba">Thứ Ba (1.450 ca)</option>
-                  <option value="Thứ Tư">Thứ Tư (1.390 ca)</option>
-                  <option value="Thứ Năm">Thứ Năm (1.420 ca)</option>
-                  <option value="Thứ Sáu">Thứ Sáu (1.320 ca)</option>
-                  <option value="Thứ Bảy">Thứ Bảy (880 ca)</option>
-                  <option value="Chủ Nhật">Chủ Nhật (800 ca)</option>
+                  {(forecastData.dailyForecasts || []).map((d) => (
+                    <option key={d.date || d.dayOfWeek} value={d.dayOfWeek}>
+                      {d.dayOfWeek}
+                      {d.dayOfWeek === forecastData.peakDay ? ' (Cao điểm nhất - ' : ' ('}
+                      {d.predictedTotal.toLocaleString()} ca)
+                    </option>
+                  ))}
                 </select>
               </div>
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3.5 pt-2">
-              {forecastData.hourlyRostering.map((slot, idx) => (
+              {(forecastData.hourlyRosteringByDay?.[selectedDay] || forecastData.hourlyRostering).map((slot, idx) => (
                 <div 
                   key={idx} 
                   className={`p-4 rounded-xl border transition-all relative overflow-hidden ${

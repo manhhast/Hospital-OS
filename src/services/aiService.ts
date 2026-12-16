@@ -5,7 +5,9 @@ import {
   PredictiveMaintenanceSummary,
   SmartAssistantMessage,
   TelegramBotStatus,
-  TelegramExclusivityReport
+  TelegramExclusivityReport,
+  TelegramPairingCodeResponse,
+  TelegramPairingStatusResponse
 } from '../types/aiEcosystem';
 import type {
   AIDetailedMeetingMinutesReport,
@@ -310,6 +312,45 @@ export const aiService = {
 
   async syncContextNow(): Promise<boolean> {
     return syncLiveContextToServer(true);
+  },
+
+  async createTelegramPairingCode(): Promise<TelegramPairingCodeResponse> {
+    await syncLiveContextToServer(true).catch(() => false);
+    const res = await fetch('/api/telegram/pairing-code', {
+      method: 'POST',
+      headers: postgresSyncService.getAuthHeaders({ 'Content-Type': 'application/json' }),
+      credentials: 'include',
+      body: JSON.stringify({})
+    });
+    const json = await res.json();
+    if (!res.ok || !json?.success || !json?.data) {
+      throw new Error(json?.error || 'Không thể tạo mã xác thực OTP Telegram');
+    }
+    return json.data as TelegramPairingCodeResponse;
+  },
+
+  async getTelegramPairingStatus(): Promise<TelegramPairingStatusResponse> {
+    const res = await fetch('/api/telegram/pairing-status', {
+      headers: postgresSyncService.getAuthHeaders(),
+      credentials: 'include'
+    });
+    const json = await res.json();
+    if (!res.ok || !json?.success || !json?.data) {
+      throw new Error(json?.error || 'Không thể tải trạng thái xác thực Telegram cá nhân');
+    }
+    return json.data as TelegramPairingStatusResponse;
+  },
+
+  async revokeTelegramPairing(senderId: string): Promise<void> {
+    const res = await fetch(`/api/telegram/pairing/${encodeURIComponent(senderId)}`, {
+      method: 'DELETE',
+      headers: postgresSyncService.getAuthHeaders(),
+      credentials: 'include'
+    });
+    const json = await res.json();
+    if (!res.ok || !json?.success) {
+      throw new Error(json?.error || 'Không thể hủy liên kết Telegram');
+    }
   },
 
   /**

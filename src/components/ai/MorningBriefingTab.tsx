@@ -60,7 +60,7 @@ ${briefing.executiveSummary}
 - Tổng số ca: ${briefing.metrics.totalCases.toLocaleString()} ca (${briefing.metrics.diffPercentage > 0 ? '+' : ''}${briefing.metrics.diffPercentage}% so với TB 30 ngày)
 - Tỷ lệ BHYT: ${briefing.metrics.bhytPercentage}% (${briefing.metrics.bhytCount} ca) | Viện phí: ${briefing.metrics.vienPhiPercentage}% (${briefing.metrics.vienPhiCount} ca)
 - Ca khẩn cấp / Cấp cứu: ${briefing.metrics.emergencyCount} ca
-- TAT trung bình: ${briefing.metrics.tatAverageMinutes} phút
+- TAT trung bình: ${briefing.metrics.tatAverageMinutes !== null ? `${briefing.metrics.tatAverageMinutes} phút` : 'Chưa đo LIS'}
 
 🔥 ĐIỂM NÓNG & SỰ CỐ:
 ${briefing.hotspots.map(h => `• ${h.area}: ${h.caseCount} ca (${h.utilizationRate}% công suất) - ${h.issueDescription}`).join('\n')}
@@ -228,8 +228,17 @@ ${briefing.actionChecklist.map((c, i) => `${i + 1}. ${c}`).join('\n')}`;
                   <div className="text-[11px] text-slate-300 font-medium">Tổng số ca hôm qua</div>
                   <div className="text-xl font-black text-white mt-0.5">
                     {briefing.metrics.totalCases.toLocaleString()}{' '}
-                    <span className="text-xs font-bold text-emerald-300">
-                      +{briefing.metrics.diffPercentage}%
+                    <span
+                      className={`text-xs font-bold ${
+                        briefing.metrics.diffPercentage > 0
+                          ? 'text-emerald-300'
+                          : briefing.metrics.diffPercentage < 0
+                          ? 'text-amber-300'
+                          : 'text-slate-300'
+                      }`}
+                    >
+                      {briefing.metrics.diffPercentage > 0 ? '+' : ''}
+                      {briefing.metrics.diffPercentage}%
                     </span>
                   </div>
                   <div className="text-[10px] text-slate-400 mt-0.5">So với TB 30 ngày ({briefing.metrics.averageCases})</div>
@@ -244,19 +253,32 @@ ${briefing.actionChecklist.map((c, i) => `${i + 1}. ${c}`).join('\n')}`;
                 </div>
 
                 <div className="bg-white/10 backdrop-blur-md p-3 rounded-2xl border border-white/10">
-                  <div className="text-[11px] text-slate-300 font-medium">Ca Cấp cứu / Khẩn</div>
+                  <div className="text-[11px] text-slate-300 font-medium">
+                    {typeof briefing.metrics.onLeaveTodayCount === 'number' ? 'Ca Khẩn / Nghỉ phép hôm nay' : 'Ca Cấp cứu / Khẩn'}
+                  </div>
                   <div className="text-xl font-black text-rose-300 mt-0.5">
                     {briefing.metrics.emergencyCount} <span className="text-xs text-slate-300">ca</span>
+                    {typeof briefing.metrics.onLeaveTodayCount === 'number' && (
+                      <span className="text-xs text-amber-300 ml-1.5">· {briefing.metrics.onLeaveTodayCount} nghỉ</span>
+                    )}
                   </div>
-                  <div className="text-[10px] text-slate-400 mt-0.5">100% trả đúng hạn STAT</div>
+                  <div className="text-[10px] text-slate-400 mt-0.5">Theo dõi ưu tiên STAT &amp; nhân lực</div>
                 </div>
 
                 <div className="bg-white/10 backdrop-blur-md p-3 rounded-2xl border border-white/10">
                   <div className="text-[11px] text-slate-300 font-medium">TAT Trung Bình Toàn Khoa</div>
                   <div className="text-xl font-black text-amber-300 mt-0.5">
-                    {briefing.metrics.tatAverageMinutes} <span className="text-xs text-slate-300">phút</span>
+                    {briefing.metrics.tatAverageMinutes !== null ? (
+                      <>
+                        {briefing.metrics.tatAverageMinutes} <span className="text-xs text-slate-300">phút</span>
+                      </>
+                    ) : (
+                      <span className="text-sm font-bold text-slate-200">Chưa đo LIS</span>
+                    )}
                   </div>
-                  <div className="text-[10px] text-slate-400 mt-0.5">Đạt chuẩn ISO 15189</div>
+                  <div className="text-[10px] text-slate-400 mt-0.5">
+                    {briefing.metrics.tatAverageMinutes !== null ? 'Đo trực tiếp từ LIS/PACS' : 'Chưa kết nối đo TAT tự động'}
+                  </div>
                 </div>
               </div>
             </div>

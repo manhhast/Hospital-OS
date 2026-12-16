@@ -140,6 +140,17 @@ export const isResignedOrEndedStaff = (
   );
 };
 
+/**
+ * Returns true strictly when status represents temporary unpaid leave
+ * ("Nghỉ không lương" / "Tạm nghỉ không hưởng lương"), NOT contract termination.
+ */
+export const isTemporaryUnpaidLeaveStatus = (rawStatus?: string | null): boolean => {
+  if (!rawStatus) return false;
+  if (rawStatus === 'Nghỉ không lương') return true;
+  const normalized = normalizeText(String(rawStatus));
+  return normalized.includes('khong luong') || normalized.includes('khong huong luong');
+};
+
 export const isActiveEmployedStaff = (staff?: StaffProfile | null): boolean =>
   Boolean(staff) && !isResignedOrEndedStaff(staff);
 

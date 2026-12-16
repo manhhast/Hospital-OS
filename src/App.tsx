@@ -42,17 +42,26 @@ import { REPORT_ARCHIVE_UPDATED_EVENT } from './services/reportArchiveService';
 import { resolveEffectiveUserAccess } from './utils/rbac';
 import { isUserAccountBlockedOrResigned } from './utils/staffStatus';
 import {
+  AUTO_LOCK_IDLE_STORAGE_KEY,
   clearLocalUnlockGuard,
   clearPendingActiveModule,
   clearPersistedScreenLock,
   clearTabSessionUnlocked,
+  computeRemainingIdleMs,
   formatLockTimeLabel,
   markTabSessionUnlocked,
+  normalizeAutoLockIdleSetting,
   readPendingActiveModule,
   readPersistedScreenLock,
+  readSharedLastActivityAtMs,
   registerUnlockedTabResponder,
+  resolveEffectiveAutoLockIdleSetting,
   savePendingActiveModule,
   subscribeAuthSyncEvents,
+  writeLocalAutoLockIdleSetting,
+  writeSharedLastActivityAtMs,
+  type AutoLockIdleMinutes,
+  type AutoLockIdleSetting,
   type PersistedScreenLockRecord
 } from './utils/screenLockSync';
 import {
@@ -186,6 +195,12 @@ export default function App() {
   const [lockoutUntilMs, setLockoutUntilMs] = useState<number>(
     () => initialLockSnapshot.record?.lockoutUntilMs || 0
   );
+  const [autoLockIdleSetting, setAutoLockIdleSetting] = useState<AutoLockIdleSetting>(() =>
+    resolveEffectiveAutoLockIdleSetting(
+      postgresSyncService.getPreference('auto_lock_idle'),
+      (initialLockSnapshot.lockedUser || storageService.getCurrentUser()).id
+    )
+  );
 
   // Global Toast Messages
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
@@ -229,6 +244,7 @@ export default function App() {
   const activeModuleRef = useRef<string>(activeModule);
   const currentUserRef = useRef<User>(currentUser);
   const wasPgLockedRef = useRef<boolean>(initialLockSnapshot.locked);
+  const lastActivityAtMsRef = useRef<number>(Date.now());
 
   useEffect(() => {
     isScreenLockedRef.current = isScreenLocked;
@@ -312,6 +328,16 @@ export default function App() {
       const prefTheme = postgresSyncService.getPreference<'light' | 'dark' | 'system'>('theme_mode');
       if (prefTheme === 'light' || prefTheme === 'dark' || prefTheme === 'system') {
         setThemeMode(prefTheme);
+      }
+      const prefAutoLock = postgresSyncService.getPreference('auto_lock_idle');
+      if (prefAutoLock !== undefined) {
+        const resolved = resolveEffectiveAutoLockIdleSetting(prefAutoLock, currentUserRef.current.id);
+        setAutoLockIdleSetting(resolved);
+        writeLocalAutoLockIdleSetting(resolved, currentUserRef.current.id);
+      } else {
+        setAutoLockIdleSetting(
+          resolveEffectiveAutoLockIdleSetting(undefined, currentUserRef.current.id)
+        );
       }
     };
     const unsubPg = postgresSyncService.subscribe(() => {
@@ -454,10 +480,21 @@ export default function App() {
     const handleOffline = () => {
       setIsBrowserOnline(false);
     };
+    const handleStorageAutoLockSync = (e: StorageEvent) => {
+      if (e.key === AUTO_LOCK_IDLE_STORAGE_KEY) {
+        setAutoLockIdleSetting(
+          resolveEffectiveAutoLockIdleSetting(
+            postgresSyncService.getPreference('auto_lock_idle'),
+            currentUserRef.current.id
+          )
+        );
+      }
+    };
     window.addEventListener(REPORT_ARCHIVE_UPDATED_EVENT, handleReportArchiveUpdated);
     window.addEventListener(PREFERENCES_UPDATED_EVENT, handlePrefsUpdated);
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
+    window.addEventListener('storage', handleStorageAutoLockSync);
     return () => {
       unsubscribe();
       unsubPg();
@@ -467,6 +504,7 @@ export default function App() {
       window.removeEventListener(PREFERENCES_UPDATED_EVENT, handlePrefsUpdated);
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
+      window.removeEventListener('storage', handleStorageAutoLockSync);
       postgresSyncService.destroy();
     };
   }, []);
@@ -651,10 +689,47 @@ export default function App() {
     }
   }, [activeModule, currentUser]);
 
-  const handleQuickLock = () => {
-    if (!isAuthenticated || isScreenLocked) return;
+  const handleChangeAutoLockIdleSetting = (nextSetting: AutoLockIdleSetting) => {
+    const normalized = normalizeAutoLockIdleSetting(nextSetting);
+    const now = Date.now();
+    lastActivityAtMsRef.current = now;
+    writeSharedLastActivityAtMs(now);
+    setAutoLockIdleSetting(normalized);
+    writeLocalAutoLockIdleSetting(normalized, currentUser.id);
+    if (postgresSyncService.isActiveBackend()) {
+      void postgresSyncService.savePreference('auto_lock_idle', normalized);
+    }
+    window.dispatchEvent(
+      new CustomEvent(PREFERENCES_UPDATED_EVENT, { detail: { autoLockIdle: normalized } })
+    );
+    if (normalized.enabled) {
+      showToast(
+        'Đã bật tự động khóa',
+        `Hệ thống sẽ tự động khóa màn hình sau ${normalized.minutes} phút không sử dụng.`,
+        'success'
+      );
+    } else {
+      showToast('Đã tắt tự động khóa', 'Tính năng tự động khóa màn hình khi không sử dụng đã được tắt.', 'info');
+    }
+  };
+
+  useEffect(() => {
+    setAutoLockIdleSetting(
+      resolveEffectiveAutoLockIdleSetting(
+        postgresSyncService.getPreference('auto_lock_idle'),
+        currentUser.id
+      )
+    );
+  }, [currentUser.id]);
+
+  const handleQuickLock = (
+    reason: 'manual' | 'idle_timeout' = 'manual',
+    idleMinutes?: AutoLockIdleMinutes
+  ) => {
+    if (!isAuthenticated || isScreenLockedRef.current) return;
+    const activeUser = currentUserRef.current;
     clearTabSessionUnlocked();
-    savePendingActiveModule(currentUser.id, activeModule);
+    savePendingActiveModule(activeUser.id, activeModuleRef.current);
     const nowLabel = formatLockTimeLabel();
     setLockedAtLabel(nowLabel);
     setLockoutUntilMs(0);
@@ -662,9 +737,81 @@ export default function App() {
     setIsGlobalSearchOpen(false);
     setIsMobileSidebarOpen(false);
     setIsScreenLocked(true);
-    void postgresSyncService.lockScreen(currentUser);
-    showToast('Đã khóa nhanh màn hình', 'Nhập mật khẩu của bạn để mở khóa lại.', 'info');
+    void postgresSyncService.lockScreen(activeUser);
+    if (reason === 'idle_timeout') {
+      showToast(
+        'Tự động khóa màn hình',
+        `Đã tự động khóa do không sử dụng sau ${idleMinutes || autoLockIdleSetting.minutes} phút.`,
+        'warning'
+      );
+    } else {
+      showToast('Đã khóa nhanh màn hình', 'Nhập mật khẩu của bạn để mở khóa lại.', 'info');
+    }
   };
+
+  // Idle auto-lock monitor (supports 5 or 10 minutes inactivity, including sleep/background wakeups)
+  useEffect(() => {
+    if (!isAuthenticated || isScreenLocked || !autoLockIdleSetting.enabled) return;
+
+    const nowInit = Date.now();
+    lastActivityAtMsRef.current = nowInit;
+    writeSharedLastActivityAtMs(nowInit);
+    let lastSharedWriteAtMs = nowInit;
+
+    const recordActivity = () => {
+      if (isScreenLockedRef.current) return;
+      const now = Date.now();
+      if (now - lastActivityAtMsRef.current >= 1000) {
+        lastActivityAtMsRef.current = now;
+      }
+      if (now - lastSharedWriteAtMs >= 15000) {
+        lastSharedWriteAtMs = now;
+        writeSharedLastActivityAtMs(now);
+      }
+    };
+
+    const checkIdle = () => {
+      if (isScreenLockedRef.current) return;
+      const now = Date.now();
+      const sharedLast = readSharedLastActivityAtMs();
+      const effectiveLast = Math.max(lastActivityAtMsRef.current, sharedLast);
+      if (effectiveLast > lastActivityAtMsRef.current) {
+        lastActivityAtMsRef.current = effectiveLast;
+      }
+      if (computeRemainingIdleMs(effectiveLast, autoLockIdleSetting, now) <= 0) {
+        handleQuickLock('idle_timeout', autoLockIdleSetting.minutes);
+      }
+    };
+
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === 'visible') {
+        checkIdle();
+      }
+    };
+
+    const events: Array<keyof WindowEventMap> = [
+      'mousemove',
+      'mousedown',
+      'keydown',
+      'touchstart',
+      'scroll',
+      'wheel',
+      'click',
+      'input'
+    ];
+    events.forEach((evtName) => window.addEventListener(evtName, recordActivity, { passive: true }));
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+    window.addEventListener('focus', handleVisibilityOrFocus);
+
+    const intervalId = window.setInterval(checkIdle, 5000);
+
+    return () => {
+      window.clearInterval(intervalId);
+      events.forEach((evtName) => window.removeEventListener(evtName, recordActivity));
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+    };
+  }, [isAuthenticated, isScreenLocked, autoLockIdleSetting.enabled, autoLockIdleSetting.minutes]);
 
   // Global Keyboard Shortcuts: Ctrl+K (Search), Alt+L or Ctrl/Cmd+Shift+L (Quick Lock)
   useEffect(() => {
@@ -781,6 +928,9 @@ export default function App() {
             handleThemeModeChange(isDarkMode ? 'light' : 'dark');
           }}
           onUnlockSuccess={(user) => {
+            const now = Date.now();
+            lastActivityAtMsRef.current = now;
+            writeSharedLastActivityAtMs(now);
             setCurrentUser(user);
             setIsAuthenticated(true);
             setIsScreenLocked(false);
@@ -816,6 +966,9 @@ export default function App() {
       <div className={isDarkMode ? 'dark' : ''}>
         <LoginScreen
           onLoginSuccess={(user) => {
+            const now = Date.now();
+            lastActivityAtMsRef.current = now;
+            writeSharedLastActivityAtMs(now);
             setCurrentUser(user);
             setIsAuthenticated(true);
             setIsScreenLocked(false);
@@ -876,7 +1029,9 @@ export default function App() {
             setAuthMode(mode);
             setIsAuthOpen(true);
           }}
-          onQuickLock={handleQuickLock}
+          onQuickLock={() => handleQuickLock('manual')}
+          autoLockIdleSetting={autoLockIdleSetting}
+          onChangeAutoLockIdleSetting={handleChangeAutoLockIdleSetting}
           onShowToast={showToast}
           onOpenMobileMenu={() => setIsMobileSidebarOpen(true)}
           onOpenInstallDialog={() => setIsPWAInstallOpen(true)}
@@ -1049,6 +1204,8 @@ export default function App() {
               onConfirmAction={triggerConfirm}
               themeMode={themeMode}
               onChangeThemeMode={handleThemeModeChange}
+              autoLockIdleSetting={autoLockIdleSetting}
+              onChangeAutoLockIdleSetting={handleChangeAutoLockIdleSetting}
             />
           )}
           </ErrorBoundary>

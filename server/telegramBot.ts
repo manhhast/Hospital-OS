@@ -8,6 +8,11 @@ import {
   type LearnedMemoryEntry,
 } from "./assistantEngine";
 import {
+  buildAiActorScopeFromInputs,
+  extractArraysFromLiveContext,
+  filterLiveContextByScope,
+} from "./ai/rbacFilter";
+import {
   acquireTelegramPollLease,
   claimTelegramUpdateOnce,
   getTelegramPollLeaseInfo,
@@ -20,6 +25,28 @@ import {
   saveTelegramUpdateOffsetToDb,
   subscribeTelegramTakeover,
 } from "./postgresSync";
+
+export interface TelegramIdentityBinding {
+  fullName: string;
+  userId?: string;
+  matchedName?: string;
+  linkedStaffUserId?: string;
+  department?: string;
+  role?: string;
+  telegramUsername?: string;
+  updatedAt: string;
+  verified?: boolean;
+  pairedVia?: "otp_pairing" | "admin_config";
+}
+
+export interface TelegramPairingCodeRecord {
+  code: string;
+  userId: string;
+  userName: string;
+  linkedStaffUserId?: string;
+  createdAt: string;
+  expiresAt: string;
+}
 
 export interface TelegramExclusivityReport {
   checkedAt: string;
@@ -129,10 +156,8 @@ class TelegramAssistantManager {
   private chatHistories = new Map<string, Array<{ sender: "user" | "assistant"; content: string }>>();
   private chatWorkerChains = new Map<string, Promise<void>>();
   private telegramLearnedMemories: LearnedMemoryEntry[] = [];
-  private telegramIdentityBindings = new Map<
-    string,
-    { fullName: string; userId?: string; matchedName?: string; telegramUsername?: string; updatedAt: string }
-  >();
+  private telegramIdentityBindings = new Map<string, TelegramIdentityBinding>();
+  private telegramPairingCodes = new Map<string, TelegramPairingCodeRecord>();
   private stateHydrated = false;
   private stateHydratePromise: Promise<void> | null = null;
   private processedUpdateIds = new Set<number>();
@@ -249,26 +274,25 @@ class TelegramAssistantManager {
     this.stateHydratePromise = (async () => {
       try {
         let loadedMemories: LearnedMemoryEntry[] | null = null;
-        let loadedBindings: Record<
-          string,
-          { fullName: string; userId?: string; matchedName?: string; telegramUsername?: string; updatedAt: string }
-        > | null = null;
+        let loadedBindings: Record<string, TelegramIdentityBinding> | null = null;
+        let loadedPairingCodes: Record<string, TelegramPairingCodeRecord> | null = null;
 
         if (isPostgresConfigured()) {
-          const [pgMem, pgBind] = await Promise.all([
+          const [pgMem, pgBind, pgCodes] = await Promise.all([
             loadAppMetaJsonForServer<LearnedMemoryEntry[]>("telegram_learned_memories_v1"),
-            loadAppMetaJsonForServer<
-              Record<
-                string,
-                { fullName: string; userId?: string; matchedName?: string; telegramUsername?: string; updatedAt: string }
-              >
-            >("telegram_identity_bindings_v1"),
+            loadAppMetaJsonForServer<Record<string, TelegramIdentityBinding>>(
+              "telegram_identity_bindings_v1"
+            ),
+            loadAppMetaJsonForServer<Record<string, TelegramPairingCodeRecord>>(
+              "telegram_pairing_codes_v1"
+            ),
           ]);
           if (Array.isArray(pgMem)) loadedMemories = pgMem;
           if (pgBind && typeof pgBind === "object") loadedBindings = pgBind;
+          if (pgCodes && typeof pgCodes === "object") loadedPairingCodes = pgCodes;
         }
 
-        if (!loadedMemories || !loadedBindings) {
+        if (!loadedMemories || !loadedBindings || !loadedPairingCodes) {
           try {
             const rawFile = fs.readFileSync(this.getStateFallbackFilePath(), "utf8");
             const parsed = JSON.parse(rawFile);
@@ -277,6 +301,9 @@ class TelegramAssistantManager {
             }
             if (!loadedBindings && parsed?.bindings && typeof parsed.bindings === "object") {
               loadedBindings = parsed.bindings;
+            }
+            if (!loadedPairingCodes && parsed?.pairingCodes && typeof parsed.pairingCodes === "object") {
+              loadedPairingCodes = parsed.pairingCodes;
             }
           } catch {
             // file may not exist yet
@@ -303,6 +330,21 @@ class TelegramAssistantManager {
             }
           }
         }
+
+        if (loadedPairingCodes) {
+          const nowMs = Date.now();
+          for (const [code, rec] of Object.entries(loadedPairingCodes)) {
+            if (
+              code &&
+              rec?.userId &&
+              rec?.expiresAt &&
+              Date.parse(rec.expiresAt) > nowMs &&
+              !this.telegramPairingCodes.has(code)
+            ) {
+              this.telegramPairingCodes.set(code, rec);
+            }
+          }
+        }
       } finally {
         this.stateHydrated = true;
         this.stateHydratePromise = null;
@@ -312,13 +354,27 @@ class TelegramAssistantManager {
     await this.stateHydratePromise;
   }
 
+  private pruneExpiredPairingCodes(): void {
+    const nowMs = Date.now();
+    for (const [code, rec] of this.telegramPairingCodes.entries()) {
+      const exp = Date.parse(rec.expiresAt);
+      if (Number.isNaN(exp) || exp <= nowMs) {
+        this.telegramPairingCodes.delete(code);
+      }
+    }
+  }
+
   private async persistAssistantState(): Promise<void> {
-    const bindingsObj: Record<
-      string,
-      { fullName: string; userId?: string; matchedName?: string; telegramUsername?: string; updatedAt: string }
-    > = {};
+    this.pruneExpiredPairingCodes();
+
+    const bindingsObj: Record<string, TelegramIdentityBinding> = {};
     this.telegramIdentityBindings.forEach((v, k) => {
       bindingsObj[k] = v;
+    });
+
+    const pairingCodesObj: Record<string, TelegramPairingCodeRecord> = {};
+    this.telegramPairingCodes.forEach((v, k) => {
+      pairingCodesObj[k] = v;
     });
 
     try {
@@ -327,6 +383,7 @@ class TelegramAssistantManager {
         JSON.stringify({
           memories: this.telegramLearnedMemories.slice(0, 40),
           bindings: bindingsObj,
+          pairingCodes: pairingCodesObj,
           updatedAt: new Date().toISOString(),
         }),
         "utf8"
@@ -339,6 +396,7 @@ class TelegramAssistantManager {
       await Promise.allSettled([
         saveAppMetaJsonForServer("telegram_learned_memories_v1", this.telegramLearnedMemories.slice(0, 40)),
         saveAppMetaJsonForServer("telegram_identity_bindings_v1", bindingsObj),
+        saveAppMetaJsonForServer("telegram_pairing_codes_v1", pairingCodesObj),
       ]);
     }
   }
@@ -403,64 +461,278 @@ class TelegramAssistantManager {
     return { fullName: rawName, hasFollowUpQuestion };
   }
 
-  public bindSenderIdentity(
-    senderId: string | number,
-    fullName: string,
-    telegramUsername?: string
-  ): { fullName: string; userId?: string; matchedName?: string; unitLabel?: string } {
-    const cleanId = String(senderId || "").trim();
-    const cleanFull = String(fullName || "").trim().replace(/\s+/g, " ");
-    const normTarget = this.normalizeViText(cleanFull);
+  public async createPairingCodeForUser(params: {
+    userId: string;
+    userName: string;
+    linkedStaffUserId?: string;
+    ttlSeconds?: number;
+  }): Promise<{
+    code: string;
+    createdAt: string;
+    expiresAt: string;
+    expiresInSeconds: number;
+    botUsername?: string;
+  }> {
+    await this.ensureStateHydrated();
+    this.pruneExpiredPairingCodes();
 
-    let matchedUserId: string | undefined;
-    let matchedName: string | undefined;
-    let unitLabel: string | undefined;
+    const cleanUserId = String(params.userId || "").trim();
+    const cleanUserName = String(params.userName || "").trim() || "Cán bộ CLS";
+    if (!cleanUserId) {
+      throw new Error("Thiếu thông tin người dùng để tạo mã xác thực Telegram.");
+    }
 
-    const staffItems: any[] = Array.isArray(this.liveContext?.staff?.items)
-      ? this.liveContext.staff.items
-      : [];
-    const usersItems: any[] = Array.isArray(this.liveContext?.users) ? this.liveContext.users : [];
-    const attEmps: any[] = Array.isArray(this.liveContext?.attendanceIntelligence?.employees)
-      ? this.liveContext.attendanceIntelligence.employees
-      : [];
-
-    const exactStaff = staffItems.filter((s) => this.normalizeViText(s?.fullName || "") === normTarget);
-    if (exactStaff.length === 1) {
-      matchedUserId = exactStaff[0]?.userId ? String(exactStaff[0].userId) : undefined;
-      matchedName = String(exactStaff[0].fullName);
-      unitLabel = [exactStaff[0].departmentSection, exactStaff[0].room].filter(Boolean).join(" - ");
-    } else {
-      const exactUser = usersItems.filter((u) => u?.status !== "Inactive" && this.normalizeViText(u?.name || "") === normTarget);
-      if (exactUser.length === 1) {
-        matchedUserId = exactUser[0]?.id ? String(exactUser[0].id) : undefined;
-        matchedName = String(exactUser[0].name);
-        unitLabel = exactUser[0].department || "";
-      } else {
-        const exactAtt = attEmps.filter((e) => this.normalizeViText(e?.fullName || "") === normTarget);
-        if (exactAtt.length === 1) {
-          matchedUserId = exactAtt[0]?.userId ? String(exactAtt[0].userId) : undefined;
-          matchedName = String(exactAtt[0].fullName);
-          unitLabel = exactAtt[0].unitLabel || "";
-        }
+    // Invalidate previous active OTP codes belonging to the same user
+    for (const [existingCode, rec] of this.telegramPairingCodes.entries()) {
+      if (rec.userId === cleanUserId) {
+        this.telegramPairingCodes.delete(existingCode);
       }
     }
 
-    if (cleanId) {
-      this.telegramIdentityBindings.set(cleanId, {
-        fullName: cleanFull,
-        userId: matchedUserId,
-        matchedName,
-        telegramUsername,
-        updatedAt: new Date().toISOString(),
+    const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let code = "";
+    for (let attempt = 0; attempt < 10; attempt++) {
+      const bytes = crypto.randomBytes(8);
+      let candidate = "";
+      for (let i = 0; i < 8; i++) {
+        candidate += alphabet[bytes[i] % alphabet.length];
+      }
+      if (!this.telegramPairingCodes.has(candidate)) {
+        code = candidate;
+        break;
+      }
+    }
+    if (!code) {
+      code = crypto.randomBytes(4).toString("hex").toUpperCase();
+    }
+
+    const ttlSec = Math.max(60, Math.min(1800, Number(params.ttlSeconds) || 600));
+    const createdAt = new Date().toISOString();
+    const expiresAt = new Date(Date.now() + ttlSec * 1000).toISOString();
+
+    this.telegramPairingCodes.set(code, {
+      code,
+      userId: cleanUserId,
+      userName: cleanUserName,
+      linkedStaffUserId: params.linkedStaffUserId ? String(params.linkedStaffUserId).trim() : undefined,
+      createdAt,
+      expiresAt,
+    });
+
+    await this.persistAssistantState();
+
+    return {
+      code,
+      createdAt,
+      expiresAt,
+      expiresInSeconds: ttlSec,
+      botUsername: this.botUsername,
+    };
+  }
+
+  public async redeemPairingCode(
+    rawCode: string,
+    sender: {
+      senderId: string | number;
+      telegramUsername?: string;
+      telegramDisplayName?: string;
+    }
+  ): Promise<
+    | { ok: true; binding: TelegramIdentityBinding & { senderId: string }; matchedStaff?: string }
+    | { ok: false; reason: string }
+  > {
+    await this.ensureStateHydrated();
+    this.pruneExpiredPairingCodes();
+
+    const cleanSenderId = String(sender.senderId || "").trim();
+    if (!cleanSenderId) {
+      return { ok: false, reason: "Không xác định được Telegram ID của người gửi." };
+    }
+
+    const cleanCode = String(rawCode || "")
+      .trim()
+      .toUpperCase()
+      .replace(/^CLS[-_]?/, "")
+      .replace(/[^A-Z0-9]/g, "");
+
+    if (!cleanCode || cleanCode.length < 6) {
+      return {
+        ok: false,
+        reason: "Mã xác thực không hợp lệ. Vui lòng tạo mã OTP trên ứng dụng Web và gửi `/xacthuc <MÃ_OTP>`.",
+      };
+    }
+
+    const record = this.telegramPairingCodes.get(cleanCode);
+    if (!record) {
+      return {
+        ok: false,
+        reason: "Mã xác thực không tồn tại, đã được sử dụng hoặc đã hết hạn. Vui lòng tạo mã OTP mới trên ứng dụng Web.",
+      };
+    }
+
+    const expMs = Date.parse(record.expiresAt);
+    if (Number.isNaN(expMs) || expMs <= Date.now()) {
+      this.telegramPairingCodes.delete(cleanCode);
+      await this.persistAssistantState();
+      return {
+        ok: false,
+        reason: "Mã OTP đã hết hạn (quá 10 phút). Vui lòng tạo mã mới trên ứng dụng Web.",
+      };
+    }
+
+    // Consume single-use code immediately
+    this.telegramPairingCodes.delete(cleanCode);
+
+    const { staffProfiles, users } = extractArraysFromLiveContext(this.liveContext);
+    const matchedUser = users.find(
+      (u: any) =>
+        u?.id === record.userId ||
+        (record.linkedStaffUserId &&
+          (u?.id === record.linkedStaffUserId || u?.linkedStaffUserId === record.linkedStaffUserId))
+    );
+    const targetStaffId = record.linkedStaffUserId || matchedUser?.linkedStaffUserId || record.userId;
+    const matchedStaff =
+      staffProfiles.find((s: any) => s?.userId === targetStaffId || s?.userId === record.userId) ||
+      staffProfiles.find(
+        (s: any) => this.normalizeViText(s?.fullName || "") === this.normalizeViText(record.userName)
+      );
+
+    const canonicalName = matchedStaff?.fullName || matchedUser?.name || record.userName;
+    const department =
+      matchedStaff?.departmentSection || matchedUser?.department || matchedStaff?.room || undefined;
+    const role = matchedStaff?.title || matchedStaff?.role || matchedUser?.title || matchedUser?.role || undefined;
+
+    const binding: TelegramIdentityBinding = {
+      fullName: canonicalName,
+      userId: matchedUser?.id || record.userId,
+      matchedName: canonicalName,
+      linkedStaffUserId: matchedStaff?.userId || targetStaffId,
+      department,
+      role,
+      telegramUsername: sender.telegramUsername,
+      updatedAt: new Date().toISOString(),
+      verified: true,
+      pairedVia: "otp_pairing",
+    };
+
+    this.telegramIdentityBindings.set(cleanSenderId, binding);
+    await this.persistAssistantState();
+
+    return {
+      ok: true,
+      binding: { ...binding, senderId: cleanSenderId },
+      matchedStaff: canonicalName,
+    };
+  }
+
+  public async getActivePairingCodeForUser(userId: string): Promise<TelegramPairingCodeRecord | null> {
+    await this.ensureStateHydrated();
+    this.pruneExpiredPairingCodes();
+    const cleanId = String(userId || "").trim();
+    for (const rec of this.telegramPairingCodes.values()) {
+      if (rec.userId === cleanId && Date.parse(rec.expiresAt) > Date.now()) {
+        return rec;
+      }
+    }
+    return null;
+  }
+
+  public async listPairingsForUser(
+    requesterUserId: string,
+    isAdmin: boolean
+  ): Promise<Array<TelegramIdentityBinding & { senderId: string }>> {
+    await this.ensureStateHydrated();
+    const list: Array<TelegramIdentityBinding & { senderId: string }> = [];
+    for (const [senderId, binding] of this.telegramIdentityBindings.entries()) {
+      if (!binding?.verified) continue;
+      if (!isAdmin && binding.userId !== requesterUserId && binding.linkedStaffUserId !== requesterUserId) {
+        continue;
+      }
+      list.push({
+        ...binding,
+        senderId,
       });
-      void this.persistAssistantState();
+    }
+    list.sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
+    return list;
+  }
+
+  public async revokePairing(
+    senderId: string,
+    requesterUserId: string,
+    isAdmin: boolean
+  ): Promise<{ ok: boolean; status?: number; error?: string }> {
+    await this.ensureStateHydrated();
+    const cleanId = String(senderId || "").trim();
+    const existing = this.telegramIdentityBindings.get(cleanId);
+    if (!existing) {
+      return { ok: false, status: 404, error: "Không tìm thấy liên kết Telegram này." };
+    }
+    if (!isAdmin && existing.userId !== requesterUserId && existing.linkedStaffUserId !== requesterUserId) {
+      return {
+        ok: false,
+        status: 403,
+        error: "Bạn không có quyền hủy liên kết Telegram của tài khoản khác.",
+      };
+    }
+    this.telegramIdentityBindings.delete(cleanId);
+    await this.persistAssistantState();
+    return { ok: true };
+  }
+
+  public resolveTelegramActor(
+    senderId?: string | number,
+    senderName?: string
+  ): {
+    isVerifiedTelegram: boolean;
+    userId?: string;
+    linkedStaffUserId?: string;
+    fullName: string;
+    department?: string;
+    role?: string;
+    binding?: TelegramIdentityBinding;
+  } {
+    const cleanId = senderId !== undefined && senderId !== null ? String(senderId).trim() : "";
+    const binding = cleanId ? this.telegramIdentityBindings.get(cleanId) : undefined;
+    if (binding && binding.verified === true) {
+      return {
+        isVerifiedTelegram: true,
+        userId: binding.userId,
+        linkedStaffUserId: binding.linkedStaffUserId || binding.userId,
+        fullName: binding.matchedName || binding.fullName,
+        department: binding.department,
+        role: binding.role,
+        binding,
+      };
+    }
+
+    if (cleanId) {
+      const { users } = extractArraysFromLiveContext(this.liveContext);
+      const explicitUser = users.find(
+        (u: any) =>
+          u?.status !== "Inactive" &&
+          u?.telegramChatId &&
+          String(u.telegramChatId).trim() === cleanId
+      );
+      if (explicitUser?.id) {
+        return {
+          isVerifiedTelegram: true,
+          userId: String(explicitUser.id),
+          linkedStaffUserId: String(explicitUser.linkedStaffUserId || explicitUser.id),
+          fullName: String(explicitUser.name || senderName || "Cán bộ CLS"),
+          department: explicitUser.department,
+          role: explicitUser.title || explicitUser.role,
+          binding,
+        };
+      }
     }
 
     return {
-      fullName: cleanFull,
-      userId: matchedUserId,
-      matchedName,
-      unitLabel,
+      isVerifiedTelegram: false,
+      userId: undefined,
+      linkedStaffUserId: undefined,
+      fullName: senderName || "Khách Telegram",
+      binding,
     };
   }
 
@@ -843,8 +1115,9 @@ class TelegramAssistantManager {
     return [
       { command: "giaoban", description: "Báo cáo giao ban đầy đủ" },
       { command: "tomtat", description: "Tóm tắt số liệu & lịch nghỉ" },
-      { command: "nho", description: "Ghi nhớ quy ước hoặc họ tên của bạn" },
-      { command: "toi", description: "Xem / liên kết hồ sơ nhân sự cá nhân" },
+      { command: "xacthuc", description: "Xác thực OTP tài khoản Web" },
+      { command: "nho", description: "Ghi nhớ quy ước chung của khoa" },
+      { command: "toi", description: "Xem trạng thái liên kết cá nhân" },
       { command: "help", description: "Xem hướng dẫn sử dụng" },
     ];
   }
@@ -1332,8 +1605,54 @@ class TelegramAssistantManager {
         await this.sendMessage(
           chatId,
           removed
-            ? `🔓 Đã hủy liên kết họ tên cho tài khoản Telegram ID \`${senderId}\`. Bạn có thể dùng \`/nho tên đầy đủ của tôi là ...\` bất cứ lúc nào để liên kết lại.`
-            : `ℹ️ Tài khoản Telegram ID \`${senderId}\` hiện chưa có liên kết họ tên thủ công nào.`
+            ? `🔓 Đã hủy liên kết xác thực Telegram cho ID \`${senderId}\`. Để liên kết lại, hãy tạo mã OTP mới trên ứng dụng Web (Cài đặt → Telegram) và nhắn \`/xacthuc <MÃ_OTP>\`.`
+            : `ℹ️ Tài khoản Telegram ID \`${senderId}\` hiện chưa có liên kết nào được xác thực.`
+        );
+        this.totalAnswered += 1;
+        return;
+      }
+
+      const xacthucMatch = cleanText.match(/^\/(xacthuc|link)(?:@\S+)?(?:\s+([\s\S]+))?$/i);
+      if (xacthucMatch) {
+        this.clearPendingMenuCommand(chatId, senderId);
+        const codeArg = (xacthucMatch[2] || "").trim();
+        if (!codeArg) {
+          await this.sendMessage(
+            chatId,
+            `🔐 **Xác thực tài khoản Telegram 2 bước (OTP)**\n` +
+              `1. Đăng nhập ứng dụng Web **CLS WorkHub**, mở **Cài đặt → Telegram → Xác thực tài khoản Telegram cá nhân**.\n` +
+              `2. Bấm **"Tạo mã xác thực OTP"** (mã có hiệu lực 10 phút, dùng 1 lần).\n` +
+              `3. Nhắn cho tôi tại đây: \`/xacthuc <MÃ_OTP>\` (nên thực hiện trong chat riêng 1-1 với bot).`
+          );
+          this.totalAnswered += 1;
+          return;
+        }
+
+        const redeem = await this.redeemPairingCode(codeArg, {
+          senderId: senderId ?? chatId,
+          telegramUsername: message.from?.username,
+          telegramDisplayName: senderName,
+        });
+        if (redeem.ok === false) {
+          await this.sendMessage(chatId, `⚠️ ${redeem.reason}`);
+          this.totalAnswered += 1;
+          return;
+        }
+
+        const unitNote =
+          chatType === "private" && redeem.binding.department
+            ? `\n• Đơn vị / Bộ phận: ${redeem.binding.department}`
+            : "";
+        const roleNote =
+          chatType === "private" && redeem.binding.role
+            ? `\n• Chức danh: ${redeem.binding.role}`
+            : "";
+        await this.sendMessage(
+          chatId,
+          `✅ **Xác thực tài khoản Telegram thành công!**\n` +
+            `• Tài khoản Telegram: **${senderName}** (ID \`${senderId ?? chatId}\`)\n` +
+            `• Đã liên kết chính thức với hồ sơ: **${redeem.binding.matchedName || redeem.binding.fullName}**${roleNote}${unitNote}\n\n` +
+            `🔒 Hệ thống đã áp dụng đúng quyền truy cập RBAC theo tài khoản Web của bạn. Nhắn \`/toi\` để kiểm tra lại bất cứ lúc nào.`
         );
         this.totalAnswered += 1;
         return;
@@ -1344,31 +1663,28 @@ class TelegramAssistantManager {
         this.clearPendingMenuCommand(chatId, senderId);
         const param = (toiMatch[2] || "").trim();
         if (param) {
-          const decl = this.extractIdentityDeclaration(param) || { fullName: param, hasFollowUpQuestion: false };
-          const bound = this.bindSenderIdentity(senderId ?? chatId, decl.fullName, message.from?.username);
-          const matchStatusLine = bound.matchedName
-            ? `• Hồ sơ khớp trong hệ thống: **${bound.matchedName}**${bound.unitLabel ? ` (${bound.unitLabel})` : ""}`
-            : `• Tên đã lưu để đối chiếu: **${bound.fullName}** *(hệ thống sẽ tự đối chiếu với danh sách nhân sự/bảng chấm công khi bạn tra cứu)*`;
           await this.sendMessage(
             chatId,
-            `✅ **Đã liên kết danh tính Telegram thành công!**\n` +
-              `• Tài khoản Telegram: **${senderName}** (ID \`${senderId ?? chatId}\`)\n` +
-              `${matchStatusLine}\n\n` +
-              `👉 Giờ bạn có thể hỏi trực tiếp mọi thông tin cá nhân như: *"Tổng hợp số ngày phép đã nghỉ của tôi trên bảng chấm công"*, *"Lịch trực tuần này của tôi?"*, *"Chứng chỉ của tôi sắp hết hạn chưa?"*.`
+            `🔒 **Yêu cầu xác thực OTP bảo mật**\n` +
+              `Bot không còn cho phép tự khai báo họ tên qua tin nhắn để tránh mạo danh hồ sơ.\n\n` +
+              `👉 Vui lòng mở **Cài đặt → Telegram** trong ứng dụng Web CLS WorkHub để tạo mã OTP và gửi \`/xacthuc <MÃ_OTP>\`.`
           );
           this.totalAnswered += 1;
           return;
         }
-        const curBind = this.getSenderIdentityBinding(senderId);
+        const actorInfo = this.resolveTelegramActor(senderId, senderName);
         await this.sendMessage(
           chatId,
-          curBind
-            ? `👤 **Thông tin liên kết của bạn:**\n` +
+          actorInfo.isVerifiedTelegram
+            ? `👤 **Thông tin tài khoản đã xác thực:**\n` +
                 `• Telegram: **${senderName}** (ID \`${senderId}\`)\n` +
-                `• Đang liên kết với: **${curBind.matchedName || curBind.fullName}**\n\n` +
-                `Để đổi sang tên khác, nhắn: \`/nho tên đầy đủ của tôi là Nguyễn Văn A\` (hoặc \`/huy_lienket\` để gỡ liên kết).`
-            : `ℹ️ Tài khoản Telegram **${senderName}** (ID \`${senderId}\`) chưa được liên kết họ tên cá nhân.\n\n` +
-                `👉 Để liên kết nhanh, hãy nhắn: \`/nho tên đầy đủ của tôi là Họ Tên Đầy Đủ\` (ví dụ: \`/nho tên đầy đủ của tôi là Nguyễn Văn A\`).`
+                `• Hồ sơ Web liên kết: **${actorInfo.fullName}**${actorInfo.role ? ` (${actorInfo.role})` : ""}\n` +
+                `${actorInfo.department ? `• Đơn vị: ${actorInfo.department}\n` : ""}` +
+                `• Trạng thái: ✅ **Đã xác thực OTP / Hệ thống**\n\n` +
+                `Dùng \`/huy_lienket\` để gỡ liên kết hoặc tạo mã OTP mới trên Web rồi gửi \`/xacthuc <MÃ_OTP>\` để đổi tài khoản.`
+            : `🔒 Tài khoản Telegram **${senderName}** (ID \`${senderId}\`) **chưa được xác thực**.\n\n` +
+                `• Hiện tại bạn chỉ xem được số liệu tổng hợp chung toàn khoa và tài liệu SOP.\n` +
+                `• Để mở tra cứu cá nhân & đúng phạm vi phân quyền của bạn, hãy mở **Cài đặt → Telegram** trên ứng dụng Web để tạo mã OTP, sau đó nhắn \`/xacthuc <MÃ_OTP>\`.`
         );
         this.totalAnswered += 1;
         return;
@@ -1379,15 +1695,17 @@ class TelegramAssistantManager {
         const botTag = this.botUsername ? `@${this.botUsername}` : "@ten_bot";
         const helpMsg =
           `🏥 **Trợ Lý Ảo Thông Minh Khoa Cận Lâm Sàng (CLS WorkHub)**\n` +
-          `Tôi kết nối trực tiếp **toàn bộ phân hệ ứng dụng** (số ca, bảng chấm công & quỹ phép, lịch làm việc tuần, lịch trực, thiết bị & bảo trì, đặt phòng, đào tạo CME, kết nối HIS/LIS/PACS, SOP/ISO, thông báo khoa) **và tra cứu Internet trực tiếp**.\n\n` +
+          `Tôi kết nối trực tiếp **toàn bộ phân hệ ứng dụng** theo đúng phân quyền RBAC tài khoản của bạn.\n\n` +
           `📌 **Lệnh nhanh:**\n` +
-          `• /tomtat — Báo cáo số liệu kỹ thuật kèm công việc & người nghỉ vắn tắt (thêm ngày VD: /tomtat 22/11)\n` +
-          `• /giaoban — Giao ban đầy đủ chi tiết toàn khoa & đánh giá tổng hợp tất cả nội dung\n` +
-          `• /nho <quy ước hoặc họ tên của bạn> — Ghi nhớ quy ước chung hoặc liên kết tên đầy đủ (VD: \`/nho tên đầy đủ của tôi là Nguyễn Mạnh Hà\`)\n` +
-          `• /toi — Kiểm tra hoặc đổi hồ sơ cá nhân đang liên kết với Telegram của bạn\n\n` +
+          `• /xacthuc <MÃ_OTP> — Liên kết bảo mật Telegram với tài khoản Web (tạo mã tại Cài đặt → Telegram)\n` +
+          `• /toi — Kiểm tra trạng thái xác thực & phạm vi quyền tài khoản của bạn\n` +
+          `• /huy_lienket — Gỡ liên kết Telegram khỏi tài khoản Web\n` +
+          `• /tomtat — Báo cáo số liệu kỹ thuật kèm công việc & người nghỉ vắn tắt (VD: /tomtat 22/11)\n` +
+          `• /giaoban — Giao ban đầy đủ chi tiết toàn khoa & đánh giá tổng hợp\n` +
+          `• /nho <quy ước> — Ghi nhớ quy ước chung của khoa\n\n` +
           `💬 **Đặt câu hỏi trực tiếp:**\n` +
-          `• Chat riêng: hỏi bất kỳ nội dung nào (VD: "Tổng hợp số ngày phép của tôi trên bảng công?", "Lịch làm việc tuần này?", "Khóa đào tạo CME nào đang mở?", "HIS/LIS đang kết nối ra sao?")\n` +
-          `• Nhóm chat: tag ${botTag} kèm câu hỏi hoặc reply tin nhắn của trợ lý.`;
+          `• Chat riêng (sau khi \`/xacthuc\`): hỏi phép năm, lịch trực, công việc, thiết bị theo đúng quyền hạn.\n` +
+          `• Nhóm chat: tag ${botTag} kèm câu hỏi hoặc reply tin nhắn của trợ lý (ẩn thông tin nhân sự nhạy cảm).`;
         await this.sendMessage(chatId, helpMsg, undefined, {
           reply_markup: { remove_keyboard: true },
         });
@@ -1403,7 +1721,7 @@ class TelegramAssistantManager {
           this.setPendingMenuCommand(chatId, senderId, "nho");
           await this.sendMessage(
             chatId,
-            "🧠 **Bạn đã chọn lệnh `/nho`**\nHãy nhập quy ước chung của khoa hoặc khai báo họ tên đầy đủ của bạn (VD: `Tên đầy đủ của tôi là Nguyễn Mạnh Hà`) rồi nhấn **Gửi đi** (hoặc bấm Hủy):",
+            "🧠 **Bạn đã chọn lệnh `/nho`**\nHãy nhập **quy ước chung của khoa** để Trợ lý ghi nhớ (VD: `Ưu tiên báo trước thiết bị sắp hết hạn hiệu chuẩn 30 ngày`) rồi nhấn **Gửi đi** (hoặc bấm Hủy):",
             undefined,
             {
               reply_markup: {
@@ -1415,17 +1733,12 @@ class TelegramAssistantManager {
         }
         this.clearPendingMenuCommand(chatId, senderId);
         const identityDecl = this.extractIdentityDeclaration(memo);
-        if (identityDecl && senderId !== undefined) {
-          const bound = this.bindSenderIdentity(senderId, identityDecl.fullName, message.from?.username);
-          const matchLine = bound.matchedName
-            ? `• Đã khớp chính xác hồ sơ nhân sự: **${bound.matchedName}**${bound.unitLabel ? ` (${bound.unitLabel})` : ""}`
-            : `• Tên đã liên kết cho riêng tài khoản của bạn: **${bound.fullName}**`;
+        if (identityDecl) {
           await this.sendMessage(
             chatId,
-            `✅ **Đã liên kết danh tính Telegram thành công!**\n` +
-              `• Tài khoản Telegram: **${senderName}** (ID \`${senderId}\`)\n` +
-              `${matchLine}\n\n` +
-              `👉 Từ bây giờ, mỗi khi bạn hỏi thông tin **"của tôi"** (phép năm trên bảng chấm công, lịch trực, công việc, đào tạo CME...), hệ thống sẽ tự tra đúng dữ liệu của **${bound.matchedName || bound.fullName}**. Bạn có thể hỏi lại câu vừa rồi ngay bây giờ!`
+            `🔒 **Không hỗ trợ khai báo danh tính qua lệnh \`/nho\`**\n` +
+              `Để bảo vệ thông tin nhân sự và phân quyền dữ liệu, lệnh \`/nho\` chỉ dùng cho quy ước chung của khoa.\n\n` +
+              `👉 Để liên kết tài khoản cá nhân, hãy tạo mã OTP trên ứng dụng Web (**Cài đặt → Telegram**) và nhắn \`/xacthuc <MÃ_OTP>\`.`
           );
           this.totalAnswered += 1;
           return;
@@ -1501,17 +1814,11 @@ class TelegramAssistantManager {
       const pendingCmd = !isCommand ? this.consumePendingMenuCommand(chatId, senderId) : null;
       if (!isCommand && pendingCmd === "nho") {
         const identityDecl = this.extractIdentityDeclaration(cleanText);
-        if (identityDecl && senderId !== undefined) {
-          const bound = this.bindSenderIdentity(senderId, identityDecl.fullName, message.from?.username);
-          const matchLine = bound.matchedName
-            ? `• Đã khớp chính xác hồ sơ nhân sự: **${bound.matchedName}**${bound.unitLabel ? ` (${bound.unitLabel})` : ""}`
-            : `• Tên đã liên kết cho riêng tài khoản của bạn: **${bound.fullName}**`;
+        if (identityDecl) {
           await this.sendMessage(
             chatId,
-            `✅ **Đã liên kết danh tính Telegram thành công!**\n` +
-              `• Tài khoản Telegram: **${senderName}** (ID \`${senderId}\`)\n` +
-              `${matchLine}\n\n` +
-              `👉 Từ bây giờ, mỗi khi bạn hỏi thông tin **"của tôi"** (phép năm trên bảng chấm công, lịch trực, công việc, đào tạo CME...), hệ thống sẽ tự tra đúng dữ liệu của **${bound.matchedName || bound.fullName}**. Bạn có thể hỏi lại câu vừa rồi ngay bây giờ!`
+            `🔒 **Không hỗ trợ khai báo danh tính qua \`/nho\`**\n` +
+              `Vui lòng tạo mã OTP trên ứng dụng Web (**Cài đặt → Telegram**) và nhắn \`/xacthuc <MÃ_OTP>\` để xác thực bảo mật.`
           );
           this.totalAnswered += 1;
           return;
@@ -1525,24 +1832,18 @@ class TelegramAssistantManager {
         return;
       }
 
-      // Also capture explicit natural self-introduction outside /nho ("Tên đầy đủ của tôi là ...", "Tôi là ...")
+      // Reject spoofable pure self-introduction ("Tôi là ...", "Tên tôi là ...") — require OTP pairing
       if (!isCommand && senderId !== undefined) {
         const naturalDecl = this.extractIdentityDeclaration(cleanText);
-        if (naturalDecl) {
-          const bound = this.bindSenderIdentity(senderId, naturalDecl.fullName, message.from?.username);
-          if (!naturalDecl.hasFollowUpQuestion) {
-            const matchLine = bound.matchedName
-              ? `• Đã khớp chính xác hồ sơ nhân sự: **${bound.matchedName}**${bound.unitLabel ? ` (${bound.unitLabel})` : ""}`
-              : `• Tên đã lưu liên kết cho riêng Telegram ID \`${senderId}\`: **${bound.fullName}**`;
-            await this.sendMessage(
-              chatId,
-              `✅ **Đã ghi nhớ danh tính của bạn trên Telegram!**\n` +
-                `${matchLine}\n\n` +
-                `👉 Bạn có thể hỏi ngay: *"Tổng hợp số ngày phép đã nghỉ của tôi trên bảng chấm công"* hoặc bất kỳ thông tin cá nhân nào khác.`
-            );
-            this.totalAnswered += 1;
-            return;
-          }
+        if (naturalDecl && !naturalDecl.hasFollowUpQuestion) {
+          await this.sendMessage(
+            chatId,
+            `🔒 **Yêu cầu xác thực OTP bảo mật**\n` +
+              `Bot không tự liên kết danh tính chỉ qua tin nhắn khai báo tên.\n` +
+              `👉 Hãy mở **Cài đặt → Telegram** trong ứng dụng Web CLS WorkHub để tạo mã OTP (hiệu lực 10 phút) và nhắn \`/xacthuc <MÃ_OTP>\` tại đây.`
+          );
+          this.totalAnswered += 1;
+          return;
         }
       }
 
@@ -1561,6 +1862,28 @@ class TelegramAssistantManager {
         void sendTyping();
       }, 4500);
 
+      const actorInfo = this.resolveTelegramActor(senderId, senderName);
+      const isOfficialDefaultChat =
+        Boolean(this.defaultChatId) && String(chatId) === String(this.defaultChatId).trim();
+
+      const buildScopedInteractiveContext = () => {
+        if (!this.liveContext) return this.liveContext;
+        const { rooms, departments, staffProfiles, users } = extractArraysFromLiveContext(this.liveContext);
+        const scope = buildAiActorScopeFromInputs({
+          channel: "telegram",
+          userId: actorInfo.userId,
+          userName: actorInfo.fullName,
+          linkedStaffUserId: actorInfo.linkedStaffUserId,
+          isVerifiedTelegram: actorInfo.isVerifiedTelegram,
+          chatType: String(chatType || "private"),
+          users,
+          staffProfiles,
+          departments,
+          rooms,
+        });
+        return filterLiveContextByScope(this.liveContext, scope);
+      };
+
       const looksLikeBriefingDateParam =
         /^\s*(?:ngày\s*)?\d{1,2}(?:\s*[\/\-]\s*\d{1,2}(?:\s*[\/\-]\s*\d{2,4})?)?\s*$/i.test(
           cleanText
@@ -1575,9 +1898,13 @@ class TelegramAssistantManager {
             ? `/tomtat ${cleanText}`
             : cleanText;
         const { generateCompactSummaryReport } = await import("./scheduledAlerts");
+        const allowFullDetail = actorInfo.isVerifiedTelegram || isOfficialDefaultChat;
         const report = await generateCompactSummaryReport({
           queryText: effectiveQuery,
-          liveContext: this.liveContext,
+          liveContext: allowFullDetail ? this.liveContext : buildScopedInteractiveContext(),
+          contentFilters: allowFullDetail
+            ? undefined
+            : { includeServices: true, includeTasks: false, includeLeaves: false },
         });
         await this.sendMessage(chatId, report.telegramMarkdown);
         this.totalAnswered += 1;
@@ -1590,6 +1917,17 @@ class TelegramAssistantManager {
         bareGiaobanMatch ||
         isBriefingStatsRequest(cleanText)
       ) {
+        const allowFullDetail = actorInfo.isVerifiedTelegram || isOfficialDefaultChat;
+        if (!allowFullDetail) {
+          await this.sendMessage(
+            chatId,
+            `🔒 **Báo cáo Giao ban toàn diện (/giaoban) yêu cầu xác thực tài khoản**\n` +
+              `• Hiện tại tài khoản Telegram của bạn chưa được liên kết OTP nên chỉ dùng được lệnh \`/tomtat\` cho số liệu chung.\n` +
+              `• Vui lòng tạo mã OTP tại **Cài đặt → Telegram** trên ứng dụng Web và gửi \`/xacthuc <MÃ_OTP>\` để mở đầy đủ \`/giaoban\`.`
+          );
+          this.totalAnswered += 1;
+          return;
+        }
         const effectiveQuery =
           !isCommand && pendingCmd === "giaoban" && looksLikeBriefingDateParam
             ? `/giaoban ${cleanText}`
@@ -1597,7 +1935,7 @@ class TelegramAssistantManager {
         const { generateInteractiveBriefingReport } = await import("./scheduledAlerts");
         const report = await generateInteractiveBriefingReport({
           queryText: effectiveQuery,
-          liveContext: this.liveContext,
+          liveContext: buildScopedInteractiveContext(),
         });
         await this.sendMessage(chatId, report.telegramMarkdown);
         this.totalAnswered += 1;
@@ -1612,7 +1950,6 @@ class TelegramAssistantManager {
 
       const historyKey = String(chatId);
       const prevHistory = this.chatHistories.get(historyKey) || [];
-      const senderBinding = this.getSenderIdentityBinding(senderId);
 
       const result = await askHospitalAssistant({
         question,
@@ -1620,13 +1957,15 @@ class TelegramAssistantManager {
         liveContext: this.liveContext,
         learnedMemories: this.getMergedMemories(),
         useWebSearch: this.liveContext?.assistantMemory?.webSearchEnabled !== false,
-        userName: senderBinding?.matchedName || senderBinding?.fullName || senderName,
+        userName: actorInfo.isVerifiedTelegram ? actorInfo.fullName : senderName,
         channel: "telegram",
         actorContext: {
-          userId: senderBinding?.userId,
-          userName: senderName,
-          boundFullName: senderBinding?.matchedName || senderBinding?.fullName,
-          boundUserId: senderBinding?.userId,
+          userId: actorInfo.isVerifiedTelegram ? actorInfo.userId : undefined,
+          userName: actorInfo.isVerifiedTelegram ? actorInfo.fullName : senderName,
+          linkedStaffUserId: actorInfo.isVerifiedTelegram ? actorInfo.linkedStaffUserId : undefined,
+          boundFullName: actorInfo.isVerifiedTelegram ? actorInfo.fullName : undefined,
+          boundUserId: actorInfo.isVerifiedTelegram ? actorInfo.userId : undefined,
+          isVerifiedTelegram: actorInfo.isVerifiedTelegram,
           telegramSenderId: senderId !== undefined && senderId !== null ? String(senderId) : undefined,
           telegramUsername: message.from?.username ? String(message.from.username) : undefined,
           telegramChatId: String(chatId),
@@ -1634,11 +1973,9 @@ class TelegramAssistantManager {
         },
       });
 
-      if (result.newlyLearnedMemory) {
+      if (result.newlyLearnedMemory && actorInfo.isVerifiedTelegram) {
         const learnedDecl = this.extractIdentityDeclaration(result.newlyLearnedMemory.content);
-        if (learnedDecl && senderId !== undefined) {
-          this.bindSenderIdentity(senderId, learnedDecl.fullName, message.from?.username);
-        } else {
+        if (!learnedDecl) {
           this.addLearnedMemory({
             ...result.newlyLearnedMemory,
             source: "telegram",
@@ -1752,6 +2089,22 @@ class TelegramAssistantManager {
       data === "cmd:exec:tomtat_yesterday"
     ) {
       this.clearPendingMenuCommand(chatId, senderId);
+      await this.ensureStateHydrated();
+      const actorInfo = this.resolveTelegramActor(senderId, senderName);
+      const chatType = String(message?.chat?.type || "private");
+      const isOfficialDefaultChat =
+        Boolean(this.defaultChatId) && String(chatId) === String(this.defaultChatId).trim();
+      const allowFullDetail = actorInfo.isVerifiedTelegram || isOfficialDefaultChat;
+
+      if ((data === "cmd:exec:giaoban" || data === "cmd:exec:giaoban_yesterday") && !allowFullDetail) {
+        await answerCallback("Cần xác thực OTP (/xacthuc)");
+        await this.sendMessage(
+          chatId,
+          `🔒 Vui lòng tạo mã OTP trong ứng dụng Web (**Cài đặt → Telegram**) và nhắn \`/xacthuc <MÃ_OTP>\` trước khi xem báo cáo \`/giaoban\`.`
+        ).catch(() => {});
+        return;
+      }
+
       await answerCallback("Đang tổng hợp báo cáo...");
       if (messageId) {
         const label =
@@ -1768,6 +2121,24 @@ class TelegramAssistantManager {
           text: label,
         }).catch(() => {});
       }
+
+      const buildScopedCtx = () => {
+        if (!this.liveContext) return this.liveContext;
+        const { rooms, departments, staffProfiles, users } = extractArraysFromLiveContext(this.liveContext);
+        const scope = buildAiActorScopeFromInputs({
+          channel: "telegram",
+          userId: actorInfo.userId,
+          userName: actorInfo.fullName,
+          linkedStaffUserId: actorInfo.linkedStaffUserId,
+          isVerifiedTelegram: actorInfo.isVerifiedTelegram,
+          chatType,
+          users,
+          staffProfiles,
+          departments,
+          rooms,
+        });
+        return filterLiveContextByScope(this.liveContext, scope);
+      };
 
       let typingTimer: NodeJS.Timeout | null = null;
       try {
@@ -1787,7 +2158,7 @@ class TelegramAssistantManager {
             data === "cmd:exec:giaoban_yesterday" ? "/giaoban hôm qua" : "/giaoban";
           const report = await generateInteractiveBriefingReport({
             queryText,
-            liveContext: this.liveContext,
+            liveContext: buildScopedCtx(),
           });
           await this.sendMessage(chatId, report.telegramMarkdown);
           this.totalAnswered += 1;
@@ -1798,7 +2169,10 @@ class TelegramAssistantManager {
             data === "cmd:exec:tomtat_yesterday" ? "/tomtat hôm qua" : "/tomtat";
           const report = await generateCompactSummaryReport({
             queryText,
-            liveContext: this.liveContext,
+            liveContext: allowFullDetail ? this.liveContext : buildScopedCtx(),
+            contentFilters: allowFullDetail
+              ? undefined
+              : { includeServices: true, includeTasks: false, includeLeaves: false },
           });
           await this.sendMessage(chatId, report.telegramMarkdown);
           this.totalAnswered += 1;
