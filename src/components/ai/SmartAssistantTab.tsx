@@ -28,6 +28,7 @@ import type { AssistantMemoryCategory, AssistantMemoryItem, StaffProfile, User a
 import { aiService } from '../../services/aiService';
 import { buildLiveHospitalContext, LiveHospitalContextSnapshot } from '../../services/aiContextService';
 import { storageService } from '../../services/storageService';
+import { postgresSyncService } from '../../services/postgresSyncService';
 import { REPORT_ARCHIVE_UPDATED_EVENT } from '../../services/reportArchiveService';
 import { MarkdownContent } from '../common/MarkdownContent';
 import { sanitizeExternalUrl } from '../../utils/safeUrl';
@@ -251,6 +252,9 @@ export const SmartAssistantTab: React.FC<SmartAssistantTabProps> = ({
     const updatedCurrent = storageService.getCurrentUser();
     setCurrentUser(updatedCurrent);
     setLiveSnapshot(buildLiveHospitalContext());
+    if (postgresSyncService.isActiveBackend()) {
+      await postgresSyncService.flushPendingSync().catch(() => {});
+    }
     await aiService.syncContextNow();
     const chosen = staffList.find((s) => s.userId === nextVal);
     onShowToast?.(

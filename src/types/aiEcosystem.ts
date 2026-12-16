@@ -254,6 +254,7 @@ export interface TelegramPairingCodeResponse {
   botUsername?: string;
   userId?: string;
   userName?: string;
+  linkedStaffUserId?: string;
 }
 
 export interface TelegramPairingRecord {
@@ -273,6 +274,7 @@ export interface TelegramPairingRecord {
 export interface TelegramPairingStatusResponse {
   userId: string;
   userName: string;
+  linkedStaffUserId?: string;
   isAdmin: boolean;
   activeCode: TelegramPairingCodeResponse | null;
   pairings: TelegramPairingRecord[];

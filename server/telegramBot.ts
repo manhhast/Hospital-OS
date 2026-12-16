@@ -637,6 +637,73 @@ class TelegramAssistantManager {
     return null;
   }
 
+  private resolveDynamicBindingIdentity(binding: TelegramIdentityBinding): {
+    userId?: string;
+    accountName?: string;
+    linkedStaffUserId?: string;
+    fullName: string;
+    department?: string;
+    role?: string;
+    isAdminAccount: boolean;
+  } {
+    const { staffProfiles, users } = extractArraysFromLiveContext(this.liveContext);
+    const liveUser = binding.userId
+      ? users.find((u: any) => u?.id === binding.userId)
+      : undefined;
+
+    const isAdminAccount = Boolean(
+      liveUser?.role === "Admin" ||
+        liveUser?.managementLevel === "admin" ||
+        binding.userId === "USR-ADMIN"
+    );
+
+    // If liveUser exists in liveContext, liveUser.linkedStaffUserId is the live source of truth
+    // (including when Admin changes or clears the linked staff profile after OTP pairing).
+    const hasLiveUserRecord = Boolean(liveUser);
+    const explicitLinkedId = hasLiveUserRecord
+      ? String(liveUser?.linkedStaffUserId || "").trim() || undefined
+      : String(binding.linkedStaffUserId || "").trim() || undefined;
+
+    const effectiveStaffLookupId = explicitLinkedId || (hasLiveUserRecord ? liveUser?.id : binding.userId);
+    const matchedStaff = effectiveStaffLookupId
+      ? staffProfiles.find((s: any) => s?.userId === effectiveStaffLookupId)
+      : undefined;
+
+    const accountName = liveUser?.name ? String(liveUser.name) : binding.fullName;
+    const fullName = matchedStaff?.fullName
+      ? String(matchedStaff.fullName)
+      : hasLiveUserRecord
+        ? String(liveUser?.name || binding.matchedName || binding.fullName)
+        : String(binding.matchedName || binding.fullName);
+
+    const department =
+      matchedStaff?.departmentSection ||
+      (hasLiveUserRecord ? liveUser?.department : undefined) ||
+      matchedStaff?.room ||
+      binding.department;
+
+    const role =
+      matchedStaff?.title ||
+      matchedStaff?.role ||
+      (hasLiveUserRecord ? liveUser?.title || liveUser?.role : undefined) ||
+      binding.role;
+
+    const resolvedLinkedId =
+      matchedStaff?.userId ||
+      explicitLinkedId ||
+      (hasLiveUserRecord ? liveUser?.id : binding.linkedStaffUserId || binding.userId);
+
+    return {
+      userId: liveUser?.id || binding.userId,
+      accountName,
+      linkedStaffUserId: resolvedLinkedId ? String(resolvedLinkedId) : undefined,
+      fullName,
+      department,
+      role,
+      isAdminAccount,
+    };
+  }
+
   public async listPairingsForUser(
     requesterUserId: string,
     isAdmin: boolean
@@ -645,11 +712,20 @@ class TelegramAssistantManager {
     const list: Array<TelegramIdentityBinding & { senderId: string }> = [];
     for (const [senderId, binding] of this.telegramIdentityBindings.entries()) {
       if (!binding?.verified) continue;
-      if (!isAdmin && binding.userId !== requesterUserId && binding.linkedStaffUserId !== requesterUserId) {
+      const resolved = this.resolveDynamicBindingIdentity(binding);
+      if (
+        !isAdmin &&
+        binding.userId !== requesterUserId &&
+        resolved.linkedStaffUserId !== requesterUserId
+      ) {
         continue;
       }
       list.push({
         ...binding,
+        matchedName: resolved.fullName,
+        linkedStaffUserId: resolved.linkedStaffUserId,
+        department: resolved.department,
+        role: resolved.role,
         senderId,
       });
     }
@@ -688,6 +764,8 @@ class TelegramAssistantManager {
     userId?: string;
     linkedStaffUserId?: string;
     fullName: string;
+    accountName?: string;
+    isAdminAccount?: boolean;
     department?: string;
     role?: string;
     binding?: TelegramIdentityBinding;
@@ -695,19 +773,28 @@ class TelegramAssistantManager {
     const cleanId = senderId !== undefined && senderId !== null ? String(senderId).trim() : "";
     const binding = cleanId ? this.telegramIdentityBindings.get(cleanId) : undefined;
     if (binding && binding.verified === true) {
+      const resolved = this.resolveDynamicBindingIdentity(binding);
       return {
         isVerifiedTelegram: true,
-        userId: binding.userId,
-        linkedStaffUserId: binding.linkedStaffUserId || binding.userId,
-        fullName: binding.matchedName || binding.fullName,
-        department: binding.department,
-        role: binding.role,
-        binding,
+        userId: resolved.userId,
+        linkedStaffUserId: resolved.linkedStaffUserId,
+        fullName: resolved.fullName,
+        accountName: resolved.accountName,
+        isAdminAccount: resolved.isAdminAccount,
+        department: resolved.department,
+        role: resolved.role,
+        binding: {
+          ...binding,
+          matchedName: resolved.fullName,
+          linkedStaffUserId: resolved.linkedStaffUserId,
+          department: resolved.department,
+          role: resolved.role,
+        },
       };
     }
 
     if (cleanId) {
-      const { users } = extractArraysFromLiveContext(this.liveContext);
+      const { users, staffProfiles } = extractArraysFromLiveContext(this.liveContext);
       const explicitUser = users.find(
         (u: any) =>
           u?.status !== "Inactive" &&
@@ -715,13 +802,18 @@ class TelegramAssistantManager {
           String(u.telegramChatId).trim() === cleanId
       );
       if (explicitUser?.id) {
+        const linkedStaff = explicitUser.linkedStaffUserId
+          ? staffProfiles.find((s: any) => s?.userId === explicitUser.linkedStaffUserId)
+          : undefined;
         return {
           isVerifiedTelegram: true,
           userId: String(explicitUser.id),
-          linkedStaffUserId: String(explicitUser.linkedStaffUserId || explicitUser.id),
-          fullName: String(explicitUser.name || senderName || "Cán bộ CLS"),
-          department: explicitUser.department,
-          role: explicitUser.title || explicitUser.role,
+          linkedStaffUserId: String(linkedStaff?.userId || explicitUser.linkedStaffUserId || explicitUser.id),
+          fullName: String(linkedStaff?.fullName || explicitUser.name || senderName || "Cán bộ CLS"),
+          accountName: String(explicitUser.name || senderName || "Cán bộ CLS"),
+          isAdminAccount: explicitUser.role === "Admin" || explicitUser.id === "USR-ADMIN",
+          department: linkedStaff?.departmentSection || explicitUser.department,
+          role: linkedStaff?.title || explicitUser.title || explicitUser.role,
           binding,
         };
       }
@@ -1647,12 +1739,19 @@ class TelegramAssistantManager {
           chatType === "private" && redeem.binding.role
             ? `\n• Chức danh: ${redeem.binding.role}`
             : "";
+        const resolvedAfterRedeem = this.resolveTelegramActor(senderId ?? chatId, senderName);
+        const adminUnlinkedTip =
+          resolvedAfterRedeem.isAdminAccount &&
+          (!resolvedAfterRedeem.linkedStaffUserId ||
+            resolvedAfterRedeem.linkedStaffUserId === resolvedAfterRedeem.userId)
+            ? `\n\n💡 Lưu ý cho Admin: Tài khoản của bạn chưa gắn với hồ sơ nhân viên cụ thể. Hãy mở **Cài đặt → Cài Đặt Telegram Bot** (hoặc **Cấu Hình Hệ Thống**) để chọn tên của bạn, giúp Bot tra cứu phép năm và chấm công cá nhân chính xác.`
+            : "";
         await this.sendMessage(
           chatId,
           `✅ **Xác thực tài khoản Telegram thành công!**\n` +
             `• Tài khoản Telegram: **${senderName}** (ID \`${senderId ?? chatId}\`)\n` +
             `• Đã liên kết chính thức với hồ sơ: **${redeem.binding.matchedName || redeem.binding.fullName}**${roleNote}${unitNote}\n\n` +
-            `🔒 Hệ thống đã áp dụng đúng quyền truy cập RBAC theo tài khoản Web của bạn. Nhắn \`/toi\` để kiểm tra lại bất cứ lúc nào.`
+            `🔒 Hệ thống đã áp dụng đúng quyền truy cập RBAC theo tài khoản Web của bạn. Nhắn \`/toi\` để kiểm tra lại bất cứ lúc nào.${adminUnlinkedTip}`
         );
         this.totalAnswered += 1;
         return;
@@ -1667,24 +1766,40 @@ class TelegramAssistantManager {
             chatId,
             `🔒 **Yêu cầu xác thực OTP bảo mật**\n` +
               `Bot không còn cho phép tự khai báo họ tên qua tin nhắn để tránh mạo danh hồ sơ.\n\n` +
-              `👉 Vui lòng mở **Cài đặt → Telegram** trong ứng dụng Web CLS WorkHub để tạo mã OTP và gửi \`/xacthuc <MÃ_OTP>\`.`
+              `👉 Vui lòng mở **Cài đặt → Cài Đặt Telegram Bot** trong ứng dụng Web CLS WorkHub để tạo mã OTP và gửi \`/xacthuc <MÃ_OTP>\`.`
           );
           this.totalAnswered += 1;
           return;
         }
         const actorInfo = this.resolveTelegramActor(senderId, senderName);
+        const hasSeparateLinkedStaff = Boolean(
+          actorInfo.linkedStaffUserId &&
+            actorInfo.userId &&
+            actorInfo.linkedStaffUserId !== actorInfo.userId
+        );
+        const adminNeedStaffBindTip =
+          actorInfo.isVerifiedTelegram &&
+          actorInfo.isAdminAccount &&
+          !hasSeparateLinkedStaff
+            ? `\n💡 Gợi ý Admin: Bạn chưa gắn tài khoản Admin với hồ sơ nhân viên nào — hãy chọn tên của bạn tại **Cài đặt → Cài Đặt Telegram Bot** (hoặc **Phân Quyền Hệ Thống**) trên Web App.\n`
+            : "";
         await this.sendMessage(
           chatId,
           actorInfo.isVerifiedTelegram
             ? `👤 **Thông tin tài khoản đã xác thực:**\n` +
                 `• Telegram: **${senderName}** (ID \`${senderId}\`)\n` +
-                `• Hồ sơ Web liên kết: **${actorInfo.fullName}**${actorInfo.role ? ` (${actorInfo.role})` : ""}\n` +
+                `${
+                  hasSeparateLinkedStaff && actorInfo.accountName
+                    ? `• Tài khoản Web: **${actorInfo.accountName}** (${actorInfo.userId})\n• Hồ sơ nhân viên gắn kết: **${actorInfo.fullName}**${actorInfo.role ? ` (${actorInfo.role})` : ""}\n`
+                    : `• Hồ sơ Web liên kết: **${actorInfo.fullName}**${actorInfo.role ? ` (${actorInfo.role})` : ""}\n`
+                }` +
                 `${actorInfo.department ? `• Đơn vị: ${actorInfo.department}\n` : ""}` +
-                `• Trạng thái: ✅ **Đã xác thực OTP / Hệ thống**\n\n` +
+                `• Trạng thái: ✅ **Đã xác thực OTP / Hệ thống**\n` +
+                `${adminNeedStaffBindTip}\n` +
                 `Dùng \`/huy_lienket\` để gỡ liên kết hoặc tạo mã OTP mới trên Web rồi gửi \`/xacthuc <MÃ_OTP>\` để đổi tài khoản.`
             : `🔒 Tài khoản Telegram **${senderName}** (ID \`${senderId}\`) **chưa được xác thực**.\n\n` +
                 `• Hiện tại bạn chỉ xem được số liệu tổng hợp chung toàn khoa và tài liệu SOP.\n` +
-                `• Để mở tra cứu cá nhân & đúng phạm vi phân quyền của bạn, hãy mở **Cài đặt → Telegram** trên ứng dụng Web để tạo mã OTP, sau đó nhắn \`/xacthuc <MÃ_OTP>\`.`
+                `• Để mở tra cứu cá nhân & đúng phạm vi phân quyền của bạn, hãy mở **Cài đặt → Cài Đặt Telegram Bot** trên ứng dụng Web để tạo mã OTP, sau đó nhắn \`/xacthuc <MÃ_OTP>\`.`
         );
         this.totalAnswered += 1;
         return;

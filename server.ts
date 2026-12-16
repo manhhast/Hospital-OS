@@ -473,8 +473,15 @@ async function resolveAuthenticatedActorForHttp(req: express.Request, effectiveC
   if (!userName && effectiveContext?.currentUser?.name) {
     userName = String(effectiveContext.currentUser.name).trim();
   }
-  if (!linkedStaffUserId && effectiveContext?.currentUser?.linkedStaffUserId) {
-    linkedStaffUserId = String(effectiveContext.currentUser.linkedStaffUserId).trim();
+  if (!linkedStaffUserId && !isPostgresConfigured()) {
+    if (effectiveContext?.currentUser?.id === userId && effectiveContext?.currentUser?.linkedStaffUserId) {
+      linkedStaffUserId = String(effectiveContext.currentUser.linkedStaffUserId).trim();
+    } else if (Array.isArray(effectiveContext?.users) && userId) {
+      const ctxMatched = effectiveContext.users.find((u: any) => u?.id === userId);
+      if (ctxMatched?.linkedStaffUserId) {
+        linkedStaffUserId = String(ctxMatched.linkedStaffUserId).trim();
+      }
+    }
   }
 
   return {
@@ -505,6 +512,7 @@ app.post("/api/telegram/pairing-code", requireAppAuth, async (req, res) => {
         ...created,
         userId: actor.userId,
         userName: actor.userName,
+        linkedStaffUserId: actor.linkedStaffUserId,
       },
     });
   } catch (error: any) {
@@ -528,6 +536,7 @@ app.get("/api/telegram/pairing-status", requireAppAuth, async (req, res) => {
       data: {
         userId: actor.userId,
         userName: actor.userName,
+        linkedStaffUserId: actor.linkedStaffUserId,
         isAdmin,
         activeCode,
         pairings,

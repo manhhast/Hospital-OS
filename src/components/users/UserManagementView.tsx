@@ -14,6 +14,8 @@ import {
 } from '../../types/hospital';
 import { storageService } from '../../services/storageService';
 import { postgresSyncService } from '../../services/postgresSyncService';
+import { aiService } from '../../services/aiService';
+import { AdminStaffLinkPanel } from './AdminStaffLinkPanel';
 import {
   DEFAULT_TIER_PERMISSIONS,
   MANAGEMENT_TIER_META,
@@ -359,6 +361,11 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({ onShowTo
     };
 
     storageService.saveUser(updatedUser);
+    if (postgresSyncService.isActiveBackend()) {
+      void postgresSyncService.flushPendingSync().then(() => aiService.syncContextNow()).catch(() => {});
+    } else {
+      void aiService.syncContextNow().catch(() => {});
+    }
     onShowToast(
       'Cập nhật phân quyền thành công',
       `Đã lưu cấp bậc "${MANAGEMENT_TIER_META[editTier].shortLabel}" và phạm vi cho ${updatedUser.name}.`,
@@ -402,6 +409,10 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({ onShowTo
           <span>Thêm tài khoản</span>
         </button>
       </div>
+
+      {(actorAccess.isSystemAdmin || currentUser.id === 'USR-ADMIN' || Boolean(currentUser.linkedStaffUserId)) && (
+        <AdminStaffLinkPanel onShowToast={onShowToast} />
+      )}
 
       {/* Pending Reset Requests Alert Banner */}
       {pendingResetRequests.length > 0 && (

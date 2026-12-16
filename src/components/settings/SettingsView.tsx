@@ -39,6 +39,7 @@ import {
   DEFAULT_AUTO_LOCK_IDLE_SETTING,
   type AutoLockIdleSetting
 } from '../../utils/screenLockSync';
+import { AdminStaffLinkPanel } from '../users/AdminStaffLinkPanel';
 
 interface SettingsViewProps {
   onShowToast: (title: string, message: string, type: 'success' | 'error' | 'warning' | 'info') => void;
@@ -406,8 +407,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     handlePurgeTrialData();
   };
 
+  const activeSettingsUser = storageService.getCurrentUser();
+  const canShowSelfStaffLink =
+    activeSettingsUser.role === 'Admin' ||
+    activeSettingsUser.id === 'USR-ADMIN' ||
+    Boolean(activeSettingsUser.linkedStaffUserId);
+
   return (
     <div className="space-y-4 pb-8 animate-in fade-in duration-200 w-full">
+      {canShowSelfStaffLink && (
+        <AdminStaffLinkPanel onShowToast={onShowToast} />
+      )}
       <form onSubmit={handleSave} className="space-y-4">
         {/* THEME SELECTOR CARD */}
         <div className="bg-white dark:bg-slate-900 rounded-xl p-5 border border-[#DFE7F0] dark:border-slate-800 shadow-xs space-y-4">

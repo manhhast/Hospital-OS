@@ -36,6 +36,7 @@ import { storageService } from '../../services/storageService';
 import { postgresSyncService } from '../../services/postgresSyncService';
 import { aiService } from '../../services/aiService';
 import { isRateLimitCooldownActive } from '../../utils/networkRateLimit';
+import { AdminStaffLinkPanel } from '../users/AdminStaffLinkPanel';
 
 interface TelegramSettingsViewProps {
   onShowToast: (title: string, message: string, type: 'success' | 'error' | 'warning' | 'info') => void;
@@ -1023,17 +1024,35 @@ export const TelegramSettingsView: React.FC<TelegramSettingsViewProps> = ({ onSh
           </div>
         </div>
 
-        {activeOtpCode && (
+        <AdminStaffLinkPanel
+          variant="embedded"
+          showTelegramHint={true}
+          onShowToast={onShowToast}
+          onSaved={async () => {
+            await refreshPairingStatus();
+          }}
+        />
+
+        {activeOtpCode && (() => {
+          const otpLinkedStaff = activeOtpCode.linkedStaffUserId
+            ? storageService.getStaffProfiles().find(s => s.userId === activeOtpCode.linkedStaffUserId)
+            : undefined;
+          return (
           <div className="p-4 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/70 flex flex-col md:flex-row md:items-center justify-between gap-3">
             <div className="space-y-1">
-              <div className="flex items-center gap-2 text-xs font-bold text-emerald-900 dark:text-emerald-200">
+              <div className="flex flex-wrap items-center gap-2 text-xs font-bold text-emerald-900 dark:text-emerald-200">
                 <Clock className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
                 <span>
                   Mã OTP xác thực cá nhân · Còn hiệu lực{' '}
-                  <span className="font-mono">
+                  <span className="font-mono tabular-nums">
                     {Math.floor(otpRemainingSeconds / 60)}:{String(otpRemainingSeconds % 60).padStart(2, '0')}
                   </span>
                 </span>
+                {otpLinkedStaff && (
+                  <span className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+                    · Hồ sơ gắn kết: {otpLinkedStaff.fullName}
+                  </span>
+                )}
               </div>
               <div className="flex flex-wrap items-center gap-2 pt-0.5">
                 <code className="px-3 py-1 rounded-lg bg-white dark:bg-slate-900 border border-emerald-300 dark:border-emerald-700 font-mono text-base font-black tracking-widest text-emerald-700 dark:text-emerald-300">
@@ -1054,7 +1073,8 @@ export const TelegramSettingsView: React.FC<TelegramSettingsViewProps> = ({ onSh
               <span>Copy /xacthuc {activeOtpCode.code}</span>
             </button>
           </div>
-        )}
+          );
+        })()}
 
         <div className="space-y-2">
           <div className="text-xs font-bold text-[#263445] dark:text-slate-200 flex items-center justify-between">

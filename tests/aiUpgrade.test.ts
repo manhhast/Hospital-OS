@@ -563,4 +563,105 @@ describe('AI Upgrade Phase 3 Verification', () => {
     const pdfText = await extractTextFromBlobBuffer(pseudoPdf, 'atbx.pdf', 'application/pdf');
     assert.match(pdfText, /an toan buc xa/i);
   });
+
+  it('binds Admin account (USR-ADMIN) to a staff profile dynamically before and after Telegram OTP pairing while preserving Admin tier', async () => {
+    const fx = createFixtureDataset();
+    const adminSenderId = '777009999';
+    const prevLiveCtx = telegramManager.getLiveContext();
+    const adminStaff: StaffProfile = {
+      userId: 'NV-MANH-HA',
+      fullName: 'Nguyễn Mạnh Hà',
+      title: 'Trưởng khoa',
+      role: 'Manager',
+      departmentSection: 'Chẩn đoán hình ảnh',
+      room: 'Phòng chụp CT',
+      specialty: 'Chẩn đoán hình ảnh',
+      experienceYears: 12,
+      degrees: [],
+      certificates: [],
+      totalShiftsThisMonth: 0,
+      leaveBalanceDays: 12,
+      currentStatus: 'Đang làm việc',
+    };
+    const adminUser: Partial<User> = {
+      id: 'USR-ADMIN',
+      name: 'Quản trị viên',
+      role: 'Admin',
+      title: 'Quản trị ứng dụng',
+      department: 'Bộ phận CNTT & Quản trị Hệ thống',
+      managementLevel: 'admin',
+      status: 'Active',
+    };
+    const allStaff = [adminStaff, ...fx.staffProfiles.filter((s) => s.userId !== 'USR-ADMIN')];
+    const otherUsers = fx.users.filter((u) => u.id !== 'USR-ADMIN');
+
+    try {
+      // Phase 1: Admin pairs Telegram BEFORE linking to a staff profile
+      telegramManager.updateLiveContext({
+        users: [adminUser, ...otherUsers],
+        staff: { totalCount: allStaff.length, items: allStaff, leaveRequests: fx.leaveRequests },
+      });
+
+      const otp = await telegramManager.createPairingCodeForUser({
+        userId: 'USR-ADMIN',
+        userName: 'Quản trị viên',
+      });
+      const redeem = await telegramManager.redeemPairingCode(otp.code, {
+        senderId: adminSenderId,
+        telegramUsername: 'manhha_admin',
+      });
+      assert.equal(redeem.ok, true);
+
+      const beforeBind = telegramManager.resolveTelegramActor(adminSenderId, 'Mạnh Hà');
+      assert.equal(beforeBind.isVerifiedTelegram, true);
+      assert.equal(beforeBind.userId, 'USR-ADMIN');
+      assert.equal(beforeBind.linkedStaffUserId, 'USR-ADMIN');
+      assert.equal(beforeBind.isAdminAccount, true);
+
+      // Phase 2: Admin attaches themselves to Nguyễn Mạnh Hà on Web -> liveContext updates
+      telegramManager.updateLiveContext({
+        users: [{ ...adminUser, linkedStaffUserId: 'NV-MANH-HA' }, ...otherUsers],
+        staff: { totalCount: allStaff.length, items: allStaff, leaveRequests: fx.leaveRequests },
+      });
+
+      const afterBind = telegramManager.resolveTelegramActor(adminSenderId, 'Mạnh Hà');
+      assert.equal(afterBind.isVerifiedTelegram, true);
+      assert.equal(afterBind.userId, 'USR-ADMIN');
+      assert.equal(afterBind.linkedStaffUserId, 'NV-MANH-HA');
+      assert.equal(afterBind.fullName, 'Nguyễn Mạnh Hà');
+      assert.equal(afterBind.accountName, 'Quản trị viên');
+
+      const pairings = await telegramManager.listPairingsForUser('USR-ADMIN', true);
+      const mine = pairings.find((p) => p.senderId === adminSenderId);
+      assert.ok(mine);
+      assert.equal(mine?.matchedName, 'Nguyễn Mạnh Hà');
+      assert.equal(mine?.linkedStaffUserId, 'NV-MANH-HA');
+
+      // RBAC scope preserves Admin tier + binds linkedStaffUserId
+      const adminBoundScope = buildAiActorScopeFromInputs({
+        channel: 'telegram',
+        userId: afterBind.userId,
+        userName: afterBind.fullName,
+        linkedStaffUserId: afterBind.linkedStaffUserId,
+        isVerifiedTelegram: true,
+        chatType: 'private',
+        users: [{ ...adminUser, linkedStaffUserId: 'NV-MANH-HA' }],
+        staffProfiles: allStaff,
+      });
+      assert.equal(adminBoundScope.isSystemAdmin, true);
+      assert.equal(adminBoundScope.linkedStaffUserId, 'NV-MANH-HA');
+
+      // Phase 3: Unlinking resets dynamically without requiring re-OTP
+      telegramManager.updateLiveContext({
+        users: [adminUser, ...otherUsers],
+        staff: { totalCount: allStaff.length, items: allStaff, leaveRequests: fx.leaveRequests },
+      });
+      const afterUnbind = telegramManager.resolveTelegramActor(adminSenderId, 'Mạnh Hà');
+      assert.equal(afterUnbind.linkedStaffUserId, 'USR-ADMIN');
+      assert.equal(afterUnbind.fullName, 'Quản trị viên');
+    } finally {
+      await telegramManager.revokePairing(adminSenderId, 'USR-ADMIN', true).catch(() => {});
+      telegramManager.updateLiveContext(prevLiveCtx);
+    }
+  });
 });

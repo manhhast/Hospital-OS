@@ -654,6 +654,17 @@ export const Header: React.FC<HeaderProps> = ({
                         ? 'Quản trị hệ thống'
                         : `${currentUser.title || 'Cán bộ'} · ${currentUser.department || 'Khoa CLS'}`}
                     </div>
+                    {currentUser.linkedStaffUserId && (() => {
+                      const linkedProfile = storageService
+                        .getStaffProfiles()
+                        .find((s) => s.userId === currentUser.linkedStaffUserId);
+                      if (!linkedProfile) return null;
+                      return (
+                        <div className="text-[11px] font-medium text-[#155A9C] dark:text-blue-400 truncate mt-0.5">
+                          Hồ sơ gắn kết: {linkedProfile.fullName}
+                        </div>
+                      );
+                    })()}
                   </div>
                 </div>
                 <span className={`px-2 py-0.5 text-[10px] font-bold rounded-md shrink-0 ${getRoleBadgeColor(currentUser.role)}`}>

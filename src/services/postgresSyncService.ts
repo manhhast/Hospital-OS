@@ -1864,12 +1864,14 @@ class PostgresSyncService {
   private async flushFailedRetries(useKeepalive = false): Promise<void> {
     if (!this.state.configured || !this.state.authenticated) return;
 
+    const tasks: Array<Promise<unknown>> = [];
+
     if (this.pendingMutationsTimer !== null) {
       window.clearTimeout(this.pendingMutationsTimer);
       this.pendingMutationsTimer = null;
     }
     if (this.pendingEntityOps.size > 0) {
-      void this.flushEntityMutations(useKeepalive).catch(() => {});
+      tasks.push(this.flushEntityMutations(useKeepalive).catch(() => {}));
     }
 
     const pendingBucketKeys = Object.keys(this.pendingBucketTimers) as CloudBucketKey[];
@@ -1878,13 +1880,13 @@ class PostgresSyncService {
       if (t) window.clearTimeout(t);
       delete this.pendingBucketTimers[bucketKey];
       const items = storageService.getBucketItemsForCloud(bucketKey);
-      void this.pushBucket(bucketKey, items, useKeepalive).catch(() => {});
+      tasks.push(this.pushBucket(bucketKey, items, useKeepalive).catch(() => {}));
     }
 
     const retryKeys = Array.from(this.failedRetryBuckets);
     for (const bucketKey of retryKeys) {
       const items = storageService.getBucketItemsForCloud(bucketKey);
-      void this.pushBucket(bucketKey, items, useKeepalive).catch(() => {});
+      tasks.push(this.pushBucket(bucketKey, items, useKeepalive).catch(() => {}));
     }
 
     const pendingCellKeys = Object.keys(this.pendingCellTimers);
@@ -1895,14 +1897,16 @@ class PostgresSyncService {
       const entry = this.pendingCellPayloads[archiveKey];
       delete this.pendingCellPayloads[archiveKey];
       if (entry) {
-        void this.pushReportCells(
-          archiveKey,
-          entry.year,
-          entry.monthKey,
-          Array.from(entry.cells.values()),
-          entry.fullItems,
-          useKeepalive
-        ).catch(() => {});
+        tasks.push(
+          this.pushReportCells(
+            archiveKey,
+            entry.year,
+            entry.monthKey,
+            Array.from(entry.cells.values()),
+            entry.fullItems,
+            useKeepalive
+          ).catch(() => {})
+        );
       }
     }
 
@@ -1914,10 +1918,17 @@ class PostgresSyncService {
       const payload = this.pendingReportPayloads[archiveKey];
       delete this.pendingReportPayloads[archiveKey];
       if (payload) {
-        void this.pushReportArchive(payload.year, payload.monthKey, payload.items, useKeepalive).catch(() => {});
+        tasks.push(
+          this.pushReportArchive(payload.year, payload.monthKey, payload.items, useKeepalive).catch(() => {})
+        );
       }
     }
     this.updatePendingChangesCount();
+
+    if (!useKeepalive && tasks.length > 0) {
+      await Promise.allSettled(tasks);
+      this.updatePendingChangesCount();
+    }
   }
 
   private startPolling(): void {
