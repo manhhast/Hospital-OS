@@ -3197,6 +3197,18 @@ export function validatePreferenceValue(
     return { valid: false, error: "Giá trị giao diện (theme_mode) không hợp lệ." };
   }
 
+  if (prefKey === "font_scale") {
+    if (
+      rawValue === "small" ||
+      rawValue === "normal" ||
+      rawValue === "large" ||
+      rawValue === "xlarge"
+    ) {
+      return { valid: true, value: rawValue };
+    }
+    return { valid: false, error: "Giá trị cỡ chữ (font_scale) không hợp lệ." };
+  }
+
   if (prefKey === "auto_lock_idle") {
     if (!rawValue || typeof rawValue !== "object" || Array.isArray(rawValue)) {
       return { valid: false, error: "Cấu hình tự động khóa màn hình không hợp lệ." };
@@ -5697,6 +5709,7 @@ export function registerPostgresSyncRoutes(app: Express): void {
     "pinned_clinical_services",
     "recent_searches",
     "theme_mode",
+    "font_scale",
     "known_report_years",
     "auto_lock_idle",
   ]);

@@ -4,7 +4,7 @@ import {
   Plus, CheckCircle2, AlertTriangle, Hospital, Activity, KeyRound, LogIn,
   X, FileText, CheckSquare, Wrench, Building2, Clock, Users, ArrowRight,
   Sparkles, Command, ChevronRight, LogOut, ArrowLeftRight, Send, BellRing,
-  Cloud, CloudOff, RefreshCw, Lock, Menu, Download
+  Cloud, CloudOff, RefreshCw, Lock, Menu, Download, Type
 } from 'lucide-react';
 import { usePWAInstall } from '../../hooks/usePWAInstall';
 import { storageService } from '../../services/storageService';
@@ -23,6 +23,12 @@ import {
   DEFAULT_AUTO_LOCK_IDLE_SETTING,
   type AutoLockIdleSetting
 } from '../../utils/screenLockSync';
+import {
+  DEFAULT_FONT_SCALE,
+  FONT_SCALE_PRESETS,
+  getFontScalePreset,
+  type FontScaleMode
+} from '../../utils/fontScale';
 import headerClsBackdrop from '../../assets/images/header_cls_backdrop_1796218376187.jpg';
 
 interface HeaderProps {
@@ -34,6 +40,8 @@ interface HeaderProps {
   onToggleTheme: () => void;
   onChangeThemeMode?: (mode: 'light' | 'dark' | 'system') => void;
   themeMode?: 'light' | 'dark' | 'system';
+  fontScale?: FontScaleMode;
+  onChangeFontScale?: (mode: FontScaleMode) => void;
   isDarkMode: boolean;
   activeModule: string;
   onOpenAuth: (mode: 'login' | 'change-password' | 'forgot-password') => void;
@@ -54,6 +62,8 @@ export const Header: React.FC<HeaderProps> = ({
   onToggleTheme,
   onChangeThemeMode,
   themeMode = 'system',
+  fontScale = DEFAULT_FONT_SCALE,
+  onChangeFontScale,
   isDarkMode,
   activeModule,
   onOpenAuth,
@@ -815,6 +825,44 @@ export const Header: React.FC<HeaderProps> = ({
                         );
                       })}
                     </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Personal Font Size Scale Quick Setting */}
+              {onChangeFontScale && (
+                <div className="mb-3 p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200/80 dark:border-slate-700/80 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <Type className="w-3.5 h-3.5 text-[#1976D2] dark:text-sky-400 shrink-0" />
+                      <span className="text-[11px] font-bold text-slate-700 dark:text-slate-200 truncate">
+                        Cỡ chữ hiển thị
+                      </span>
+                    </div>
+                    <span className="text-[10.5px] font-bold text-[#155A9C] dark:text-sky-300 tabular-nums shrink-0">
+                      {getFontScalePreset(fontScale).percentLabel}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-4 gap-1">
+                    {FONT_SCALE_PRESETS.map((preset) => {
+                      const selected = fontScale === preset.id;
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          onClick={() => onChangeFontScale(preset.id)}
+                          aria-pressed={selected}
+                          className={`py-1 px-1.5 rounded-md text-[10.5px] font-bold border transition-colors cursor-pointer ${
+                            selected
+                              ? 'bg-[#1976D2] text-white border-[#1976D2]'
+                              : 'bg-white text-slate-600 border-slate-200 hover:border-[#1976D2]/40 dark:bg-slate-900 dark:text-slate-300 dark:border-slate-700'
+                          }`}
+                          title={`${preset.label} (${preset.percentLabel})`}
+                        >
+                          {preset.shortLabel}
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
               )}

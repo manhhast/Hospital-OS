@@ -2,6 +2,9 @@ import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import './index.css';
 import './services/pwaInstallService';
+import { applyFontScaleToDocument, readLocalFontScale } from './utils/fontScale';
+
+applyFontScaleToDocument(readLocalFontScale());
 
 async function ensureDevRefreshSafety(): Promise<boolean> {
   if (typeof window === 'undefined') return true;

@@ -99,6 +99,15 @@ import {
   isRateLimitCooldownActive,
   markHttpRateLimited
 } from './utils/networkRateLimit';
+import {
+  applyFontScaleToDocument,
+  FONT_SCALE_STORAGE_KEY,
+  getFontScalePreset,
+  normalizeFontScale,
+  readLocalFontScale,
+  writeLocalFontScale,
+  type FontScaleMode
+} from './utils/fontScale';
 import { ToastMessage, TaskItem, DocumentItem, NotificationLog, User } from './types/hospital';
 
 const ADMIN_ONLY_MODULES: string[] = CONFIG_MODULE_IDS;
@@ -152,6 +161,12 @@ export default function App() {
     }
     const settings = storageService.getSettings();
     return settings.theme === 'dark' ? 'dark' : 'light';
+  });
+
+  const [fontScale, setFontScale] = useState<FontScaleMode>(() => {
+    const serverPref = postgresSyncService.getPreference('font_scale');
+    if (serverPref !== undefined) return normalizeFontScale(serverPref);
+    return readLocalFontScale();
   });
 
   const [isSystemDark, setIsSystemDark] = useState<boolean>(() => {
@@ -213,6 +228,22 @@ export default function App() {
       system: 'Giao diện Theo hệ thống'
     };
     showToast('Chủ đề giao diện', `Đã chuyển sang ${modeLabels[newMode]}`, 'info');
+  };
+
+  useEffect(() => {
+    applyFontScaleToDocument(fontScale);
+  }, [fontScale]);
+
+  const handleFontScaleChange = (nextScale: FontScaleMode) => {
+    const normalized = normalizeFontScale(nextScale);
+    setFontScale(normalized);
+    applyFontScaleToDocument(normalized);
+    writeLocalFontScale(normalized);
+    if (postgresSyncService.isActiveBackend()) {
+      void postgresSyncService.savePreference('font_scale', normalized);
+    }
+    const preset = getFontScalePreset(normalized);
+    showToast('Cỡ chữ hiển thị', `Đã chuyển sang cỡ chữ ${preset.label} (${preset.percentLabel})`, 'info');
   };
 
   // Auth Modal & Quick Lock State (initialized synchronously from verified persistent lock record)
@@ -358,6 +389,12 @@ export default function App() {
       const prefTheme = postgresSyncService.getPreference<'light' | 'dark' | 'system'>('theme_mode');
       if (prefTheme === 'light' || prefTheme === 'dark' || prefTheme === 'system') {
         setThemeMode(prefTheme);
+      }
+      const prefFontScale = postgresSyncService.getPreference('font_scale');
+      if (prefFontScale !== undefined) {
+        const normalizedScale = normalizeFontScale(prefFontScale);
+        setFontScale(normalizedScale);
+        writeLocalFontScale(normalizedScale);
       }
       const prefAutoLock = postgresSyncService.getPreference('auto_lock_idle');
       if (prefAutoLock !== undefined) {
@@ -518,6 +555,8 @@ export default function App() {
             currentUserRef.current.id
           )
         );
+      } else if (e.key === FONT_SCALE_STORAGE_KEY && e.newValue) {
+        setFontScale(normalizeFontScale(e.newValue));
       }
     };
     window.addEventListener(REPORT_ARCHIVE_UPDATED_EVENT, handleReportArchiveUpdated);
@@ -1067,6 +1106,8 @@ export default function App() {
           }}
           onChangeThemeMode={handleThemeModeChange}
           themeMode={themeMode}
+          fontScale={fontScale}
+          onChangeFontScale={handleFontScaleChange}
           isDarkMode={isDarkMode}
           activeModule={activeModule}
           onOpenAuth={(mode) => {
@@ -1258,6 +1299,8 @@ export default function App() {
               onConfirmAction={triggerConfirm}
               themeMode={themeMode}
               onChangeThemeMode={handleThemeModeChange}
+              fontScale={fontScale}
+              onChangeFontScale={handleFontScaleChange}
               autoLockIdleSetting={autoLockIdleSetting}
               onChangeAutoLockIdleSetting={handleChangeAutoLockIdleSetting}
             />

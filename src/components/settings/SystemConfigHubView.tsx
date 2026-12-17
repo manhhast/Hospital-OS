@@ -20,6 +20,7 @@ import { TelegramSettingsView } from './TelegramSettingsView';
 import { AuditLogView } from '../audit/AuditLogView';
 import { GASArchitectureView } from '../gas/GASArchitectureView';
 import type { AutoLockIdleSetting } from '../../utils/screenLockSync';
+import { DEFAULT_FONT_SCALE, type FontScaleMode } from '../../utils/fontScale';
 
 import { CONFIG_MODULE_IDS, type ConfigModuleId } from '../../utils/moduleIds';
 export { CONFIG_MODULE_IDS, type ConfigModuleId };
@@ -89,6 +90,8 @@ interface SystemConfigHubViewProps {
   onConfirmAction: (title: string, message: string, onConfirm: () => void, isDanger?: boolean) => void;
   themeMode: 'light' | 'dark' | 'system';
   onChangeThemeMode: (mode: 'light' | 'dark' | 'system') => void;
+  fontScale?: FontScaleMode;
+  onChangeFontScale?: (mode: FontScaleMode) => void;
   autoLockIdleSetting: AutoLockIdleSetting;
   onChangeAutoLockIdleSetting: (next: AutoLockIdleSetting) => void;
 }
@@ -102,6 +105,8 @@ export const SystemConfigHubView: React.FC<SystemConfigHubViewProps> = ({
   onConfirmAction,
   themeMode,
   onChangeThemeMode,
+  fontScale = DEFAULT_FONT_SCALE,
+  onChangeFontScale,
   autoLockIdleSetting,
   onChangeAutoLockIdleSetting
 }) => {
@@ -206,6 +211,8 @@ export const SystemConfigHubView: React.FC<SystemConfigHubViewProps> = ({
             onConfirmAction={onConfirmAction}
             themeMode={themeMode}
             onChangeThemeMode={onChangeThemeMode}
+            fontScale={fontScale}
+            onChangeFontScale={onChangeFontScale}
             autoLockIdleSetting={autoLockIdleSetting}
             onChangeAutoLockIdleSetting={onChangeAutoLockIdleSetting}
             onNavigateConfigTab={onSelectTab}

@@ -4,7 +4,7 @@ import {
   FileSpreadsheet, Link, Sun, Moon, Monitor, Palette, CheckCircle2, Trash2, 
   PlayCircle, Layers, Building2, UserCheck, Stethoscope, Calendar, Lock,
   Cloud, CloudOff, UploadCloud, DownloadCloud, LogOut,
-  Bot, Send, Check, Smartphone, Download, ExternalLink, Copy, Code2
+  Bot, Send, Check, Smartphone, Download, ExternalLink, Copy, Code2, Type, RotateCcw
 } from 'lucide-react';
 import { AppSettings } from '../../types/hospital';
 import { TelegramBotStatus } from '../../types/aiEcosystem';
@@ -39,6 +39,12 @@ import {
   DEFAULT_AUTO_LOCK_IDLE_SETTING,
   type AutoLockIdleSetting
 } from '../../utils/screenLockSync';
+import {
+  DEFAULT_FONT_SCALE,
+  FONT_SCALE_PRESETS,
+  getFontScalePreset,
+  type FontScaleMode
+} from '../../utils/fontScale';
 import { AdminStaffLinkPanel } from '../users/AdminStaffLinkPanel';
 
 interface SettingsViewProps {
@@ -46,6 +52,8 @@ interface SettingsViewProps {
   onConfirmAction: (title: string, message: string, onConfirm: () => void, isDanger?: boolean) => void;
   themeMode?: 'light' | 'dark' | 'system';
   onChangeThemeMode?: (mode: 'light' | 'dark' | 'system') => void;
+  fontScale?: FontScaleMode;
+  onChangeFontScale?: (mode: FontScaleMode) => void;
   autoLockIdleSetting?: AutoLockIdleSetting;
   onChangeAutoLockIdleSetting?: (next: AutoLockIdleSetting) => void;
   onNavigateConfigTab?: (tab: 'telegram') => void;
@@ -56,6 +64,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onConfirmAction,
   themeMode = 'system',
   onChangeThemeMode,
+  fontScale = DEFAULT_FONT_SCALE,
+  onChangeFontScale,
   autoLockIdleSetting = DEFAULT_AUTO_LOCK_IDLE_SETTING,
   onChangeAutoLockIdleSetting,
   onNavigateConfigTab
@@ -528,6 +538,96 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <p className="text-[11px] text-[#718096] dark:text-slate-400 mt-0.5">Tự động đồng bộ với chế độ Sáng/Tối của hệ điều hành thiết bị</p>
               </div>
             </button>
+          </div>
+
+          {/* Font Size Scale Selector */}
+          <div className="pt-4 mt-2 border-t border-[#DFE7F0] dark:border-slate-800 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Type className="w-4 h-4 text-[#1976D2] dark:text-blue-400 shrink-0" />
+                <div>
+                  <div className="text-xs font-bold text-[#263445] dark:text-slate-100">
+                    Cỡ chữ hiển thị giao diện
+                  </div>
+                  <p className="text-[11px] text-[#718096] dark:text-slate-400">
+                    Áp dụng tức thì cho văn bản, bảng biểu, biểu mẫu và tự động đồng bộ theo tài khoản của bạn.
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <span className="text-[11px] font-bold px-2.5 py-0.5 bg-[#EAF4FF] text-[#155A9C] dark:bg-blue-950 dark:text-blue-300 rounded-md border border-[#1976D2]/25 tabular-nums">
+                  {getFontScalePreset(fontScale).label} · {getFontScalePreset(fontScale).percentLabel}
+                </span>
+                {fontScale !== DEFAULT_FONT_SCALE && (
+                  <button
+                    type="button"
+                    onClick={() => onChangeFontScale?.(DEFAULT_FONT_SCALE)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-semibold border border-[#DFE7F0] dark:border-slate-700 bg-[#F4F7FB] dark:bg-slate-800 text-[#263445] dark:text-slate-200 hover:bg-[#EAF4FF] dark:hover:bg-slate-700 cursor-pointer"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    <span>Mặc định</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+              {FONT_SCALE_PRESETS.map((preset) => {
+                const isSelected = fontScale === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() => onChangeFontScale?.(preset.id)}
+                    aria-pressed={isSelected}
+                    className={`p-3 rounded-xl border text-left transition-all flex flex-col justify-between cursor-pointer ${
+                      isSelected
+                        ? 'border-[#1976D2] bg-[#EAF4FF]/60 dark:bg-blue-950/25 ring-1 ring-[#1976D2]/30'
+                        : 'border-[#DFE7F0] dark:border-slate-800 hover:border-[#1976D2]/50 dark:hover:border-slate-700 bg-[#F4F7FB] dark:bg-slate-800/40'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span
+                        className={`inline-flex items-center justify-center px-2 py-1 rounded-lg font-bold tabular-nums ${
+                          isSelected
+                            ? 'bg-[#1976D2] text-white'
+                            : 'bg-white dark:bg-slate-900 text-[#155A9C] dark:text-blue-300 border border-[#DFE7F0] dark:border-slate-700'
+                        }`}
+                      >
+                        Aa · {preset.percentLabel}
+                      </span>
+                      {isSelected && (
+                        <span className="text-[10px] font-bold px-2 py-0.5 bg-[#1976D2] text-white rounded">
+                          Đang chọn
+                        </span>
+                      )}
+                    </div>
+                    <div className="mt-2.5">
+                      <div className="text-xs font-bold text-[#263445] dark:text-slate-200">
+                        {preset.label}
+                      </div>
+                      <p className="text-[11px] text-[#718096] dark:text-slate-400 mt-0.5 leading-snug">
+                        {preset.description}
+                      </p>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="p-3 rounded-xl bg-[#F4F7FB] dark:bg-slate-800/50 border border-[#DFE7F0] dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div className="text-[11px] font-bold uppercase tracking-wide text-[#718096] dark:text-slate-400">
+                  Xem trước cỡ chữ thực tế
+                </div>
+                <p className="text-sm font-semibold text-[#263445] dark:text-slate-100 mt-0.5">
+                  Khoa Cận Lâm Sàng — Ca chụp CT Scanner: 48 ca · Trạng thái thiết bị: Hoạt động bình thường.
+                </p>
+                <p className="text-xs text-[#5C6F84] dark:text-slate-300 mt-0.5">
+                  Nội dung chi tiết bảng phân công trực, chấm công và chỉ số xét nghiệm sẽ co giãn theo tỷ lệ {getFontScalePreset(fontScale).percentLabel}.
+                </p>
+              </div>
+            </div>
           </div>
         </div>
 

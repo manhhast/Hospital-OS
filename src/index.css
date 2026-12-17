@@ -51,7 +51,24 @@
 
   html {
     color-scheme: light;
+    font-size: 16px;
     transition: background-color 0.15s ease, color 0.15s ease;
+  }
+
+  html.font-scale-small {
+    font-size: 14.5px;
+  }
+
+  html.font-scale-normal {
+    font-size: 16px;
+  }
+
+  html.font-scale-large {
+    font-size: 18px;
+  }
+
+  html.font-scale-xlarge {
+    font-size: 20px;
   }
 
   html.dark {
@@ -62,7 +79,7 @@
     background-color: var(--color-bg-primary);
     color: var(--color-text-primary);
     font-family: var(--font-sans);
-    font-size: 13px;
+    font-size: 0.8125rem;
     line-height: 1.5;
     overflow-x: clip;
     -webkit-font-smoothing: antialiased;
