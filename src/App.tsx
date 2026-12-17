@@ -3,7 +3,7 @@
  * Built with React, Tailwind CSS, Lucide Icons, Recharts, SheetJS & jsPDF
  */
 
-import React, { useState, useEffect, useRef } from 'react';
+import React, { Suspense, lazy, useState, useEffect, useRef } from 'react';
 import { CloudOff, RefreshCw, WifiOff, X } from 'lucide-react';
 import { ErrorBoundary } from './components/common/ErrorBoundary';
 import { Header } from './components/common/Header';
@@ -15,21 +15,51 @@ import { GlobalSearchModal } from './components/common/GlobalSearchModal';
 import { MobileBottomNav } from './components/pwa/MobileBottomNav';
 import { PWAInstallDialog } from './components/pwa/PWAInstallDialog';
 import { DashboardView } from './components/dashboard/DashboardView';
-import { TaskManagementView } from './components/tasks/TaskManagementView';
-import { DocumentManagementView } from './components/documents/DocumentManagementView';
-import { SystemConfigHubView, CONFIG_MODULE_IDS, ConfigModuleId } from './components/settings/SystemConfigHubView';
-import { ScheduleView } from './components/schedule/ScheduleView';
-import { WeeklyRosterView } from './components/schedule/WeeklyRosterView';
-import { DiscussionView } from './components/discussion/DiscussionView';
-import { EquipmentManagementView } from './components/equipment/EquipmentManagementView';
-import { RoomManagementView } from './components/rooms/RoomManagementView';
-import { StaffManagementView } from './components/hr/StaffManagementView';
-import { MeetingManagementView } from './components/meetings/MeetingManagementView';
-import { ReportsAnalyticsView } from './components/reports/ReportsAnalyticsView';
-import { SyncHistoryView } from './components/reports/SyncHistoryView';
-import { AIEcosystemView } from './components/ai/AIEcosystemView';
-import { AttendanceHubView, ATTENDANCE_MODULE_IDS } from './components/attendance/AttendanceHubView';
+import { ATTENDANCE_MODULE_IDS, CONFIG_MODULE_IDS, type ConfigModuleId } from './utils/moduleIds';
 import type { AttendanceModuleId } from './types/attendance';
+
+const TaskManagementView = lazy(() =>
+  import('./components/tasks/TaskManagementView').then((m) => ({ default: m.TaskManagementView }))
+);
+const DocumentManagementView = lazy(() =>
+  import('./components/documents/DocumentManagementView').then((m) => ({ default: m.DocumentManagementView }))
+);
+const SystemConfigHubView = lazy(() =>
+  import('./components/settings/SystemConfigHubView').then((m) => ({ default: m.SystemConfigHubView }))
+);
+const ScheduleView = lazy(() =>
+  import('./components/schedule/ScheduleView').then((m) => ({ default: m.ScheduleView }))
+);
+const WeeklyRosterView = lazy(() =>
+  import('./components/schedule/WeeklyRosterView').then((m) => ({ default: m.WeeklyRosterView }))
+);
+const DiscussionView = lazy(() =>
+  import('./components/discussion/DiscussionView').then((m) => ({ default: m.DiscussionView }))
+);
+const EquipmentManagementView = lazy(() =>
+  import('./components/equipment/EquipmentManagementView').then((m) => ({ default: m.EquipmentManagementView }))
+);
+const RoomManagementView = lazy(() =>
+  import('./components/rooms/RoomManagementView').then((m) => ({ default: m.RoomManagementView }))
+);
+const StaffManagementView = lazy(() =>
+  import('./components/hr/StaffManagementView').then((m) => ({ default: m.StaffManagementView }))
+);
+const MeetingManagementView = lazy(() =>
+  import('./components/meetings/MeetingManagementView').then((m) => ({ default: m.MeetingManagementView }))
+);
+const ReportsAnalyticsView = lazy(() =>
+  import('./components/reports/ReportsAnalyticsView').then((m) => ({ default: m.ReportsAnalyticsView }))
+);
+const SyncHistoryView = lazy(() =>
+  import('./components/reports/SyncHistoryView').then((m) => ({ default: m.SyncHistoryView }))
+);
+const AIEcosystemView = lazy(() =>
+  import('./components/ai/AIEcosystemView').then((m) => ({ default: m.AIEcosystemView }))
+);
+const AttendanceHubView = lazy(() =>
+  import('./components/attendance/AttendanceHubView').then((m) => ({ default: m.AttendanceHubView }))
+);
 import { AuthModal } from './components/auth/AuthModal';
 import { LoginScreen } from './components/auth/LoginScreen';
 import { QuickLockScreen } from './components/auth/QuickLockScreen';
@@ -1103,6 +1133,16 @@ export default function App() {
 
         <main className="flex-1 md:overflow-y-auto p-3 sm:p-3.5 md:p-4 pb-[calc(5.25rem+env(safe-area-inset-bottom))] md:pb-4 custom-scrollbar print:overflow-visible print:p-0">
           <ErrorBoundary fallbackTitle="Không thể hiển thị phân hệ này">
+          <Suspense
+            fallback={
+              <div className="flex items-center justify-center py-16">
+                <div className="flex items-center gap-2.5 text-xs font-semibold text-[#5C6F84] dark:text-slate-300 bg-white dark:bg-slate-900 border border-[#DFE7F0] dark:border-slate-800 rounded-xl px-4 py-3 shadow-2xs">
+                  <RefreshCw className="w-4 h-4 text-[#1976D2] animate-spin" />
+                  <span>Đang tải phân hệ...</span>
+                </div>
+              </div>
+            }
+          >
           {activeModule === 'dashboard' && (
             <DashboardView
               tasks={tasks}
@@ -1222,6 +1262,7 @@ export default function App() {
               onChangeAutoLockIdleSetting={handleChangeAutoLockIdleSetting}
             />
           )}
+          </Suspense>
           </ErrorBoundary>
         </main>
       </div>

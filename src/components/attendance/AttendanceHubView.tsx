@@ -34,15 +34,8 @@ import { AttendanceReportsTab } from './AttendanceReportsTab';
 import { AttendanceSymbolDictionaryTab } from './AttendanceSymbolDictionaryTab';
 import { AttendanceSettingsTab } from './AttendanceSettingsTab';
 
-export const ATTENDANCE_MODULE_IDS: AttendanceModuleId[] = [
-  'attendance-overview',
-  'attendance-monthly',
-  'attendance-leave-balances',
-  'attendance-leave-requests',
-  'attendance-reports',
-  'attendance-symbols',
-  'attendance-settings',
-];
+import { ATTENDANCE_MODULE_IDS } from '../../utils/moduleIds';
+export { ATTENDANCE_MODULE_IDS };
 
 interface AttendanceHubViewProps {
   activeModule: AttendanceModuleId;

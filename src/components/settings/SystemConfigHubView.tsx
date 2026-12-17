@@ -21,24 +21,8 @@ import { AuditLogView } from '../audit/AuditLogView';
 import { GASArchitectureView } from '../gas/GASArchitectureView';
 import type { AutoLockIdleSetting } from '../../utils/screenLockSync';
 
-export type ConfigModuleId =
-  | 'settings'
-  | 'telegram'
-  | 'users'
-  | 'notifications'
-  | 'integration'
-  | 'audit'
-  | 'gas-architecture';
-
-export const CONFIG_MODULE_IDS: ConfigModuleId[] = [
-  'integration',
-  'notifications',
-  'users',
-  'settings',
-  'telegram',
-  'audit',
-  'gas-architecture'
-];
+import { CONFIG_MODULE_IDS, type ConfigModuleId } from '../../utils/moduleIds';
+export { CONFIG_MODULE_IDS, type ConfigModuleId };
 
 interface ConfigMenuItem {
   id: ConfigModuleId;

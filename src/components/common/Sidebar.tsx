@@ -44,7 +44,7 @@ import {
 import { usePWAInstall } from '../../hooks/usePWAInstall';
 import { storageService } from '../../services/storageService';
 import { User } from '../../types/hospital';
-import { CONFIG_MODULE_IDS } from '../settings/SystemConfigHubView';
+import { CONFIG_MODULE_IDS } from '../../utils/moduleIds';
 import { resolveEffectiveUserAccess } from '../../utils/rbac';
 import {
   DEFAULT_PINNED_MENU_IDS,

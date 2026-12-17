@@ -1,6 +1,6 @@
 import React from 'react';
 import { ChevronRight, Home, ShieldCheck } from 'lucide-react';
-import { CONFIG_MODULE_IDS } from '../settings/SystemConfigHubView';
+import { CONFIG_MODULE_IDS } from '../../utils/moduleIds';
 
 interface BreadcrumbBarProps {
   activeModule: string;
