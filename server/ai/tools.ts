@@ -230,14 +230,26 @@ export const AI_FUNCTION_DECLARATIONS: FunctionDeclaration[] = [
   {
     name: 'query_attendance_and_leave',
     description:
-      'Tra cứu dữ liệu phép năm (Quỹ phép, Đã nghỉ cả ngày/nửa ngày, Chờ duyệt, Còn lại khớp Web UI), chi tiết các tháng trong bảng chấm công, và lịch sử đơn nghỉ phép (Phép năm, Nghỉ không lương, Nghỉ bù...). Luôn tự động lọc theo quyền RBAC của người hỏi.',
+      'Tra cứu dữ liệu phép năm (Quỹ phép, Đã nghỉ cả ngày/nửa ngày, Chờ duyệt, Còn lại khớp Web UI), chi tiết các tháng trong bảng chấm công, và lịch đăng ký nghỉ phép theo khoảng ngày hoặc theo nhân sự. Luôn tự động lọc theo quyền RBAC của người hỏi.',
     parameters: {
       type: Type.OBJECT,
       properties: {
         personQuery: {
           type: Type.STRING,
           description:
-            'Họ tên đầy đủ hoặc một phần tên nhân sự (vd: "Nguyễn Ánh Dương" hoặc "Ánh Dương"). Bỏ trống nếu hỏi tổng hợp người nghỉ hôm nay hoặc chính mình.',
+            'Họ tên đầy đủ hoặc một phần tên nhân sự (vd: "Nguyễn Ánh Dương" hoặc "Ánh Dương"). Bỏ trống nếu hỏi tổng hợp lịch nghỉ theo thời gian hoặc chính mình.',
+        },
+        startDate: {
+          type: Type.STRING,
+          description: 'Ngày bắt đầu khoảng thời gian cần lọc lịch nghỉ (YYYY-MM-DD), nếu hỏi theo tuần/tháng/ngày cụ thể.',
+        },
+        endDate: {
+          type: Type.STRING,
+          description: 'Ngày kết thúc khoảng thời gian cần lọc lịch nghỉ (YYYY-MM-DD).',
+        },
+        onlyPendingLeaves: {
+          type: Type.BOOLEAN,
+          description: 'Đặt true nếu chỉ muốn lọc các đơn xin nghỉ đang Chờ duyệt.',
         },
         timesheetOnly: {
           type: Type.BOOLEAN,
@@ -407,28 +419,53 @@ export async function executeAiToolCall(
         if (scope.isUnverifiedTelegram) {
           return {
             denied: true,
+            restrictedByAuth: true,
             reason:
-              'Tài khoản Telegram chưa xác thực danh tính (/xacthuc). Không được phép truy xuất dữ liệu chấm công và phép năm cá nhân.',
+              'Tài khoản Telegram chưa xác thực danh tính (/xacthuc). Không được phép truy xuất lịch nghỉ, chấm công và phép năm.',
           };
         }
         if (scope.isGroupChat) {
-          const onLeaveCount = Number(
-            filteredContext.attendanceIntelligence?.onLeaveTodayCount ||
-              filteredContext.staff?.leaveRequests?.length ||
-              0
-          );
           return {
+            denied: true,
             groupPrivacyMode: true,
-            onLeaveTodayCount: onLeaveCount,
-            note: 'Đang ở trong nhóm chat Telegram: chỉ hiển thị số lượng tổng hợp, ẩn số dư phép năm và hồ sơ cá nhân từng người.',
+            reason:
+              'Đang ở trong nhóm chat Telegram: ẩn danh sách nghỉ phép, số dư phép năm và hồ sơ cá nhân từng người để bảo mật.',
           };
         }
 
         const aiIntel = filteredContext.attendanceIntelligence || {};
         const employees: any[] = Array.isArray(aiIntel.employees) ? aiIntel.employees : [];
+        const visibleLeaves: any[] = Array.isArray(filteredContext.staff?.leaveRequests)
+          ? filteredContext.staff.leaveRequests
+          : Array.isArray(filteredContext.leaveRequests)
+          ? filteredContext.leaveRequests
+          : [];
         const personQuery = String(args.personQuery || '').trim();
         const timesheetOnly = Boolean(args.timesheetOnly);
         const requestedMonth = Number(args.month || 0);
+        const startDate = String(args.startDate || '').trim().slice(0, 10);
+        const endDate = (String(args.endDate || '').trim().slice(0, 10)) || startDate;
+        const onlyPendingLeaves = Boolean(args.onlyPendingLeaves);
+
+        const matchesDateWindow = (l: any): boolean => {
+          if (!startDate) return true;
+          if (Array.isArray(l?.dates) && l.dates.length > 0) {
+            return l.dates.some((d: any) => {
+              const iso = String(d?.date || '').slice(0, 10);
+              return iso >= startDate && iso <= endDate;
+            });
+          }
+          const s = String(l?.startDate || '').slice(0, 10);
+          const e = String(l?.endDate || s).slice(0, 10);
+          return Boolean(s && s <= endDate && e >= startDate);
+        };
+
+        const filteredWindowLeaves = visibleLeaves
+          .filter(matchesDateWindow)
+          .filter((l: any) =>
+            onlyPendingLeaves ? foldViName(l?.status).includes('cho') : true
+          )
+          .slice(0, 40);
 
         if (!personQuery) {
           const selfMatch =
@@ -439,8 +476,16 @@ export async function executeAiToolCall(
               : undefined;
           return {
             year: aiIntel.year,
+            scopeTier: scope.tier,
+            isDepartmentWideScope: scope.isDepartmentWide,
+            scopeNote: scope.isDepartmentWide
+              ? 'Toàn khoa'
+              : `Chỉ trong phạm vi quyền hạn (${scope.scopeLabel}), không bao gồm nhân sự ngoài phạm vi`,
             periodStatuses: aiIntel.periodStatuses || [],
             selfSummary: selfMatch || null,
+            leaveWindowFilter: startDate ? { startDate, endDate } : undefined,
+            leaveRequestsInWindowCount: filteredWindowLeaves.length,
+            leaveRequestsInWindow: filteredWindowLeaves,
             accessibleEmployeeCount: employees.length,
             employeesPreview: employees.slice(0, 15).map((e) => ({
               userId: e.userId,

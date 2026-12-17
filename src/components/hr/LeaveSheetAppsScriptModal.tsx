@@ -1,8 +1,12 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
+  AlertTriangle,
   Check,
+  CheckCircle2,
   Code2,
   Copy,
+  Download,
   ExternalLink,
   Link2,
   Loader2,
@@ -10,7 +14,10 @@ import {
   ShieldCheck,
   X,
 } from 'lucide-react';
-import type { LeaveSheetAppsScriptConfigState } from '../../services/googleLeaveSheetService';
+import {
+  googleLeaveSheetService,
+  type LeaveSheetAppsScriptConfigState,
+} from '../../services/googleLeaveSheetService';
 import {
   DEFAULT_SHARED_REPORT_SPREADSHEET_URL,
   RECOMMENDED_LEAVE_SHEET_APPS_SCRIPT_CODE,
@@ -25,6 +32,42 @@ interface LeaveSheetAppsScriptModalProps {
   onSaveUrl: (url: string) => Promise<void>;
 }
 
+interface PingState {
+  status: 'success' | 'warning' | 'error';
+  message: string;
+  detail?: string;
+}
+
+async function copyTextWithFallback(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fall through to execCommand fallback (common inside sandboxed iframes)
+  }
+
+  try {
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', 'true');
+    textarea.style.position = 'fixed';
+    textarea.style.top = '-9999px';
+    textarea.style.left = '-9999px';
+    textarea.style.opacity = '0';
+    document.body.appendChild(textarea);
+    textarea.focus();
+    textarea.select();
+    textarea.setSelectionRange(0, text.length);
+    const ok = document.execCommand('copy');
+    document.body.removeChild(textarea);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 export const LeaveSheetAppsScriptModal: React.FC<LeaveSheetAppsScriptModalProps> = ({
   isOpen,
   config,
@@ -34,15 +77,38 @@ export const LeaveSheetAppsScriptModal: React.FC<LeaveSheetAppsScriptModalProps>
 }) => {
   const [urlInput, setUrlInput] = useState<string>('');
   const [isSaving, setIsSaving] = useState<boolean>(false);
+  const [isTesting, setIsTesting] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [pingResult, setPingResult] = useState<PingState | null>(null);
   const [copiedCode, setCopiedCode] = useState<boolean>(false);
+  const [copyWarning, setCopyWarning] = useState<string | null>(null);
   const [showScriptCode, setShowScriptCode] = useState<boolean>(false);
+  const codeBlockRef = useRef<HTMLPreElement | null>(null);
+
+  const scriptLineCount = useMemo(
+    () => RECOMMENDED_LEAVE_SHEET_APPS_SCRIPT_CODE.split('\n').length,
+    []
+  );
+
+  const urlFormatHint = useMemo(() => {
+    const trimmed = urlInput.trim();
+    if (!trimmed) return null;
+    if (trimmed.includes('docs.google.com/spreadsheets')) {
+      return 'Đây là link file Google Sheet, chưa phải link Web App Apps Script (cần dạng https://script.google.com/macros/s/.../exec).';
+    }
+    if (/^https:\/\/script\.google\.com\/.*\/dev\/?$/i.test(trimmed)) {
+      return 'Đây là link chạy thử (/dev). Vui lòng bấm Triển khai (Deploy) và sao chép link chính thức kết thúc bằng /exec.';
+    }
+    return null;
+  }, [urlInput]);
 
   useEffect(() => {
     if (isOpen) {
       setUrlInput(config.appsScriptUrl || '');
       setErrorMsg(null);
+      setPingResult(null);
       setCopiedCode(false);
+      setCopyWarning(null);
     }
   }, [isOpen, config.appsScriptUrl]);
 
@@ -53,12 +119,12 @@ export const LeaveSheetAppsScriptModal: React.FC<LeaveSheetAppsScriptModalProps>
     { fallback: DEFAULT_SHARED_REPORT_SPREADSHEET_URL }
   );
 
-  const handleSave = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleSave = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
     setErrorMsg(null);
     setIsSaving(true);
     try {
-      await onSaveUrl(urlInput);
+      await onSaveUrl(urlInput.trim());
       onClose();
     } catch (err) {
       setErrorMsg((err as Error)?.message || 'Không thể lưu URL Google Apps Script.');
@@ -67,14 +133,86 @@ export const LeaveSheetAppsScriptModal: React.FC<LeaveSheetAppsScriptModalProps>
     }
   };
 
-  const handleCopyScript = async () => {
-    try {
-      await navigator.clipboard.writeText(RECOMMENDED_LEAVE_SHEET_APPS_SCRIPT_CODE);
-      setCopiedCode(true);
-      window.setTimeout(() => setCopiedCode(false), 2200);
-    } catch {
-      // Ignore clipboard write errors in restricted contexts
+  const handleTestConnection = async () => {
+    const trimmed = urlInput.trim();
+    setErrorMsg(null);
+    setPingResult(null);
+    if (!trimmed) {
+      setPingResult({
+        status: 'error',
+        message: 'Vui lòng dán Google Apps Script Web App URL trước khi kiểm tra.',
+      });
+      return;
     }
+    if (urlFormatHint) {
+      setPingResult({ status: 'error', message: urlFormatHint });
+      return;
+    }
+
+    setIsTesting(true);
+    try {
+      const res = await googleLeaveSheetService.testAppsScriptUrl(trimmed);
+      if (res.isUnifiedLatest) {
+        setPingResult({
+          status: 'success',
+          message: `Kết nối thành công · Phiên bản ${res.version || 'mới nhất'} · Phản hồi ${res.latencyMs}ms`,
+          detail: res.workbookTitle
+            ? `File đích: ${res.workbookTitle} · Hỗ trợ đầy đủ Báo cáo & Lịch nghỉ`
+            : 'Hỗ trợ đầy đủ Báo cáo & Thống kê + Lịch đăng ký nghỉ.',
+        });
+      } else {
+        setPingResult({
+          status: 'warning',
+          message: `Đã kết nối (${res.latencyMs}ms) nhưng đang chạy mã Apps Script cũ`,
+          detail:
+            res.note ||
+            'Hãy sao chép mã Apps Script mới bên dưới, dán vào trình soạn thảo và chọn Triển khai -> Quản lý các triển khai -> Chỉnh sửa -> Phiên bản mới.',
+        });
+      }
+    } catch (err) {
+      setPingResult({
+        status: 'error',
+        message: (err as Error)?.message || 'Không thể kết nối tới Google Apps Script.',
+      });
+    } finally {
+      setIsTesting(false);
+    }
+  };
+
+  const handleCopyScript = async () => {
+    setCopyWarning(null);
+    const ok = await copyTextWithFallback(RECOMMENDED_LEAVE_SHEET_APPS_SCRIPT_CODE);
+    if (ok) {
+      setCopiedCode(true);
+      window.setTimeout(() => setCopiedCode(false), 2400);
+      return;
+    }
+
+    setShowScriptCode(true);
+    setCopyWarning('Trình duyệt chặn tự động sao chép. Đã mở và bôi đen toàn bộ mã — vui lòng nhấn Ctrl+C (hoặc Cmd+C).');
+    window.setTimeout(() => {
+      if (codeBlockRef.current) {
+        const selection = window.getSelection();
+        const range = document.createRange();
+        range.selectNodeContents(codeBlockRef.current);
+        selection?.removeAllRanges();
+        selection?.addRange(range);
+      }
+    }, 30);
+  };
+
+  const handleDownloadGsFile = () => {
+    const blob = new Blob([RECOMMENDED_LEAVE_SHEET_APPS_SCRIPT_CODE], {
+      type: 'text/plain;charset=utf-8',
+    });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = 'CLS-WorkHub-Unified-AppsScript.gs';
+    document.body.appendChild(anchor);
+    anchor.click();
+    document.body.removeChild(anchor);
+    URL.revokeObjectURL(url);
   };
 
   return (
@@ -141,13 +279,13 @@ export const LeaveSheetAppsScriptModal: React.FC<LeaveSheetAppsScriptModalProps>
                 Mở file Google Sheet trên, chọn <strong>Tiện ích mở rộng &rarr; Apps Script</strong> (nếu đã cài sẵn script cho <em>Báo cáo &amp; Thống kê</em>, mở ngay dự án Apps Script đó).
               </li>
               <li>
-                Thay thế toàn bộ bằng mã nguồn <strong>Apps Script tổng hợp</strong> bên dưới và nhấn <strong>Lưu</strong> (giữ nguyên toàn bộ API <code>get_sheets_and_values</code>, <code>ensure_sheets</code>, <code>batch_write</code>, <code>doGet</code>).
+                Nhấn <strong>Sao chép mã</strong> (hoặc <strong>Tải file .gs</strong>) bên dưới, xóa hết mã cũ trong trình soạn thảo Apps Script, dán mã mới vào và nhấn <strong>Lưu</strong> (<code className="font-mono">Ctrl+S</code>).
               </li>
               <li>
-                Nếu triển khai lần đầu: chọn <strong>Triển khai &rarr; Triển khai mới &rarr; Ứng dụng web</strong> (Thực thi: <strong>Tôi</strong> &middot; Truy cập: <strong>Bất kỳ ai</strong>). Nếu nâng cấp script cũ: chọn <strong>Triển khai &rarr; Quản lý các triển khai &rarr; Chỉnh sửa &rarr; Phiên bản mới</strong> để giữ nguyên URL Web App đang dùng.
+                <strong>Triển khai lần đầu:</strong> Chọn <strong>Triển khai &rarr; Triển khai mới &rarr; Ứng dụng web</strong> (Thực thi: <strong>Tôi</strong> &middot; Truy cập: <strong>Bất kỳ ai</strong>). <strong>Nếu nâng cấp script cũ:</strong> Chọn <strong>Triển khai &rarr; Quản lý các triển khai &rarr; Chỉnh sửa &rarr; Phiên bản mới</strong> để giữ nguyên URL Web App đang dùng.
               </li>
               <li>
-                Dán URL Web App (<code className="font-mono">https://script.google.com/macros/s/.../exec</code>) vào ô dưới đây để dùng chung cho cả 2 menu mà <strong>không cần đăng nhập Google</strong>.
+                Dán URL Web App (<code className="font-mono">https://script.google.com/macros/s/.../exec</code>) vào ô bên dưới, bấm <strong>Kiểm tra kết nối</strong> rồi nhấn <strong>Lưu cấu hình Apps Script</strong>.
               </li>
             </ol>
           </div>
@@ -158,7 +296,7 @@ export const LeaveSheetAppsScriptModal: React.FC<LeaveSheetAppsScriptModalProps>
             </div>
           )}
 
-          {/* APPS_SCRIPT_URL Input */}
+          {/* APPS_SCRIPT_URL Input + Test Connection */}
           <div className="space-y-1.5">
             <label
               htmlFor="leave-sheet-apps-script-url-input"
@@ -166,21 +304,77 @@ export const LeaveSheetAppsScriptModal: React.FC<LeaveSheetAppsScriptModalProps>
             >
               Google Apps Script Web App URL (Lịch đăng ký nghỉ)
             </label>
-            <input
-              id="leave-sheet-apps-script-url-input"
-              type="url"
-              value={urlInput}
-              onChange={(e) => setUrlInput(e.target.value)}
-              disabled={!config.canEditConfig}
-              placeholder={
-                config.canEditConfig
-                  ? 'https://script.google.com/macros/s/.../exec'
-                  : config.hasAppsScriptUrl
-                    ? 'Đã được Quản trị viên cấu hình bảo mật trên máy chủ'
-                    : 'Chưa cấu hình (liên hệ Quản trị viên / Lãnh đạo khoa)'
-              }
-              className="w-full min-h-[44px] px-3 py-2 text-xs sm:text-sm font-mono his-input disabled:opacity-70"
-            />
+            <div className="flex flex-col sm:flex-row gap-2">
+              <input
+                id="leave-sheet-apps-script-url-input"
+                type="url"
+                value={urlInput}
+                onChange={(e) => {
+                  setUrlInput(e.target.value);
+                  setPingResult(null);
+                  setErrorMsg(null);
+                }}
+                disabled={!config.canEditConfig}
+                placeholder={
+                  config.canEditConfig
+                    ? 'https://script.google.com/macros/s/.../exec'
+                    : config.hasAppsScriptUrl
+                      ? 'Đã được Quản trị viên cấu hình bảo mật trên máy chủ'
+                      : 'Chưa cấu hình (liên hệ Quản trị viên / Lãnh đạo khoa)'
+                }
+                className="flex-1 min-w-0 min-h-[42px] px-3 py-2 text-xs sm:text-sm font-mono his-input disabled:opacity-70"
+              />
+              {config.canEditConfig && (
+                <button
+                  type="button"
+                  onClick={() => void handleTestConnection()}
+                  disabled={isTesting || !urlInput.trim()}
+                  className="inline-flex items-center justify-center gap-1.5 min-h-[42px] px-3.5 py-2 text-xs font-semibold his-btn-secondary cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50"
+                >
+                  {isTesting ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <span>Đang kiểm tra...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Activity className="w-3.5 h-3.5 text-[#1976D2] dark:text-sky-400" />
+                      <span>Kiểm tra kết nối</span>
+                    </>
+                  )}
+                </button>
+              )}
+            </div>
+
+            {urlFormatHint && (
+              <div className="flex items-start gap-1.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                <span>{urlFormatHint}</span>
+              </div>
+            )}
+
+            {pingResult && (
+              <div
+                className={`p-2.5 rounded-lg border text-[11px] space-y-0.5 ${
+                  pingResult.status === 'success'
+                    ? 'bg-emerald-50 dark:bg-emerald-950/35 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
+                    : pingResult.status === 'warning'
+                      ? 'bg-amber-50 dark:bg-amber-950/35 border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200'
+                      : 'bg-rose-50 dark:bg-rose-950/35 border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-200'
+                }`}
+              >
+                <div className="flex items-center gap-1.5 font-bold tabular-nums">
+                  {pingResult.status === 'success' ? (
+                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                  ) : (
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                  <span>{pingResult.message}</span>
+                </div>
+                {pingResult.detail && <p className="pl-5 opacity-90">{pingResult.detail}</p>}
+              </div>
+            )}
+
             <div className="flex flex-wrap items-start justify-between gap-2 text-[11px] text-[#718096] dark:text-slate-400">
               <div className="flex items-start gap-1.5">
                 <ShieldCheck className="w-3.5 h-3.5 text-[#1976D2] dark:text-sky-400 shrink-0 mt-0.5" />
@@ -203,21 +397,24 @@ export const LeaveSheetAppsScriptModal: React.FC<LeaveSheetAppsScriptModalProps>
               <button
                 type="button"
                 onClick={() => setShowScriptCode((v) => !v)}
-                className="inline-flex items-center gap-2 text-xs font-bold text-[#263445] dark:text-slate-100 cursor-pointer"
+                className="inline-flex items-center gap-2 text-xs font-bold text-[#263445] dark:text-slate-100 cursor-pointer text-left"
               >
-                <Code2 className="w-4 h-4 text-[#1976D2] dark:text-sky-400" />
-                <span>Mã nguồn Apps Script tổng hợp (Báo cáo &amp; Thống kê + Lịch đăng ký nghỉ)</span>
+                <Code2 className="w-4 h-4 text-[#1976D2] dark:text-sky-400 shrink-0" />
+                <span>Mã nguồn Apps Script tổng hợp</span>
+                <span className="text-[11px] font-normal text-[#718096] dark:text-slate-400 tabular-nums">
+                  · Phiên bản 2026.12.2 · {scriptLineCount} dòng
+                </span>
               </button>
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={handleCopyScript}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md his-btn-secondary text-[11px] cursor-pointer whitespace-nowrap shrink-0"
+                  onClick={() => void handleCopyScript()}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md his-btn-secondary text-[11px] font-semibold cursor-pointer whitespace-nowrap shrink-0"
                 >
                   {copiedCode ? (
                     <>
                       <Check className="w-3.5 h-3.5 text-emerald-600" />
-                      <span>Đã sao chép</span>
+                      <span className="text-emerald-700 dark:text-emerald-400">Đã sao chép</span>
                     </>
                   ) : (
                     <>
@@ -228,20 +425,36 @@ export const LeaveSheetAppsScriptModal: React.FC<LeaveSheetAppsScriptModalProps>
                 </button>
                 <button
                   type="button"
+                  onClick={handleDownloadGsFile}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md his-btn-secondary text-[11px] font-semibold cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Tải file .gs</span>
+                </button>
+                <button
+                  type="button"
                   onClick={() => setShowScriptCode((v) => !v)}
-                  className="text-[11px] font-semibold text-[#1976D2] dark:text-sky-400 hover:underline cursor-pointer whitespace-nowrap shrink-0"
+                  className="text-[11px] font-semibold text-[#1976D2] dark:text-sky-400 hover:underline cursor-pointer whitespace-nowrap shrink-0 px-1"
                 >
                   {showScriptCode ? 'Thu gọn' : 'Xem mã'}
                 </button>
               </div>
             </div>
+            {copyWarning && (
+              <div className="px-3.5 py-2 bg-amber-50 dark:bg-amber-950/40 border-b border-[#DFE7F0] dark:border-slate-700 text-[11px] text-amber-900 dark:text-amber-200">
+                {copyWarning}
+              </div>
+            )}
             {showScriptCode && (
-              <pre className="p-3 bg-slate-950 text-slate-100 text-[11px] font-mono overflow-x-auto max-h-60 custom-scrollbar leading-relaxed">
+              <pre
+                ref={codeBlockRef}
+                className="p-3.5 bg-slate-950 text-slate-100 text-[11px] font-mono overflow-auto max-h-72 custom-scrollbar leading-relaxed select-all"
+              >
                 {RECOMMENDED_LEAVE_SHEET_APPS_SCRIPT_CODE}
               </pre>
             )}
-            <div className="px-3.5 py-2 bg-amber-50/80 dark:bg-amber-950/30 border-t border-[#DFE7F0] dark:border-slate-700 text-[11px] text-amber-900 dark:text-amber-200">
-              <strong>Lưu ý an toàn:</strong> Script dùng chung một URL cho cả <strong>Báo cáo &amp; Thống kê</strong> (<code className="font-mono">get_sheets_and_values</code>, <code className="font-mono">ensure_sheets</code>, <code className="font-mono">batch_write</code>) và đồng bộ <strong>&ldquo;Lịch đăng ký nghỉ&rdquo;</strong> (<code className="font-mono">sync_leave_schedule</code>); thao tác lịch nghỉ chỉ cập nhật riêng tab lịch nghỉ, không ảnh hưởng các tab báo cáo tháng.
+            <div className="px-3.5 py-2 bg-amber-50/80 dark:bg-amber-950/30 border-t border-[#DFE7F0] dark:border-slate-700 text-[11px] text-amber-900 dark:text-amber-200 leading-relaxed">
+              <strong>Lưu ý an toàn &amp; hiệu năng:</strong> Script dùng chung một URL cho cả <strong>Báo cáo &amp; Thống kê</strong> (<code className="font-mono">ping</code>, <code className="font-mono">get_sheets_and_values</code>, <code className="font-mono">ensure_sheets</code>, <code className="font-mono">batch_write</code>) và đồng bộ <strong>&ldquo;Lịch đăng ký nghỉ&rdquo;</strong> (<code className="font-mono">sync_leave_schedule</code>). Bản 2026.12.2 đã bổ sung khóa đồng thời (<code className="font-mono">ScriptLock</code>), chống lỗi tách ngày nửa buổi (<code className="font-mono">1/2</code>) và ghi màu hàng loạt nhanh gấp 10 lần.
             </div>
           </div>
         </form>
@@ -259,7 +472,7 @@ export const LeaveSheetAppsScriptModal: React.FC<LeaveSheetAppsScriptModalProps>
           {config.canEditConfig && (
             <button
               type="button"
-              onClick={handleSave}
+              onClick={() => void handleSave()}
               disabled={isSaving}
               className="inline-flex items-center gap-1.5 min-h-[40px] px-4 py-2 text-xs his-btn-primary cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-60"
             >

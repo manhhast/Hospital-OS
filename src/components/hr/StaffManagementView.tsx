@@ -171,7 +171,16 @@ const createEmojiSvgDataUri = (emoji: string, bg: string): string => {
   return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
 };
 
-export const StaffManagementView: React.FC = () => {
+interface StaffManagementViewProps {
+  onShowToast?: (
+    title: string,
+    message: string,
+    type?: 'success' | 'error' | 'warning' | 'info',
+    options?: { actionLabel?: string; actionUrl?: string; durationMs?: number }
+  ) => void;
+}
+
+export const StaffManagementView: React.FC<StaffManagementViewProps> = ({ onShowToast }) => {
   const [profiles, setProfiles] = useState<StaffProfile[]>([]);
   const [leaveRequests, setLeaveRequests] = useState<LeaveRequest[]>([]);
   const [attendanceLeaveRequests, setAttendanceLeaveRequests] = useState<AttendanceLeaveRequest[]>([]);
@@ -197,8 +206,6 @@ export const StaffManagementView: React.FC = () => {
   const [substituteUser, setSubstituteUser] = useState('');
   const [editSyncGoogleSheet, setEditSyncGoogleSheet] = useState(true);
   const [confirmDeleteInModal, setConfirmDeleteInModal] = useState(false);
-  const [leaveFeedbackMsg, setLeaveFeedbackMsg] = useState('');
-  const [leaveFeedbackLink, setLeaveFeedbackLink] = useState('');
   const [isSyncingLeaveGoogleSheet, setIsSyncingLeaveGoogleSheet] = useState(false);
   const [googleAuthState, setGoogleAuthState] = useState<GoogleDriveAuthState>(() =>
     googleDriveService.getState()
@@ -261,6 +268,19 @@ export const StaffManagementView: React.FC = () => {
   const notifyStaffBanner = (text: string, type: 'success' | 'error' = 'success') => {
     setStaffBannerMsg({ text, type });
     setTimeout(() => setStaffBannerMsg(null), 5000);
+  };
+
+  const showLeavePopupToast = (
+    title: string,
+    message: string,
+    type: 'success' | 'error' | 'warning' | 'info' = 'success',
+    options?: { actionLabel?: string; actionUrl?: string; durationMs?: number }
+  ) => {
+    if (onShowToast) {
+      onShowToast(title, message, type, options);
+      return;
+    }
+    notifyStaffBanner(`${title}: ${message}`, type === 'error' ? 'error' : 'success');
   };
 
   // Handle image upload and resize to max 256x256 for optimal storage
@@ -755,9 +775,19 @@ export const StaffManagementView: React.FC = () => {
       autoSyncLeaveToGoogleSheet: enabled,
       autoSyncLeaveIntervalMinutes: intervalMinutes,
     };
-    storageService.saveSettings(next);
     setAppSettings(next);
-    void googleLeaveSheetService.saveAutoSyncConfig({ enabled, intervalMinutes }).catch(() => null);
+    void googleLeaveSheetService
+      .updateAutoSyncPreference({ enabled, intervalMinutes })
+      .then((synced) => {
+        setAppSettings(synced);
+      })
+      .catch((err: any) => {
+        setAppSettings(storageService.getSettings());
+        notifyStaffBanner(
+          err?.message || 'Không thể lưu cấu hình tự động cập nhật Google Sheet.',
+          'error'
+        );
+      });
   };
 
   const handleChangeAutoSyncLeaveIntervalMinutes = (minutes: number) => {
@@ -767,19 +797,31 @@ export const StaffManagementView: React.FC = () => {
       ...latest,
       autoSyncLeaveIntervalMinutes: intervalMinutes,
     };
-    storageService.saveSettings(next);
     setAppSettings(next);
-    void googleLeaveSheetService.saveAutoSyncConfig({ intervalMinutes }).catch(() => null);
+    void googleLeaveSheetService
+      .updateAutoSyncPreference({ intervalMinutes })
+      .then((synced) => {
+        setAppSettings(synced);
+      })
+      .catch((err: any) => {
+        setAppSettings(storageService.getSettings());
+        notifyStaffBanner(
+          err?.message || 'Không thể lưu chu kỳ tự động cập nhật Google Sheet.',
+          'error'
+        );
+      });
   };
 
   const handleGoogleSheetSignIn = async () => {
     const res = await googleDriveService.signInWithGoogle();
     if (!res.success && res.message) {
-      notifyStaffBanner(res.message, 'error');
+      showLeavePopupToast('Chưa hoàn tất kết nối Google', res.message, 'warning');
     } else if (res.success) {
-      setLeaveFeedbackMsg(`Đã kết nối tài khoản Google (${res.email || 'Google Sheets & Drive'}).`);
-      setLeaveFeedbackLink('');
-      setTimeout(() => setLeaveFeedbackMsg(''), 4000);
+      showLeavePopupToast(
+        'Đã kết nối Google Sheets & Drive',
+        `Tài khoản: ${res.email || 'Google Sheets & Drive'}`,
+        'success'
+      );
     }
   };
 
@@ -817,17 +859,17 @@ export const StaffManagementView: React.FC = () => {
       ).padStart(2, '0')}/${result.year}: ${result.syncedStaffCount} nhân sự, ${
         result.syncedApprovedRequestsCount
       } đơn năm).`;
-      setLeaveFeedbackMsg(msg);
-      setLeaveFeedbackLink(result.spreadsheetUrl);
+      showLeavePopupToast('Đã cập nhật Google Sheet', msg, 'success', {
+        actionLabel: 'Mở Google Sheet công khai ↗',
+        actionUrl: result.spreadsheetUrl,
+        durationMs: 6500,
+      });
       if (result.shareWarning) {
-        notifyStaffBanner(result.shareWarning, 'error');
+        showLeavePopupToast('Lưu ý phân quyền Google Sheet', result.shareWarning, 'warning');
       }
-      setTimeout(() => {
-        setLeaveFeedbackMsg('');
-        setLeaveFeedbackLink('');
-      }, 9000);
     } catch (err: any) {
-      notifyStaffBanner(
+      showLeavePopupToast(
+        'Lỗi cập nhật Google Sheet',
         err?.message || 'Không thể đồng bộ lịch đăng ký nghỉ lên Google Sheet.',
         'error'
       );
@@ -862,9 +904,11 @@ export const StaffManagementView: React.FC = () => {
     options?: { syncGoogleSheet?: boolean }
   ) => {
     if (!canApproveLeave) {
-      setLeaveFeedbackMsg('Chỉ Admin hoặc Trưởng / Phó khoa mới có quyền phê duyệt đơn đăng ký nghỉ.');
-      setLeaveFeedbackLink('');
-      setTimeout(() => setLeaveFeedbackMsg(''), 4000);
+      showLeavePopupToast(
+        'Không có quyền phê duyệt',
+        'Chỉ Admin hoặc Trưởng / Phó khoa mới có quyền phê duyệt đơn đăng ký nghỉ.',
+        'warning'
+      );
       return;
     }
 
@@ -893,7 +937,11 @@ export const StaffManagementView: React.FC = () => {
           approvedBaseMsg = 'Đã từ chối đơn đăng ký nghỉ.';
         }
       } catch (err: any) {
-        notifyStaffBanner(err?.message || 'Không thể cập nhật trạng thái đơn nghỉ phép.', 'error');
+        showLeavePopupToast(
+          'Lỗi cập nhật đơn nghỉ phép',
+          err?.message || 'Không thể cập nhật trạng thái đơn nghỉ phép.',
+          'error'
+        );
         return;
       }
     }
@@ -933,13 +981,13 @@ export const StaffManagementView: React.FC = () => {
     }
 
     if (approvedBaseMsg) {
-      setLeaveFeedbackMsg(
+      showLeavePopupToast(
+        status === 'Đã phê duyệt' ? 'Đã phê duyệt đơn nghỉ' : 'Đã từ chối đơn nghỉ',
         shouldSyncGoogle
           ? `${approvedBaseMsg}. Lưu ý: Cần cài Apps Script (không cần ĐN Google) hoặc đăng nhập Google để đồng bộ lên Google Sheet.`
-          : `${approvedBaseMsg}.`
+          : `${approvedBaseMsg}.`,
+        shouldSyncGoogle ? 'warning' : 'success'
       );
-      setLeaveFeedbackLink('');
-      setTimeout(() => setLeaveFeedbackMsg(''), 5500);
     }
   };
 
@@ -957,7 +1005,11 @@ export const StaffManagementView: React.FC = () => {
         nextAttendanceList = attendanceLeaveRequests.filter((r) => r.id !== id);
         setAttendanceLeaveRequests(nextAttendanceList);
       } catch (err: any) {
-        notifyStaffBanner(err?.message || 'Không thể xóa đơn nghỉ trên hệ thống chấm công.', 'error');
+        showLeavePopupToast(
+          'Lỗi xóa đơn nghỉ',
+          err?.message || 'Không thể xóa đơn nghỉ trên hệ thống chấm công.',
+          'error'
+        );
         return;
       }
     }
@@ -983,9 +1035,11 @@ export const StaffManagementView: React.FC = () => {
       }
     }
 
-    setLeaveFeedbackMsg('Đã xóa đơn đăng ký nghỉ khỏi lịch và hệ thống chấm công.');
-    setLeaveFeedbackLink('');
-    setTimeout(() => setLeaveFeedbackMsg(''), 4000);
+    showLeavePopupToast(
+      'Đã xóa đơn nghỉ',
+      'Đã xóa đơn đăng ký nghỉ khỏi lịch và hệ thống chấm công.',
+      'success'
+    );
   };
 
   const handleSaveLeaveRequest = async (e: React.FormEvent) => {
@@ -1073,8 +1127,11 @@ export const StaffManagementView: React.FC = () => {
           return;
         }
       }
-      setLeaveFeedbackMsg(`Đã cập nhật đơn nghỉ (${totalDays} ngày${durationLabel}) cho ${updatedLegacy.userName}.`);
-      setTimeout(() => setLeaveFeedbackMsg(''), 5000);
+      showLeavePopupToast(
+        'Đã cập nhật đơn nghỉ',
+        `Đã cập nhật đơn nghỉ (${totalDays} ngày${durationLabel}) cho ${updatedLegacy.userName}.`,
+        'success'
+      );
       return;
     }
 
@@ -1121,15 +1178,20 @@ export const StaffManagementView: React.FC = () => {
         }
       }
 
-      setLeaveFeedbackMsg(
+      showLeavePopupToast(
+        wasEditing ? 'Đã cập nhật đơn nghỉ' : 'Đã đăng ký lịch nghỉ',
         wasEditing
           ? `Đã cập nhật đơn nghỉ (${totalDays} ngày${durationLabel}) cho ${saved.userName}${wasApproved ? ' và đồng bộ lại bảng chấm công' : ''}.`
-          : `Đã đăng ký lịch nghỉ (${totalDays} ngày${durationLabel}) cho ${saved.userName} và đồng bộ sang mục Đăng ký nghỉ phép năm.`
+          : `Đã đăng ký lịch nghỉ (${totalDays} ngày${durationLabel}) cho ${saved.userName} và đồng bộ sang mục Đăng ký nghỉ phép năm.`,
+        'success'
       );
-      setTimeout(() => setLeaveFeedbackMsg(''), 5500);
     } catch (err: any) {
       if (editingLeave) {
-        notifyStaffBanner(err?.message || 'Không thể cập nhật đơn đăng ký nghỉ phép.', 'error');
+        showLeavePopupToast(
+          'Lỗi cập nhật đơn nghỉ phép',
+          err?.message || 'Không thể cập nhật đơn đăng ký nghỉ phép.',
+          'error'
+        );
         return;
       }
       // Fallback to localStorage only if backend endpoint unreachable
@@ -1153,8 +1215,11 @@ export const StaffManagementView: React.FC = () => {
       storageService.saveLeaveRequest(newReq);
       setShowLeaveModal(false);
       setLeaveReason('');
-      setLeaveFeedbackMsg(`Đã đăng ký lịch nghỉ (${totalDays} ngày${durationLabel}) cho ${newReq.userName}. Đơn đang chờ phê duyệt.`);
-      setTimeout(() => setLeaveFeedbackMsg(''), 5000);
+      showLeavePopupToast(
+        'Đã đăng ký lịch nghỉ',
+        `Đã đăng ký lịch nghỉ (${totalDays} ngày${durationLabel}) cho ${newReq.userName}. Đơn đang chờ phê duyệt.`,
+        'success'
+      );
     }
   };
 
@@ -2722,35 +2787,6 @@ export const StaffManagementView: React.FC = () => {
         {/* Tab 1 (Far Left): Leave Registration Calendar (Week / Month view) */}
         {activeTab === 'leave' && (
           <>
-            {leaveFeedbackMsg && (
-              <div className="mx-5 sm:mx-6 mt-5 px-4 py-2.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200 text-xs font-semibold flex items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-2">
-                  <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                  <span>{leaveFeedbackMsg}</span>
-                  {leaveFeedbackLink && (
-                    <a
-                      href={sanitizeExternalUrl(leaveFeedbackLink, { fallback: '#' })}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="underline font-bold text-[#155A9C] dark:text-sky-300 hover:opacity-80 whitespace-nowrap"
-                    >
-                      Mở Google Sheet công khai ↗
-                    </a>
-                  )}
-                </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setLeaveFeedbackMsg('');
-                    setLeaveFeedbackLink('');
-                  }}
-                  className="p-1 text-emerald-600 dark:text-emerald-400 hover:text-emerald-900 dark:hover:text-emerald-200 cursor-pointer"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            )}
-
             <LeaveCalendarTab
               leaveRequests={activeLeaveRequests}
               profiles={profiles}

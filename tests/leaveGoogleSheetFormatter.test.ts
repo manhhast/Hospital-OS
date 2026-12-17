@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import vm from 'node:vm';
 import { validateAppsScriptUrl } from '../server/weeklyRosterStore';
 import {
   buildLeaveScheduleWorkbookData,
@@ -349,22 +350,199 @@ test('buildLeaveScheduleWorkbookData filters strictly from today through last re
   assert.equal(afterDelete.tabs[0].values[3][8], '17/12');
 });
 
-test('RECOMMENDED_LEAVE_SHEET_APPS_SCRIPT_CODE and validateAppsScriptUrl enforce unified Apps Script integration', () => {
+test('RECOMMENDED_LEAVE_SHEET_APPS_SCRIPT_CODE compiles cleanly and executes ping, sync_leave_schedule, batch_write, and doGet in sandbox', () => {
   assert.ok(RECOMMENDED_LEAVE_SHEET_APPS_SCRIPT_CODE.includes('function doPost(e)'));
   assert.ok(RECOMMENDED_LEAVE_SHEET_APPS_SCRIPT_CODE.includes('function doGet(e)'));
+  assert.ok(RECOMMENDED_LEAVE_SHEET_APPS_SCRIPT_CODE.includes('LockService.getScriptLock()'));
   assert.ok(RECOMMENDED_LEAVE_SHEET_APPS_SCRIPT_CODE.includes('sync_leave_schedule'));
   assert.ok(RECOMMENDED_LEAVE_SHEET_APPS_SCRIPT_CODE.includes('get_sheets_and_values'));
   assert.ok(RECOMMENDED_LEAVE_SHEET_APPS_SCRIPT_CODE.includes('ensure_sheets'));
   assert.ok(RECOMMENDED_LEAVE_SHEET_APPS_SCRIPT_CODE.includes('batch_write'));
-  assert.ok(RECOMMENDED_LEAVE_SHEET_APPS_SCRIPT_CODE.includes('sheet.setFrozenRows(0)'));
-  assert.ok(RECOMMENDED_LEAVE_SHEET_APPS_SCRIPT_CODE.includes('sheet.setFrozenColumns(0)'));
-  assert.ok(RECOMMENDED_LEAVE_SHEET_APPS_SCRIPT_CODE.includes('if (frozenColumnCount === 0'));
-  assert.ok(RECOMMENDED_LEAVE_SHEET_APPS_SCRIPT_CODE.includes('matrixHeaderRow1Index'));
-  assert.ok(RECOMMENDED_LEAVE_SHEET_APPS_SCRIPT_CODE.includes('weekendColIndices'));
-  assert.ok(RECOMMENDED_LEAVE_SHEET_APPS_SCRIPT_CODE.includes('Math.max(40, item.pixelSize)'));
+  assert.ok(RECOMMENDED_LEAVE_SHEET_APPS_SCRIPT_CODE.includes('setColumnWidthsBatched_'));
+  assert.ok(RECOMMENDED_LEAVE_SHEET_APPS_SCRIPT_CODE.includes('setBackgrounds(bgMatrix)'));
   assert.ok(RECOMMENDED_LEAVE_SHEET_APPS_SCRIPT_CODE.includes('setNumberFormat("@")'));
   assert.ok(RECOMMENDED_LEAVE_SHEET_APPS_SCRIPT_CODE.includes(DEFAULT_SHARED_REPORT_SPREADSHEET_ID));
   assert.ok(RECOMMENDED_LEAVE_SHEET_APPS_SCRIPT_CODE.includes(LEAVE_SHEET_TAB_MAIN));
+
+  // Execute the generated Apps Script source inside a mocked GAS VM sandbox
+  let lockReleased = false;
+  let flushCount = 0;
+  let capturedValues: unknown[][] | null = null;
+  let capturedBgMatrix: string[][] | null = null;
+  const colWidthCalls: Array<{ start: number; count: number; px: number }> = [];
+
+  const makeMockRange = (r = 1, c = 1, nr = 1, nc = 1) => {
+    const chain = {
+      getNumRows: () => nr,
+      getNumColumns: () => nc,
+      breakApart: () => chain,
+      merge: () => chain,
+      setBackground: () => chain,
+      setBackgrounds: (m: string[][]) => {
+        if (r >= 6 && nc > 4) capturedBgMatrix = m;
+        return chain;
+      },
+      setFontFamily: () => chain,
+      setFontSize: () => chain,
+      setFontWeight: () => chain,
+      setFontWeights: () => chain,
+      setFontStyle: () => chain,
+      setFontColor: () => chain,
+      setFontColors: () => chain,
+      setVerticalAlignment: () => chain,
+      setHorizontalAlignment: () => chain,
+      setHorizontalAlignments: () => chain,
+      setWrap: () => chain,
+      setBorder: () => chain,
+      setNumberFormat: () => chain,
+      setValues: (v: unknown[][]) => {
+        capturedValues = v;
+        return chain;
+      },
+      getValues: () => [['ok']],
+    };
+    return chain;
+  };
+
+  const makeMockSheet = (name: string) => ({
+    getName: () => name,
+    getSheetId: () => 123456,
+    getMaxRows: () => 200,
+    getMaxColumns: () => 50,
+    insertRowsAfter: () => {},
+    insertColumnsAfter: () => {},
+    setFrozenRows: () => {},
+    setFrozenColumns: () => {},
+    clear: () => {},
+    getDataRange: () => makeMockRange(1, 1, 10, 10),
+    getRange: (r: number | string, c?: number, nr?: number, nc?: number) =>
+      typeof r === 'string' ? makeMockRange() : makeMockRange(r, c || 1, nr || 1, nc || 1),
+    setRowHeight: () => {},
+    setRowHeights: () => {},
+    setColumnWidth: () => {},
+    setColumnWidths: (start: number, count: number, px: number) => {
+      colWidthCalls.push({ start, count, px });
+    },
+  });
+
+  const sheetsMap = new Map<string, ReturnType<typeof makeMockSheet>>();
+  const mockSpreadsheet = {
+    getId: () => DEFAULT_SHARED_REPORT_SPREADSHEET_ID,
+    getName: () => 'Báo Cáo Giao Ban Khoa Cận Lâm Sàng Năm 2026',
+    getUrl: () => DEFAULT_SHARED_REPORT_SPREADSHEET_URL,
+    getSheets: () => Array.from(sheetsMap.values()),
+    getSheetByName: (name: string) => sheetsMap.get(name) || null,
+    insertSheet: (name: string) => {
+      const sh = makeMockSheet(name);
+      sheetsMap.set(name, sh);
+      return sh;
+    },
+    getRange: () => makeMockRange(),
+  };
+
+  const sandbox: Record<string, unknown> = {
+    SpreadsheetApp: {
+      BorderStyle: { SOLID: 'SOLID' },
+      getActiveSpreadsheet: () => mockSpreadsheet,
+      openById: () => mockSpreadsheet,
+      flush: () => {
+        flushCount++;
+      },
+    },
+    LockService: {
+      getScriptLock: () => ({
+        tryLock: () => true,
+        releaseLock: () => {
+          lockReleased = true;
+        },
+      }),
+    },
+    ContentService: {
+      MimeType: { JSON: 'application/json' },
+      createTextOutput: (txt: string) => ({
+        setMimeType: () => ({ getContent: () => txt }),
+      }),
+    },
+  };
+
+  vm.createContext(sandbox);
+  vm.runInContext(RECOMMENDED_LEAVE_SHEET_APPS_SCRIPT_CODE, sandbox);
+
+  const doGetRes = JSON.parse((sandbox as any).doGet({}).getContent());
+  assert.equal(doGetRes.ok, true);
+  assert.ok(Array.isArray(doGetRes.supportedActions));
+  assert.ok(doGetRes.supportedActions.includes('sync_leave_schedule'));
+
+  const pingRes = JSON.parse(
+    (sandbox as any)
+      .doPost({ postData: { contents: JSON.stringify({ action: 'ping' }) } })
+      .getContent()
+  );
+  assert.equal(pingRes.ok, true);
+  assert.equal(pingRes.action, 'ping');
+  assert.ok(pingRes.capabilities.includes('batch_write'));
+
+  const workbook = buildLeaveScheduleWorkbookData({
+    year: 2026,
+    month: 12,
+    leaveRequests: [
+      {
+        id: 'HR-VM-1',
+        userId: 'NV-1',
+        userName: '=FORMULA_TEST',
+        userRole: 'KTV',
+        leaveType: 'Phép năm',
+        startDate: '2026-12-16',
+        endDate: '2026-12-17',
+        totalDays: 2,
+        reason: 'Nghỉ phép',
+        status: 'Đã phê duyệt',
+        createdAt: '2026-12-15T00:00:00Z',
+      },
+    ],
+    profiles: [makeStaff('NV-1', '=FORMULA_TEST', 'Phòng chụp Cắt Lớp Vi Tính')],
+    nowDate: new Date(2026, 11, 16, 8, 0),
+  });
+
+  const syncRes = JSON.parse(
+    (sandbox as any)
+      .doPost({
+        postData: {
+          contents: JSON.stringify({
+            action: 'sync_leave_schedule',
+            spreadsheetId: DEFAULT_SHARED_REPORT_SPREADSHEET_URL,
+            ...workbook.tabs[0],
+          }),
+        },
+      })
+      .getContent()
+  );
+  assert.equal(syncRes.ok, true);
+  assert.equal(syncRes.leaveSheetGid, 123456);
+  assert.equal(lockReleased, true);
+  assert.ok(flushCount >= 2);
+  assert.ok(capturedValues);
+  assert.equal(capturedValues![5][1], "'=FORMULA_TEST");
+  assert.ok(capturedBgMatrix && capturedBgMatrix[0][4] === '#D1FAE5');
+  assert.ok(colWidthCalls.length >= 2 && colWidthCalls.some((c) => c.count > 1));
+
+  const batchRes = JSON.parse(
+    (sandbox as any)
+      .doPost({
+        postData: {
+          contents: JSON.stringify({
+            action: 'batch_write',
+            updates: [
+              { sheetName: 'Tháng 12', startRow: 5, startCol: 2, values: [[10, 20]] },
+              { sheetName: 'EmptySheet', startRow: 1, startCol: 1, values: [] },
+            ],
+          }),
+        },
+      })
+      .getContent()
+  );
+  assert.equal(batchRes.ok, true);
+  assert.equal(batchRes.updatedCount, 1);
 
   const emptyOk = validateAppsScriptUrl('');
   assert.equal(emptyOk.valid, true);

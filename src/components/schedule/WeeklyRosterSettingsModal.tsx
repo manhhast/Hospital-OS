@@ -60,12 +60,36 @@ export const WeeklyRosterSettingsModal: React.FC<WeeklyRosterSettingsModalProps>
   };
 
   const handleCopyScript = async () => {
+    let copied = false;
     try {
-      await navigator.clipboard.writeText(RECOMMENDED_GOOGLE_APPS_SCRIPT_CODE);
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(RECOMMENDED_GOOGLE_APPS_SCRIPT_CODE);
+        copied = true;
+      }
+    } catch {
+      // Fall back to execCommand inside restricted iframes
+    }
+    if (!copied) {
+      try {
+        const textarea = document.createElement('textarea');
+        textarea.value = RECOMMENDED_GOOGLE_APPS_SCRIPT_CODE;
+        textarea.setAttribute('readonly', 'true');
+        textarea.style.position = 'fixed';
+        textarea.style.top = '-9999px';
+        textarea.style.opacity = '0';
+        document.body.appendChild(textarea);
+        textarea.select();
+        copied = document.execCommand('copy');
+        document.body.removeChild(textarea);
+      } catch {
+        copied = false;
+      }
+    }
+    if (copied) {
       setCopiedCode(true);
       window.setTimeout(() => setCopiedCode(false), 2200);
-    } catch {
-      // ignore clipboard errors
+    } else {
+      setShowScriptCode(true);
     }
   };
 

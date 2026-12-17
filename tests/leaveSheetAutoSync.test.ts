@@ -135,4 +135,158 @@ describe("Leave Sheet Background Auto-Sync Scheduling", () => {
     assert.ok(firstRowText.includes("16/12/2026"), `Expected 16/12/2026 in "${firstRowText}"`);
     assert.ok(secondRowText.includes("01:05"), `Expected 01:05 in "${secondRowText}"`);
   });
+
+  it("applies server settingsEntity snapshot without emitting duplicate cloud mutations (prevents 409 conflict)", async () => {
+    const { storageService } = await import("../src/services/storageService");
+    const { postgresSyncService } = await import("../src/services/postgresSyncService");
+    const { googleLeaveSheetService } = await import("../src/services/googleLeaveSheetService");
+
+    const memoryStorage = new Map<string, string>();
+    const prevLocalStorage = (globalThis as any).localStorage;
+    (globalThis as any).localStorage = {
+      getItem: (k: string) => (memoryStorage.has(k) ? memoryStorage.get(k)! : null),
+      setItem: (k: string, v: string) => {
+        memoryStorage.set(k, String(v));
+      },
+      removeItem: (k: string) => {
+        memoryStorage.delete(k);
+      },
+      clear: () => {
+        memoryStorage.clear();
+      },
+    };
+
+    const emittedOps: unknown[] = [];
+    const origIsActive = postgresSyncService.isActiveBackend.bind(postgresSyncService);
+    const origIsAuthed = storageService.isAuthenticated.bind(storageService);
+    const origFetch = globalThis.fetch;
+
+    try {
+      storageService.registerCloudMutationsHandler((ops) => {
+        emittedOps.push(...ops);
+      });
+      storageService.registerCloudConnectedChecker(() => true);
+      storageService.applyServerEntityChanges([
+        {
+          entityType: "settings",
+          id: "default",
+          version: 7,
+          updatedAtMs: 1700000000000,
+          deletedAtMs: null,
+          record: {
+            ...storageService.getSettings(),
+            autoSyncLeaveToGoogleSheet: false,
+            autoSyncLeaveIntervalMinutes: 5,
+          },
+        },
+      ]);
+      assert.equal(storageService.getEntityVersion("settings", "default"), 7);
+      assert.equal(emittedOps.length, 0);
+
+      (postgresSyncService as any).isActiveBackend = () => true;
+      (storageService as any).isAuthenticated = () => true;
+      (globalThis as any).fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes("/api/leave-sheet/auto-sync") && init?.method === "PUT") {
+          return new Response(
+            JSON.stringify({
+              success: true,
+              data: {
+                hasAppsScriptUrl: true,
+                appsScriptUrl: "",
+                canEditConfig: true,
+                autoSyncEnabled: true,
+                autoSyncIntervalMinutes: 10,
+                serverAutoSyncActive: true,
+                settingsEntity: {
+                  entityType: "settings",
+                  id: "default",
+                  version: 8,
+                  updatedAtMs: 1700000005000,
+                  deletedAtMs: null,
+                  record: {
+                    ...storageService.getSettings(),
+                    autoSyncLeaveToGoogleSheet: true,
+                    autoSyncLeaveIntervalMinutes: 10,
+                  },
+                },
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        if (url.includes("/api/leave-sheet/sync") && init?.method === "POST") {
+          return new Response(
+            JSON.stringify({
+              success: true,
+              data: {
+                spreadsheetId: "sheet-123",
+                workbookTitle: "Báo Cáo Giao Ban",
+                spreadsheetUrl: "https://docs.google.com/spreadsheets/d/sheet-123/edit#gid=99",
+                leaveSheetGid: 99,
+                createdSheetTab: false,
+                syncedAtIso: "2026-12-15T14:00:00.000Z",
+                settingsEntity: {
+                  entityType: "settings",
+                  id: "default",
+                  version: 9,
+                  updatedAtMs: 1700000010000,
+                  deletedAtMs: null,
+                  record: {
+                    ...storageService.getSettings(),
+                    autoSyncLeaveToGoogleSheet: true,
+                    autoSyncLeaveIntervalMinutes: 10,
+                    leaveScheduleGoogleSheetId: "sheet-123",
+                    leaveScheduleGoogleSheetUrl:
+                      "https://docs.google.com/spreadsheets/d/sheet-123/edit#gid=99",
+                    leaveScheduleLastSyncedAt: "2026-12-15T14:00:00.000Z",
+                  },
+                },
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      };
+
+      const updatedPrefs = await googleLeaveSheetService.updateAutoSyncPreference({
+        enabled: true,
+        intervalMinutes: 10,
+      });
+      assert.equal(updatedPrefs.autoSyncLeaveToGoogleSheet, true);
+      assert.equal(updatedPrefs.autoSyncLeaveIntervalMinutes, 10);
+      assert.equal(storageService.getEntityVersion("settings", "default"), 8);
+      assert.equal(
+        emittedOps.length,
+        0,
+        "updateAutoSyncPreference must not emit competing settings mutation"
+      );
+
+      const syncRes = await googleLeaveSheetService.syncLeaveScheduleToGoogleSheet({
+        year: 2026,
+        month: 12,
+        leaveRequests: [],
+        profiles: [],
+      });
+      assert.equal(syncRes.syncMethod, "apps_script");
+      assert.equal(storageService.getEntityVersion("settings", "default"), 9);
+      assert.equal(
+        storageService.getSettings().leaveScheduleLastSyncedAt,
+        "2026-12-15T14:00:00.000Z"
+      );
+      assert.equal(
+        emittedOps.length,
+        0,
+        "apps_script sync must not re-save settings via client mutations endpoint"
+      );
+    } finally {
+      storageService.registerCloudMutationsHandler(null);
+      storageService.registerCloudConnectedChecker(null);
+      (postgresSyncService as any).isActiveBackend = origIsActive;
+      (storageService as any).isAuthenticated = origIsAuthed;
+      globalThis.fetch = origFetch;
+      (globalThis as any).localStorage = prevLocalStorage;
+    }
+  });
 });

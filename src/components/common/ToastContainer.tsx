@@ -1,6 +1,7 @@
 import React from 'react';
 import { CheckCircle2, AlertTriangle, XCircle, Info, X } from 'lucide-react';
 import { ToastMessage } from '../../types/hospital';
+import { sanitizeExternalUrl } from '../../utils/safeUrl';
 
 interface ToastContainerProps {
   toasts: ToastMessage[];
@@ -16,6 +17,9 @@ export const ToastContainer: React.FC<ToastContainerProps> = ({ toasts, onDismis
         const isSuccess = toast.type === 'success';
         const isError = toast.type === 'error';
         const isWarning = toast.type === 'warning';
+        const safeActionUrl = toast.actionUrl
+          ? sanitizeExternalUrl(toast.actionUrl, { fallback: '' })
+          : '';
 
         return (
           <div
@@ -32,6 +36,16 @@ export const ToastContainer: React.FC<ToastContainerProps> = ({ toasts, onDismis
             <div className="flex-1 min-w-0 pr-2">
               <h4 className="text-xs font-bold text-[#263445] dark:text-slate-100">{toast.title}</h4>
               <p className="text-xs text-[#718096] dark:text-slate-300 mt-0.5 leading-snug">{toast.message}</p>
+              {safeActionUrl && (
+                <a
+                  href={safeActionUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-block mt-1.5 text-xs font-bold text-[#155A9C] dark:text-sky-400 underline hover:opacity-80"
+                >
+                  {toast.actionLabel || 'Mở liên kết ↗'}
+                </a>
+              )}
             </div>
 
             <button

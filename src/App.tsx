@@ -855,19 +855,33 @@ export default function App() {
 
   // Toast Helper with guaranteed unique IDs
   const toastCounterRef = useRef<number>(0);
-  const showToast = (title: string, message: string, type: 'success' | 'error' | 'warning' | 'info' = 'info') => {
+  const showToast = (
+    title: string,
+    message: string,
+    type: 'success' | 'error' | 'warning' | 'info' = 'info',
+    options?: { actionLabel?: string; actionUrl?: string; durationMs?: number }
+  ) => {
     toastCounterRef.current += 1;
     const uniqueId = `toast-${Date.now()}-${toastCounterRef.current}-${Math.random().toString(36).slice(2, 7)}`;
+    const durationMs =
+      typeof options?.durationMs === 'number' && options.durationMs > 0
+        ? options.durationMs
+        : options?.actionUrl
+          ? 6500
+          : 4000;
     const newToast: ToastMessage = {
       id: uniqueId,
       type,
       title,
-      message
+      message,
+      ...(options?.actionLabel ? { actionLabel: options.actionLabel } : {}),
+      ...(options?.actionUrl ? { actionUrl: options.actionUrl } : {}),
+      durationMs,
     };
     setToasts(prev => [...prev, newToast]);
     setTimeout(() => {
       setToasts(prev => prev.filter(t => t.id !== uniqueId));
-    }, 4000);
+    }, durationMs);
   };
 
   const handleDismissToast = (id: string) => {
@@ -1167,7 +1181,7 @@ export default function App() {
           )}
 
           {activeModule === 'hr' && (
-            <StaffManagementView />
+            <StaffManagementView onShowToast={showToast} />
           )}
 
           {activeModule === 'meetings' && (

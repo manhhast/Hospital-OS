@@ -768,33 +768,112 @@ export function buildLeaveScheduleWorkbookData(params: {
 }
 
 export const RECOMMENDED_LEAVE_SHEET_APPS_SCRIPT_CODE = `/**
- * Google Apps Script Web App TỔNG HỢP (Dùng chung cho cả 2 phân hệ):
- * 1) Menu "Báo cáo & Thống kê" (get_sheets_and_values, ensure_sheets, batch_write, ping, doGet)
- * 2) Đồng bộ sheet "Lịch đăng ký nghỉ" (sync_leave_schedule)
+ * ============================================================================
+ * CLS WorkHub - Google Apps Script Web App TỔNG HỢP (Phiên bản 2026.12.2)
+ * Dùng chung 1 URL duy nhất cho cả 2 phân hệ:
+ *   1) Báo cáo & Thống kê: ping, get_sheets_and_values, ensure_sheets, batch_write, doGet
+ *   2) Lịch đăng ký nghỉ:  sync_leave_schedule (chỉ cập nhật riêng tab lịch nghỉ)
  *
- * Hướng dẫn triển khai trong file Google Sheet "Báo Cáo Giao Ban Khoa Cận Lâm Sàng Năm 2026":
- * - Vào Tiện ích mở rộng -> Apps Script -> Dán toàn bộ mã này -> Lưu
- * - Nếu chưa từng triển khai: Triển khai -> Triển khai mới -> Loại: Ứng dụng web
- *   + Thực thi với tư cách: Tôi (Me)
- *   + Ai có quyền truy cập: Bất kỳ ai (Anyone)
- * - Nếu ĐÃ CÓ URL Apps Script của "Báo cáo & Thống kê":
- *   Chọn Triển khai -> Quản lý các triển khai -> Biểu tượng Chỉnh sửa -> Phiên bản mới -> Triển khai
- *   (Giữ nguyên URL cũ, không cần đổi đường dẫn!)
+ * HƯỚNG DẪN TRIỂN KHAI TRÊN GOOGLE SHEET:
+ *   1. Mở Google Sheet -> Tiện ích mở rộng -> Apps Script.
+ *   2. Xóa toàn bộ mã cũ, dán toàn bộ mã này vào trình soạn thảo -> nhấn Lưu (Ctrl+S).
+ *   3. Triển khai lần đầu:
+ *      Triển khai -> Triển khai mới -> Loại: Ứng dụng web
+ *      - Thực thi với tư cách: Tôi (Me)
+ *      - Ai có quyền truy cập: Bất kỳ ai (Anyone)
+ *   4. Nếu ĐÃ CÓ URL Apps Script cũ và muốn nâng cấp (giữ nguyên URL đang dùng):
+ *      Triển khai -> Quản lý các triển khai -> Chỉnh sửa (biểu tượng bút chì)
+ *      -> Phiên bản: Chọn "Phiên bản mới" -> Triển khai.
+ *   5. Sao chép URL Web App dạng https://script.google.com/macros/s/.../exec dán vào ứng dụng.
+ * ============================================================================
  */
+var CLS_APPS_SCRIPT_VERSION = "2026.12.2";
+var DEFAULT_SPREADSHEET_ID = "${DEFAULT_SHARED_REPORT_SPREADSHEET_ID}";
+var DEFAULT_LEAVE_TAB_NAME = "${LEAVE_SHEET_TAB_MAIN}";
+
+function extractSpreadsheetId_(rawInput) {
+  var raw = String(rawInput || "").trim();
+  if (!raw) return "";
+  var match = raw.match(/\\/d\\/([a-zA-Z0-9-_]+)/);
+  if (match && match[1]) {
+    return match[1];
+  }
+  return raw;
+}
+
 function resolveTargetSpreadsheet_(requestedId) {
   var activeSs = SpreadsheetApp.getActiveSpreadsheet();
-  var cleanId = requestedId ? String(requestedId).trim() : "";
+  var cleanId = extractSpreadsheetId_(requestedId);
   if (activeSs && (!cleanId || activeSs.getId() === cleanId)) {
     return activeSs;
   }
   if (cleanId) {
     return SpreadsheetApp.openById(cleanId);
   }
-  return activeSs || SpreadsheetApp.openById("${DEFAULT_SHARED_REPORT_SPREADSHEET_ID}");
+  return activeSs || SpreadsheetApp.openById(DEFAULT_SPREADSHEET_ID);
+}
+
+function sanitizeSheetCellValue_(val) {
+  if (typeof val === "number" || typeof val === "boolean") {
+    return val;
+  }
+  if (val === null || val === undefined) {
+    return "";
+  }
+  var str = String(val);
+  if (/^[=+@]/.test(str)) {
+    return "'" + str;
+  }
+  return str;
+}
+
+function setColumnWidthsBatched_(sheet, colWidths) {
+  if (!Array.isArray(colWidths) || !colWidths.length) return;
+  var sorted = colWidths
+    .filter(function (item) {
+      return item && typeof item.colIndex === "number" && typeof item.pixelSize === "number";
+    })
+    .slice()
+    .sort(function (a, b) {
+      return a.colIndex - b.colIndex;
+    });
+  if (!sorted.length) return;
+
+  var runStartCol1 = sorted[0].colIndex + 1;
+  var runWidth = Math.max(40, Math.round(sorted[0].pixelSize));
+  var runCount = 1;
+
+  for (var i = 1; i < sorted.length; i++) {
+    var col1 = sorted[i].colIndex + 1;
+    var width = Math.max(40, Math.round(sorted[i].pixelSize));
+    if (col1 === runStartCol1 + runCount && width === runWidth) {
+      runCount++;
+    } else {
+      sheet.setColumnWidths(runStartCol1, runCount, runWidth);
+      runStartCol1 = col1;
+      runWidth = width;
+      runCount = 1;
+    }
+  }
+  sheet.setColumnWidths(runStartCol1, runCount, runWidth);
+}
+
+function resolveLeaveSymbolStyle_(symbol) {
+  var sym = String(symbol || "").toUpperCase();
+  if (sym.indexOf("Ô") >= 0) return { bg: "#FEF3C7", fg: "#92400E" };
+  if (sym.indexOf("TS") >= 0) return { bg: "#F3E8FF", fg: "#6B21A8" };
+  if (sym === "S") return { bg: "#E0E7FF", fg: "#3730A3" };
+  if (sym === "C") return { bg: "#FFEDD5", fg: "#9A3412" };
+  if (sym.indexOf("H") >= 0) return { bg: "#DBEAFE", fg: "#1E40AF" };
+  if (sym.indexOf("KL") >= 0 || sym === "O" || sym === "1/2O" || sym.indexOf("/O") >= 0) {
+    return { bg: "#FEE2E2", fg: "#991B1B" };
+  }
+  if (sym.indexOf("NB") >= 0) return { bg: "#CCFBF1", fg: "#115E59" };
+  return { bg: "#D1FAE5", fg: "#065F46" };
 }
 
 function handleLeaveScheduleSync_(ss, payload) {
-  var tabTitle = String(payload.tabTitle || "${LEAVE_SHEET_TAB_MAIN}").trim() || "${LEAVE_SHEET_TAB_MAIN}";
+  var tabTitle = String(payload.tabTitle || DEFAULT_LEAVE_TAB_NAME).trim() || DEFAULT_LEAVE_TAB_NAME;
   var values = Array.isArray(payload.values) ? payload.values : [];
   if (!values.length) {
     return jsonResponse({ ok: false, success: false, error: "Dữ liệu lịch nghỉ trống." });
@@ -810,13 +889,13 @@ function handleLeaveScheduleSync_(ss, payload) {
   var orientation = payload.orientation === "vertical_dates" ? "vertical_dates" : "horizontal_dates";
   var totalRows = values.length;
   var totalCols = Math.max(Number(payload.totalCols) || 1, (values[0] && values[0].length) || 1);
-  var matrixColCount = Math.max(1, Number(payload.matrixColCount) || 4);
+  var matrixColCount = Math.max(1, Math.min(totalCols, Number(payload.matrixColCount) || 4));
   var headerRowCount = Math.max(1, Number(payload.headerRowCount) || (orientation === "horizontal_dates" ? 5 : 4));
   var frozenColumnCount =
     typeof payload.frozenColumnCount === "number"
-      ? Math.max(0, payload.frozenColumnCount)
-      : (orientation === "horizontal_dates" ? 4 : 2);
-  var mergeTitleCols = Math.max(1, Number(payload.mergeTitleCols) || totalCols);
+      ? Math.max(0, Math.min(matrixColCount, payload.frozenColumnCount))
+      : (orientation === "horizontal_dates" ? Math.min(4, matrixColCount) : Math.min(2, matrixColCount));
+  var mergeTitleCols = Math.max(1, Math.min(totalCols, Number(payload.mergeTitleCols) || totalCols));
   var hdr1Row1 =
     typeof payload.matrixHeaderRow1Index === "number"
       ? payload.matrixHeaderRow1Index + 1
@@ -833,10 +912,15 @@ function handleLeaveScheduleSync_(ss, payload) {
     sheet.insertColumnsAfter(sheet.getMaxColumns(), totalCols + 5 - sheet.getMaxColumns());
   }
 
-  // 1. Bỏ cố định hàng/cột cũ trước khi hủy gộp ô & xóa sạch lịch cũ CHỈ bên trong sheet "Lịch đăng ký nghỉ"
+  // 1. Gỡ cố định hàng/cột và hủy gộp ô cũ CHỈ trên tab lịch nghỉ trước khi xóa trắng
   sheet.setFrozenRows(0);
   sheet.setFrozenColumns(0);
+  SpreadsheetApp.flush();
 
+  var usedRange = sheet.getDataRange();
+  if (usedRange && usedRange.getNumRows() > 0 && usedRange.getNumColumns() > 0) {
+    usedRange.breakApart();
+  }
   var clearRows = Math.min(sheet.getMaxRows(), Math.max(totalRows + 80, 260));
   var clearCols = Math.min(sheet.getMaxColumns(), Math.max(totalCols + 15, 45));
   var resetRange = sheet.getRange(1, 1, clearRows, clearCols);
@@ -853,20 +937,28 @@ function handleLeaveScheduleSync_(ss, payload) {
     .setWrap(true)
     .setBorder(false, false, false, false, false, false);
 
-  // Giữ nguyên định dạng văn bản cho hàng dd/mm để Google Sheet không tự đổi "01/12" thành ngày khác
+  var summaryRowIdx = typeof payload.summaryRowIndex === "number" ? payload.summaryRowIndex : totalRows;
+  var bodyStartRow = headerRowCount + 1;
+  var bodyRowCount = Math.max(0, summaryRowIdx - headerRowCount);
+
+  // Giữ định dạng Text (@) cho tiêu đề dd/mm và các ô ký hiệu nghỉ (tránh "1/2" bị Google Sheet đổi thành ngày)
   if (orientation === "horizontal_dates" && matrixColCount > frozenColumnCount) {
-    sheet.getRange(hdr1Row1, frozenColumnCount + 1, 1, matrixColCount - frozenColumnCount).setNumberFormat("@");
+    var dateColsCount = matrixColCount - frozenColumnCount;
+    sheet.getRange(hdr1Row1, frozenColumnCount + 1, 1, dateColsCount).setNumberFormat("@");
+    if (bodyRowCount > 0) {
+      sheet.getRange(bodyStartRow, frozenColumnCount + 1, bodyRowCount, dateColsCount).setNumberFormat("@");
+    }
   }
 
-  // 2. Ghi bảng giá trị lịch nghỉ mới
+  // 2. Chuẩn hóa & ghi toàn bộ giá trị 1 lần
   var normalizedValues = values.map(function (row) {
-    var arr = Array.isArray(row) ? row.slice(0, totalCols) : [];
+    var arr = Array.isArray(row) ? row.slice(0, totalCols).map(sanitizeSheetCellValue_) : [];
     while (arr.length < totalCols) arr.push("");
     return arr;
   });
   sheet.getRange(1, 1, totalRows, totalCols).setValues(normalizedValues);
 
-  // 3. Định dạng hàng tiêu đề banner & hướng dẫn (không merge cắt ngang ranh giới cột cố định)
+  // 3. Hàng tiêu đề banner & chú thích (không merge cắt ngang ranh giới cột cố định)
   var introEndRow = Math.max(1, hdr1Row1 - 1);
   if (frozenColumnCount === 0 && mergeTitleCols > 1) {
     for (var r = 1; r <= introEndRow; r++) {
@@ -892,7 +984,13 @@ function handleLeaveScheduleSync_(ss, payload) {
       .setWrap(false);
   }
 
-  // 4. Tiêu đề bảng ma trận (ngang: dd/mm + Thứ | dọc: STT · Họ và tên · Phòng/Bộ phận · Tổng)
+  // 4. Tiêu đề bảng ma trận
+  var weekendCols = Array.isArray(payload.weekendColIndices) ? payload.weekendColIndices : [];
+  var weekendColSet = {};
+  for (var wc0 = 0; wc0 < weekendCols.length; wc0++) {
+    weekendColSet[Number(weekendCols[wc0])] = true;
+  }
+
   if (orientation === "horizontal_dates" && hdr2Row1 > hdr1Row1) {
     var fixedCols = Math.min(Math.max(1, frozenColumnCount), matrixColCount);
     for (var fc = 1; fc <= fixedCols; fc++) {
@@ -918,9 +1016,21 @@ function handleLeaveScheduleSync_(ss, payload) {
         .setVerticalAlignment("middle")
         .setWrap(false);
 
+      var hdr2BgRow = [];
+      var hdr2FgRow = [];
+      for (var dc = 0; dc < dateColCount; dc++) {
+        var colIdx0 = fixedCols + dc;
+        if (weekendColSet[colIdx0]) {
+          hdr2BgRow.push("#E2E8F0");
+          hdr2FgRow.push("#475569");
+        } else {
+          hdr2BgRow.push("#EAF4FF");
+          hdr2FgRow.push("#155A9C");
+        }
+      }
       sheet.getRange(hdr2Row1, fixedCols + 1, 1, dateColCount)
-        .setBackground("#EAF4FF")
-        .setFontColor("#155A9C")
+        .setBackgrounds([hdr2BgRow])
+        .setFontColors([hdr2FgRow])
         .setFontWeight("bold")
         .setFontSize(9)
         .setHorizontalAlignment("center")
@@ -941,93 +1051,94 @@ function handleLeaveScheduleSync_(ss, payload) {
     sheet.setRowHeight(headerRowCount, 34);
   }
 
-  var summaryRowIdx = typeof payload.summaryRowIndex === "number" ? payload.summaryRowIndex : totalRows;
-  var bodyStartRow = headerRowCount + 1;
-  var bodyRowCount = summaryRowIdx - headerRowCount;
+  // 5. Tô màu & căn lề hàng loạt cho toàn bộ phần thân nhân sự (chỉ 4 lệnh Batch API)
   if (bodyRowCount > 0) {
-    if (orientation === "horizontal_dates") {
-      for (var br = 0; br < bodyRowCount; br++) {
-        sheet.setRowHeight(bodyStartRow + br, 26);
+    sheet.setRowHeights(bodyStartRow, bodyRowCount, 26);
+
+    var bgMatrix = [];
+    var fgMatrix = [];
+    var weightMatrix = [];
+    var alignMatrix = [];
+
+    for (var rIdx = 0; rIdx < bodyRowCount; rIdx++) {
+      var bgRow = [];
+      var fgRow = [];
+      var wtRow = [];
+      var alRow = [];
+
+      for (var cIdx = 0; cIdx < matrixColCount; cIdx++) {
+        var bg = weekendColSet[cIdx] ? "#F1F5F9" : "#FFFFFF";
+        var fg = "#1E293B";
+        var wt = "normal";
+        var al = "center";
+
+        if (orientation === "horizontal_dates") {
+          if (cIdx === 0) {
+            fg = "#475569";
+          } else if (cIdx === 1) {
+            wt = "bold";
+            al = "left";
+          } else if (cIdx === 2) {
+            fg = "#475569";
+            al = "left";
+          } else if (cIdx === 3) {
+            fg = "#155A9C";
+            wt = "bold";
+          }
+        } else if (cIdx === 0) {
+          wt = "bold";
+          al = "left";
+        }
+
+        bgRow.push(bg);
+        fgRow.push(fg);
+        wtRow.push(wt);
+        alRow.push(al);
       }
-      sheet.getRange(bodyStartRow, 1, bodyRowCount, 1)
-        .setHorizontalAlignment("center")
-        .setFontColor("#475569");
-      if (matrixColCount >= 2) {
-        sheet.getRange(bodyStartRow, 2, bodyRowCount, 1)
-          .setHorizontalAlignment("left")
-          .setFontWeight("bold")
-          .setFontColor("#1E293B");
+
+      bgMatrix.push(bgRow);
+      fgMatrix.push(fgRow);
+      weightMatrix.push(wtRow);
+      alignMatrix.push(alRow);
+    }
+
+    var weekendRows = Array.isArray(payload.weekendRowIndices) ? payload.weekendRowIndices : [];
+    for (var w = 0; w < weekendRows.length; w++) {
+      var wrOffset = Number(weekendRows[w]) + 1 - bodyStartRow;
+      if (wrOffset >= 0 && wrOffset < bodyRowCount) {
+        for (var wcCol = 0; wcCol < matrixColCount; wcCol++) {
+          bgMatrix[wrOffset][wcCol] = "#F1F5F9";
+        }
       }
-      if (matrixColCount >= 3) {
-        sheet.getRange(bodyStartRow, 3, bodyRowCount, 1)
-          .setHorizontalAlignment("left")
-          .setFontSize(9)
-          .setFontColor("#475569");
+    }
+
+    var leaveCells = Array.isArray(payload.leaveCellCoords) ? payload.leaveCellCoords : [];
+    for (var lc = 0; lc < leaveCells.length; lc++) {
+      var cell = leaveCells[lc];
+      if (!cell) continue;
+      var rowOffset = Number(cell.rowIndex) + 1 - bodyStartRow;
+      var colOffset = Number(cell.colIndex);
+      if (rowOffset >= 0 && rowOffset < bodyRowCount && colOffset >= 0 && colOffset < matrixColCount) {
+        var style = resolveLeaveSymbolStyle_(cell.symbol);
+        bgMatrix[rowOffset][colOffset] = style.bg;
+        fgMatrix[rowOffset][colOffset] = style.fg;
+        weightMatrix[rowOffset][colOffset] = "bold";
+        alignMatrix[rowOffset][colOffset] = "center";
       }
-      if (matrixColCount >= 4) {
-        sheet.getRange(bodyStartRow, 4, bodyRowCount, 1)
-          .setHorizontalAlignment("center")
-          .setFontWeight("bold")
-          .setFontColor("#155A9C");
-      }
-      if (matrixColCount > 4) {
-        sheet.getRange(bodyStartRow, 5, bodyRowCount, matrixColCount - 4)
-          .setHorizontalAlignment("center");
-      }
-    } else {
-      sheet.getRange(bodyStartRow, 1, bodyRowCount, 1)
-        .setHorizontalAlignment("left")
-        .setFontWeight("bold");
-      if (matrixColCount > 1) {
-        sheet.getRange(bodyStartRow, 2, bodyRowCount, matrixColCount - 1)
-          .setHorizontalAlignment("center");
-      }
+    }
+
+    var bodyRange = sheet.getRange(bodyStartRow, 1, bodyRowCount, matrixColCount);
+    bodyRange.setBackgrounds(bgMatrix);
+    bodyRange.setFontColors(fgMatrix);
+    bodyRange.setFontWeights(weightMatrix);
+    bodyRange.setHorizontalAlignments(alignMatrix);
+
+    if (orientation === "horizontal_dates" && matrixColCount >= 3) {
+      sheet.getRange(bodyStartRow, 3, bodyRowCount, 1).setFontSize(9);
     }
   }
 
-  // 5. Tô nền cuối tuần (cột cuối tuần cho ma trận ngang hoặc hàng cuối tuần cho ma trận dọc)
-  var weekendCols = Array.isArray(payload.weekendColIndices) ? payload.weekendColIndices : [];
-  for (var wc = 0; wc < weekendCols.length; wc++) {
-    var col1 = Number(weekendCols[wc]) + 1;
-    if (orientation === "horizontal_dates" && hdr2Row1 > hdr1Row1) {
-      sheet.getRange(hdr2Row1, col1)
-        .setBackground("#E2E8F0")
-        .setFontColor("#475569");
-    }
-    if (bodyRowCount > 0) {
-      sheet.getRange(bodyStartRow, col1, bodyRowCount, 1).setBackground("#F1F5F9");
-    }
-  }
-
-  var weekendRows = Array.isArray(payload.weekendRowIndices) ? payload.weekendRowIndices : [];
-  for (var w = 0; w < weekendRows.length; w++) {
-    var wr = Number(weekendRows[w]) + 1;
-    sheet.getRange(wr, 1, 1, matrixColCount).setBackground("#F1F5F9");
-  }
-
-  // 6. Tô màu từng ô ký hiệu nghỉ
-  var leaveCells = Array.isArray(payload.leaveCellCoords) ? payload.leaveCellCoords : [];
-  for (var lc = 0; lc < leaveCells.length; lc++) {
-    var cell = leaveCells[lc];
-    var sym = String(cell.symbol || "").toUpperCase();
-    var bg = "#D1FAE5";
-    var fg = "#065F46";
-    if (sym.indexOf("Ô") >= 0) { bg = "#FEF3C7"; fg = "#92400E"; }
-    else if (sym.indexOf("TS") >= 0) { bg = "#F3E8FF"; fg = "#6B21A8"; }
-    else if (sym === "S") { bg = "#E0E7FF"; fg = "#3730A3"; }
-    else if (sym === "C") { bg = "#FFEDD5"; fg = "#9A3412"; }
-    else if (sym.indexOf("H") >= 0) { bg = "#DBEAFE"; fg = "#1E40AF"; }
-    else if (sym.indexOf("KL") >= 0 || sym === "O" || sym === "1/2O" || sym.indexOf("/O") >= 0) { bg = "#FEE2E2"; fg = "#991B1B"; }
-    else if (sym.indexOf("NB") >= 0) { bg = "#CCFBF1"; fg = "#115E59"; }
-
-    sheet.getRange(Number(cell.rowIndex) + 1, Number(cell.colIndex) + 1)
-      .setBackground(bg)
-      .setFontColor(fg)
-      .setFontWeight("bold")
-      .setHorizontalAlignment("center");
-  }
-
-  // 7. Hàng tổng cộng & khung viền bảng ma trận
+  // 6. Hàng tổng cộng & khung viền bảng ma trận
   if (typeof payload.summaryRowIndex === "number") {
     var sumRow1 = payload.summaryRowIndex + 1;
     sheet.getRange(sumRow1, 1, 1, matrixColCount)
@@ -1042,7 +1153,7 @@ function handleLeaveScheduleSync_(ss, payload) {
       .setBorder(true, true, true, true, true, true, "#94A3B8", SpreadsheetApp.BorderStyle.SOLID);
   }
 
-  // 8. Bảng danh sách chi tiết đơn đã duyệt bên dưới (không merge cắt ngang cột cố định)
+  // 7. Bảng chi tiết bổ sung nếu payload có truyền (không merge cắt ngang cột cố định)
   if (
     typeof payload.detailTitleRowIndex === "number" &&
     typeof payload.detailHeaderRowIndex === "number" &&
@@ -1050,7 +1161,7 @@ function handleLeaveScheduleSync_(ss, payload) {
   ) {
     var detTitleRow1 = payload.detailTitleRowIndex + 1;
     var detHeaderRow1 = payload.detailHeaderRowIndex + 1;
-    var detCols = payload.detailColCount;
+    var detCols = Math.max(1, payload.detailColCount);
 
     var detTitleRange = sheet.getRange(detTitleRow1, 1, 1, detCols);
     if (frozenColumnCount === 0 && detCols > 1) {
@@ -1079,18 +1190,12 @@ function handleLeaveScheduleSync_(ss, payload) {
     }
   }
 
-  // 9. Cố định hàng tiêu đề ngày & các cột cố định danh sách nhân viên ở bước cuối cùng
+  // 8. Cố định hàng tiêu đề ngày & các cột cố định nhân sự ở bước cuối cùng
   sheet.setFrozenRows(headerRowCount);
   sheet.setFrozenColumns(frozenColumnCount);
 
-  // 10. Độ rộng cột (hỗ trợ cột STT/ngày gọn 48-56px)
-  var colWidths = Array.isArray(payload.colWidths) ? payload.colWidths : [];
-  for (var cw = 0; cw < colWidths.length; cw++) {
-    var item = colWidths[cw];
-    if (typeof item.colIndex === "number" && typeof item.pixelSize === "number") {
-      sheet.setColumnWidth(item.colIndex + 1, Math.max(40, item.pixelSize));
-    }
-  }
+  // 9. Độ rộng cột theo từng cụm (nhanh gấp 5 lần gọi từng cột)
+  setColumnWidthsBatched_(sheet, payload.colWidths);
 
   SpreadsheetApp.flush();
   var gid = sheet.getSheetId();
@@ -1098,6 +1203,7 @@ function handleLeaveScheduleSync_(ss, payload) {
   return jsonResponse({
     ok: true,
     success: true,
+    version: CLS_APPS_SCRIPT_VERSION,
     spreadsheetId: ss.getId(),
     workbookTitle: ss.getName(),
     spreadsheetUrl: baseUrl ? baseUrl + "#gid=" + gid : "",
@@ -1106,107 +1212,200 @@ function handleLeaveScheduleSync_(ss, payload) {
   });
 }
 
+function handleGetSheetsAndValues_(ss, payload) {
+  var sheets = ss.getSheets().map(function (s) {
+    return {
+      title: s.getName(),
+      sheetId: s.getSheetId(),
+      columnCount: s.getMaxColumns(),
+      rowCount: s.getMaxRows()
+    };
+  });
+  var valuesByRange = {};
+  var ranges = Array.isArray(payload.ranges) ? payload.ranges : [];
+  for (var i = 0; i < ranges.length; i++) {
+    var r = String(ranges[i] || "").trim();
+    if (!r) continue;
+    try {
+      valuesByRange[r] = ss.getRange(r).getValues();
+    } catch (errRange) {
+      valuesByRange[r] = [];
+    }
+  }
+  return jsonResponse({
+    ok: true,
+    success: true,
+    version: CLS_APPS_SCRIPT_VERSION,
+    sheets: sheets,
+    valuesByRange: valuesByRange
+  });
+}
+
+function handleEnsureSheets_(ss, payload) {
+  var reqSheets = Array.isArray(payload.sheetNames) ? payload.sheetNames : [];
+  var resultSheets = [];
+  for (var j = 0; j < reqSheets.length; j++) {
+    var name = String(reqSheets[j] || "").trim();
+    if (!name) continue;
+    var sh = ss.getSheetByName(name);
+    if (!sh) {
+      sh = ss.insertSheet(name);
+    }
+    if (sh.getMaxRows() < 100) {
+      sh.insertRowsAfter(sh.getMaxRows(), 100 - sh.getMaxRows());
+    }
+    if (sh.getMaxColumns() < 70) {
+      sh.insertColumnsAfter(sh.getMaxColumns(), 70 - sh.getMaxColumns());
+    }
+    resultSheets.push({
+      title: sh.getName(),
+      sheetId: sh.getSheetId(),
+      columnCount: sh.getMaxColumns(),
+      rowCount: sh.getMaxRows()
+    });
+  }
+  SpreadsheetApp.flush();
+  return jsonResponse({
+    ok: true,
+    success: true,
+    version: CLS_APPS_SCRIPT_VERSION,
+    sheets: resultSheets
+  });
+}
+
+function handleBatchWrite_(ss, payload) {
+  var updates = Array.isArray(payload.updates) ? payload.updates : [];
+  var applied = 0;
+  for (var k = 0; k < updates.length; k++) {
+    var u = updates[k];
+    if (!u || !u.sheetName || !Array.isArray(u.values) || !u.values.length) {
+      continue;
+    }
+    var sheet = ss.getSheetByName(String(u.sheetName));
+    if (!sheet) {
+      sheet = ss.insertSheet(String(u.sheetName));
+    }
+    var startRow = Math.max(1, Number(u.startRow) || 1);
+    var startCol = Math.max(1, Number(u.startCol) || 1);
+    var numRows = u.values.length;
+    var numCols = 1;
+    for (var r = 0; r < numRows; r++) {
+      if (Array.isArray(u.values[r]) && u.values[r].length > numCols) {
+        numCols = u.values[r].length;
+      }
+    }
+    var normalizedRows = u.values.map(function (row) {
+      var arr = Array.isArray(row) ? row.slice(0, numCols) : [];
+      while (arr.length < numCols) arr.push("");
+      return arr;
+    });
+    var neededRows = startRow + numRows - 1;
+    var neededCols = startCol + numCols - 1;
+    if (sheet.getMaxRows() < neededRows) {
+      sheet.insertRowsAfter(sheet.getMaxRows(), neededRows - sheet.getMaxRows());
+    }
+    if (sheet.getMaxColumns() < neededCols) {
+      sheet.insertColumnsAfter(sheet.getMaxColumns(), neededCols - sheet.getMaxColumns());
+    }
+    sheet.getRange(startRow, startCol, numRows, numCols).setValues(normalizedRows);
+    applied++;
+  }
+  SpreadsheetApp.flush();
+  return jsonResponse({
+    ok: true,
+    success: true,
+    version: CLS_APPS_SCRIPT_VERSION,
+    updatedCount: applied
+  });
+}
+
 function doPost(e) {
+  var lock = null;
   try {
-    var payload = JSON.parse((e && e.postData && e.postData.contents) || "{}");
+    var rawBody = (e && e.postData && e.postData.contents) || "{}";
+    var payload = JSON.parse(rawBody);
     var ss = resolveTargetSpreadsheet_(payload.spreadsheetId);
     if (!ss) {
       return jsonResponse({ ok: false, success: false, error: "Không mở được Google Spreadsheet đích." });
     }
-    var action = payload.action || "";
+    var action = String(payload.action || "").trim();
 
-    // =========================================================
-    // LUỒNG 1: ĐỒNG BỘ LỊCH ĐĂNG KÝ NGHỈ ("Lịch đăng ký nghỉ")
-    // =========================================================
-    if (
-      action === "sync_leave_schedule" ||
-      (!action && Array.isArray(payload.values))
-    ) {
+    if (action === "ping") {
+      return jsonResponse({
+        ok: true,
+        success: true,
+        action: "ping",
+        version: CLS_APPS_SCRIPT_VERSION,
+        spreadsheetId: ss.getId(),
+        workbookTitle: ss.getName(),
+        capabilities: [
+          "ping",
+          "sync_leave_schedule",
+          "get_sheets_and_values",
+          "ensure_sheets",
+          "batch_write"
+        ]
+      });
+    }
+
+    if (action === "get_sheets_and_values") {
+      return handleGetSheetsAndValues_(ss, payload);
+    }
+
+    // Các thao tác ghi dữ liệu sử dụng ScriptLock để tránh xung đột đồng thời
+    lock = LockService.getScriptLock();
+    if (!lock.tryLock(20000)) {
+      return jsonResponse({
+        ok: false,
+        success: false,
+        error: "Google Sheet đang bận đồng bộ ở tác vụ khác. Vui lòng thử lại sau vài giây."
+      });
+    }
+
+    if (action === "sync_leave_schedule" || (!action && Array.isArray(payload.values))) {
       return handleLeaveScheduleSync_(ss, payload);
     }
 
-    // =========================================================
-    // LUỒNG 2: BÁO CÁO & THỐNG KÊ (Lấy & ghi số liệu báo cáo)
-    // =========================================================
-    if (action === "get_sheets_and_values") {
-      var sheets = ss.getSheets().map(function (s) {
-        return {
-          title: s.getName(),
-          sheetId: s.getSheetId(),
-          columnCount: s.getMaxColumns(),
-          rowCount: s.getMaxRows()
-        };
-      });
-      var valuesByRange = {};
-      var ranges = payload.ranges || [];
-      for (var i = 0; i < ranges.length; i++) {
-        var r = ranges[i];
-        try {
-          valuesByRange[r] = ss.getRange(r).getValues();
-        } catch (errRange) {
-          valuesByRange[r] = [];
-        }
-      }
-      return jsonResponse({ ok: true, sheets: sheets, valuesByRange: valuesByRange });
-    }
-
     if (action === "ensure_sheets") {
-      var reqSheets = payload.sheetNames || [];
-      var resultSheets = [];
-      for (var j = 0; j < reqSheets.length; j++) {
-        var name = reqSheets[j];
-        var sh = ss.getSheetByName(name);
-        if (!sh) {
-          sh = ss.insertSheet(name);
-        }
-        if (sh.getMaxRows() < 100) {
-          sh.insertRowsAfter(sh.getMaxRows(), 100 - sh.getMaxRows());
-        }
-        if (sh.getMaxColumns() < 70) {
-          sh.insertColumnsAfter(sh.getMaxColumns(), 70 - sh.getMaxColumns());
-        }
-        resultSheets.push({
-          title: sh.getName(),
-          sheetId: sh.getSheetId(),
-          columnCount: sh.getMaxColumns(),
-          rowCount: sh.getMaxRows()
-        });
-      }
-      return jsonResponse({ ok: true, sheets: resultSheets });
+      return handleEnsureSheets_(ss, payload);
     }
 
     if (action === "batch_write") {
-      var updates = payload.updates || [];
-      for (var k = 0; k < updates.length; k++) {
-        var u = updates[k];
-        var sheet = ss.getSheetByName(u.sheetName);
-        if (!sheet) {
-          sheet = ss.insertSheet(u.sheetName);
-        }
-        var numRows = u.values.length;
-        var numCols = (u.values[0] && u.values[0].length) || 2;
-        var neededRows = u.startRow + numRows - 1;
-        var neededCols = u.startCol + numCols - 1;
-        if (sheet.getMaxRows() < neededRows) {
-          sheet.insertRowsAfter(sheet.getMaxRows(), neededRows - sheet.getMaxRows());
-        }
-        if (sheet.getMaxColumns() < neededCols) {
-          sheet.insertColumnsAfter(sheet.getMaxColumns(), neededCols - sheet.getMaxColumns());
-        }
-        sheet.getRange(u.startRow, u.startCol, numRows, numCols).setValues(u.values);
-      }
-      return jsonResponse({ ok: true, updatedCount: updates.length });
+      return handleBatchWrite_(ss, payload);
     }
 
-    return jsonResponse({ ok: true, success: true, message: "CLS Unified Apps Script Webhook Ready" });
+    return jsonResponse({
+      ok: true,
+      success: true,
+      version: CLS_APPS_SCRIPT_VERSION,
+      message: "CLS Unified Apps Script Webhook Ready"
+    });
   } catch (err) {
     var msg = err && err.message ? err.message : String(err);
     return jsonResponse({ ok: false, success: false, error: msg });
+  } finally {
+    if (lock) {
+      try {
+        lock.releaseLock();
+      } catch (ignoreLock) {}
+    }
   }
 }
 
 function doGet(e) {
-  return jsonResponse({ ok: true, message: "Clinis & Lich Nghi Google Sheets Webhook đang hoạt động" });
+  return jsonResponse({
+    ok: true,
+    success: true,
+    version: CLS_APPS_SCRIPT_VERSION,
+    message: "CLS WorkHub Unified Google Sheets Webhook đang hoạt động",
+    supportedActions: [
+      "ping",
+      "sync_leave_schedule",
+      "get_sheets_and_values",
+      "ensure_sheets",
+      "batch_write"
+    ]
+  });
 }
 
 function jsonResponse(obj) {

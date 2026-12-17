@@ -163,6 +163,7 @@ class PostgresSyncService {
   private lastServerTimeMs = 0;
   private isHydrating = false;
   private isFlushingMutations = false;
+  private activeFlushMutationsPromise: Promise<void> | null = null;
   private inMemorySessionToken = '';
   private streamAbortController: AbortController | null = null;
   private sseReconnectTimer: number | null = null;
@@ -1861,6 +1862,17 @@ class PostgresSyncService {
     await this.flushFailedRetries(useKeepalive);
   }
 
+  public applyExternalServerEntityChange(
+    change: ServerEntityChangeItem | null | undefined
+  ): boolean {
+    if (!change || !change.entityType || !change.id) return false;
+    const opKey = `${change.entityType}:${change.id}`;
+    if (this.pendingEntityOps.has(opKey) || this.inFlightEntityKeys.has(opKey)) {
+      return false;
+    }
+    return storageService.applyServerEntityChanges([change]);
+  }
+
   private async flushFailedRetries(useKeepalive = false): Promise<void> {
     if (!this.state.configured || !this.state.authenticated) return;
 
@@ -2165,12 +2177,17 @@ class PostgresSyncService {
   }
 
   private async flushEntityMutations(keepalive = false): Promise<void> {
-    if (
-      !this.state.configured ||
-      !this.state.authenticated ||
-      this.isFlushingMutations ||
-      this.pendingEntityOps.size === 0
-    ) {
+    if (!this.state.configured || !this.state.authenticated) {
+      return;
+    }
+    if (this.isFlushingMutations && this.activeFlushMutationsPromise) {
+      if (!keepalive) {
+        await this.activeFlushMutationsPromise.catch(() => {});
+      } else {
+        return;
+      }
+    }
+    if (this.isFlushingMutations || this.pendingEntityOps.size === 0) {
       return;
     }
 
@@ -2183,6 +2200,8 @@ class PostgresSyncService {
     }
     const batchOps = batchEntries.map(([, op]) => op);
     this.updatePendingChangesCount();
+
+    const runPromise = (async () => {
 
     try {
       const res = await fetch('/api/v2/mutations', {
@@ -2274,6 +2293,7 @@ class PostgresSyncService {
         this.inFlightEntityKeys.delete(k);
       }
       this.isFlushingMutations = false;
+      this.activeFlushMutationsPromise = null;
       this.updatePendingChangesCount();
 
       if (this.pendingEntityOps.size > 0 && !this.pendingMutationsTimer && !keepalive) {
@@ -2283,6 +2303,10 @@ class PostgresSyncService {
         }, 120);
       }
     }
+    })();
+
+    this.activeFlushMutationsPromise = runPromise;
+    await runPromise;
   }
 
   private async pushBucket(

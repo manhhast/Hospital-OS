@@ -469,6 +469,7 @@ async function resolveLeaveSheetActor(req: Request): Promise<{
   actorId: string;
   actorName: string;
   canEditConfig: boolean;
+  isSystemAdmin: boolean;
 }> {
   const pool = getSharedPgPool();
   if (pool) {
@@ -493,6 +494,7 @@ async function resolveLeaveSheetActor(req: Request): Promise<{
       actorId: pgCtx.actorAccess.userId,
       actorName: pgCtx.actorAccess.userName || pgCtx.session.name || "Cán bộ y tế",
       canEditConfig,
+      isSystemAdmin: Boolean(pgCtx.actorAccess.isSystemAdmin),
     };
   }
 
@@ -507,6 +509,7 @@ async function resolveLeaveSheetActor(req: Request): Promise<{
     actorId: "LOCAL-DEV-PREVIEW",
     actorName: "Cán bộ xem trước (Dev)",
     canEditConfig: true,
+    isSystemAdmin: false,
   };
 }
 
@@ -642,6 +645,117 @@ async function postLeaveSheetToAppsScriptSafely(
       spreadsheetUrl: resolvedUrl,
       leaveSheetGid,
       createdSheetTab: Boolean(parsed.createdSheetTab),
+    };
+  }
+
+  throw new Error("Google Apps Script chuyển hướng quá nhiều lần.");
+}
+
+async function pingLeaveSheetAppsScriptSafely(
+  appsScriptUrl: string,
+  spreadsheetId?: string
+): Promise<{
+  ok: boolean;
+  version?: string;
+  isUnifiedLatest: boolean;
+  spreadsheetId?: string;
+  workbookTitle?: string;
+  capabilities: string[];
+  latencyMs: number;
+  note?: string;
+}> {
+  const urlCheck = validateAppsScriptUrl(appsScriptUrl);
+  if (urlCheck.valid === false) {
+    throw new Error(urlCheck.error);
+  }
+  if (!urlCheck.normalizedUrl) {
+    throw new Error("Vui lòng dán Google Apps Script Web App URL trước khi kiểm tra.");
+  }
+
+  const startedAt = Date.now();
+  let currentUrl = urlCheck.normalizedUrl;
+  let method: "POST" | "GET" = "POST";
+  const bodyJson = JSON.stringify({
+    action: "ping",
+    spreadsheetId: spreadsheetId || DEFAULT_SHARED_REPORT_SPREADSHEET_ID,
+  });
+
+  for (let hop = 0; hop <= 3; hop++) {
+    const res = await fetch(currentUrl, {
+      method,
+      headers:
+        method === "POST"
+          ? { "Content-Type": "application/json", Accept: "application/json, text/plain" }
+          : { Accept: "application/json, text/plain" },
+      body: method === "POST" ? bodyJson : undefined,
+      redirect: "manual",
+      signal: AbortSignal.timeout(15000),
+    });
+
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get("location");
+      if (!location) {
+        throw new Error("Google Apps Script chuyển hướng thiếu địa chỉ đích.");
+      }
+      const nextUrl = new URL(location, currentUrl);
+      if (
+        nextUrl.protocol !== "https:" ||
+        !ALLOWED_APPS_SCRIPT_HOSTS.has(nextUrl.hostname.toLowerCase())
+      ) {
+        throw new Error("Google Apps Script chuyển hướng tới tên miền không hợp lệ.");
+      }
+      currentUrl = nextUrl.toString();
+      method = res.status === 307 || res.status === 308 ? "POST" : "GET";
+      continue;
+    }
+
+    const text = await res.text();
+    if (!res.ok) {
+      throw new Error(`Google Apps Script trả về lỗi HTTP ${res.status}.`);
+    }
+
+    let parsed: {
+      ok?: boolean;
+      success?: boolean;
+      error?: string;
+      message?: string;
+      version?: string;
+      spreadsheetId?: string;
+      workbookTitle?: string;
+      capabilities?: unknown;
+    };
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      if (text.toLowerCase().includes("<!doctype html") || text.toLowerCase().includes("servicelogin")) {
+        throw new Error(
+          "Apps Script đang yêu cầu đăng nhập Google. Vui lòng triển khai lại với quyền 'Bất kỳ ai (Anyone)' và 'Thực thi với tư cách: Tôi'."
+        );
+      }
+      throw new Error("Phản hồi từ Google Apps Script không đúng định dạng JSON.");
+    }
+
+    if (!parsed || parsed.success === false || parsed.ok === false) {
+      throw new Error(parsed?.error || "Google Apps Script trả về trạng thái lỗi.");
+    }
+
+    const capabilities = Array.isArray(parsed.capabilities)
+      ? parsed.capabilities.map((c) => String(c))
+      : [];
+    const isUnifiedLatest =
+      Boolean(parsed.version) && capabilities.includes("sync_leave_schedule");
+
+    return {
+      ok: true,
+      version: parsed.version ? String(parsed.version) : undefined,
+      isUnifiedLatest,
+      spreadsheetId: parsed.spreadsheetId ? String(parsed.spreadsheetId) : undefined,
+      workbookTitle: parsed.workbookTitle ? String(parsed.workbookTitle) : undefined,
+      capabilities,
+      latencyMs: Math.max(1, Date.now() - startedAt),
+      note: isUnifiedLatest
+        ? undefined
+        : "Đã kết nối được nhưng Web App đang chạy phiên bản cũ. Hãy cập nhật mã mới nhất và chọn Triển khai -> Quản lý các triển khai -> Phiên bản mới.",
     };
   }
 
@@ -931,6 +1045,33 @@ export function registerLeaveSheetRoutes(app: Express): void {
     }
   });
 
+  app.post("/api/leave-sheet/test-apps-script", requireAppAuth, async (req: Request, res: Response) => {
+    try {
+      const actor = await resolveLeaveSheetActor(req);
+      if (!actor.canEditConfig) {
+        return res.status(403).json({
+          success: false,
+          error: "Chỉ Quản trị viên hoặc Lãnh đạo khoa mới có quyền kiểm tra kết nối Apps Script.",
+        });
+      }
+      const pool = getSharedPgPool();
+      const rawInput = typeof req.body?.appsScriptUrl === "string" ? req.body.appsScriptUrl.trim() : "";
+      let targetUrl = rawInput;
+      if (!targetUrl) {
+        const store = await loadStoreState(pool);
+        targetUrl = store.appsScriptUrl || "";
+      }
+      const spreadsheetId = String(req.body?.spreadsheetId || DEFAULT_SHARED_REPORT_SPREADSHEET_ID)
+        .replace(/[^a-zA-Z0-9_-]/g, "")
+        .slice(0, 120);
+
+      const pingResult = await pingLeaveSheetAppsScriptSafely(targetUrl, spreadsheetId);
+      res.json({ success: true, data: pingResult });
+    } catch (err) {
+      sendError(res, err, "Không thể kiểm tra kết nối tới Google Apps Script.");
+    }
+  });
+
   app.put("/api/leave-sheet/auto-sync", requireAppAuth, async (req: Request, res: Response) => {
     try {
       const actor = await resolveLeaveSheetActor(req);
@@ -970,7 +1111,7 @@ export function registerLeaveSheetRoutes(app: Express): void {
         lastAutoSyncError: enabled === false ? undefined : current.lastAutoSyncError,
       }));
 
-      await updateLeaveSheetStateInSettingsDb({
+      const settingsUpdate = await updateLeaveSheetStateInSettingsDb({
         autoSyncEnabled:
           typeof saved.autoSyncEnabled === "boolean" ? saved.autoSyncEnabled : undefined,
         autoSyncIntervalMinutes:
@@ -979,6 +1120,7 @@ export function registerLeaveSheetRoutes(app: Express): void {
             : undefined,
         actorId: actor.actorId,
         actorName: actor.actorName,
+        viewerIsAdmin: actor.isSystemAdmin,
       });
 
       const settingsMeta = await loadSettingsBucketWithMetaForServer();
@@ -997,7 +1139,13 @@ export function registerLeaveSheetRoutes(app: Express): void {
         schedule,
         canEditConfig: actor.canEditConfig,
       });
-      res.json({ success: true, data });
+      res.json({
+        success: true,
+        data: {
+          ...data,
+          ...(settingsUpdate.settingsEntity ? { settingsEntity: settingsUpdate.settingsEntity } : {}),
+        },
+      });
     } catch (err) {
       sendError(res, err, "Không thể lưu cấu hình tự động đồng bộ Google Sheet.");
     }
@@ -1066,14 +1214,19 @@ export function registerLeaveSheetRoutes(app: Express): void {
         lastAutoSyncError: undefined,
         lastAutoSyncAttemptMs: nowMs,
       }));
-      const { year } = getVNYearMonth();
-      await updateLeaveSheetStateInSettingsDb({
+      const parsedYear = Number(body.year);
+      const targetYear =
+        Number.isInteger(parsedYear) && parsedYear >= 1900 && parsedYear <= 2100
+          ? parsedYear
+          : getVNYearMonth().year;
+      const settingsUpdate = await updateLeaveSheetStateInSettingsDb({
         spreadsheetId: syncResult.spreadsheetId,
         spreadsheetUrl: syncResult.spreadsheetUrl,
         syncedAtIso,
-        year,
+        year: targetYear,
         actorId: actor.actorId,
         actorName: actor.actorName,
+        viewerIsAdmin: actor.isSystemAdmin,
       });
 
       res.json({
@@ -1081,6 +1234,7 @@ export function registerLeaveSheetRoutes(app: Express): void {
         data: {
           ...syncResult,
           syncedAtIso,
+          ...(settingsUpdate.settingsEntity ? { settingsEntity: settingsUpdate.settingsEntity } : {}),
         },
       });
     } catch (err) {

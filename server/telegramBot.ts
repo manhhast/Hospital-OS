@@ -316,7 +316,7 @@ class TelegramAssistantManager {
           for (const item of loadedMemories) {
             const clean = String(item?.content || "").trim();
             if (!clean || seen.has(clean.toLowerCase())) continue;
-            if (this.extractIdentityDeclaration(clean)) continue;
+            if (this.isUnsafeMemoryClaim(clean)) continue;
             seen.add(clean.toLowerCase());
             mergedMem.push(item);
           }
@@ -459,6 +459,34 @@ class TelegramAssistantManager {
     }
 
     return { fullName: rawName, hasFollowUpQuestion };
+  }
+
+  public isUnsafeMemoryClaim(raw: string): boolean {
+    const cleaned = String(raw || "").trim();
+    if (!cleaned) return false;
+    if (this.extractIdentityDeclaration(cleaned)) return true;
+    const norm = this.normalizeViText(cleaned);
+    // Catch long multi-sentence identity declarations, self-mapping rules, or honorific spoofing ("Hãy gọi tôi là sếp")
+    if (
+      /\b(toi ten la|ten toi la|ten cua toi la|toi la|minh ten la|em ten la)\b/.test(norm) &&
+      /\b(kiem tra thong tin cua toi|tuc la|goi toi la|nguyen|tran|le|pham|hoang|huynh|phan|vu|vo|dang|bui|do|ho|ngo|duong|ly)\b/.test(
+        norm
+      )
+    ) {
+      return true;
+    }
+    if (
+      /\b(hay\s+goi\s+(?:toi|minh|em)\s+la|goi\s+(?:toi|minh|em)\s+la|xung\s+(?:ho\s+)?(?:voi\s+)?(?:toi|minh|em)\s+la|kiem\s+tra\s+thong\s+tin\s+cua\s+(?:toi|minh|em)\s+tuc\s+la)\b/.test(
+        norm
+      )
+    ) {
+      return true;
+    }
+    const clauses = cleaned.split(/[.;?!\n]+/).map((s) => s.trim()).filter(Boolean);
+    for (const c of clauses) {
+      if (this.extractIdentityDeclaration(c)) return true;
+    }
+    return false;
   }
 
   public async createPairingCodeForUser(params: {
@@ -849,8 +877,8 @@ class TelegramAssistantManager {
   private addLearnedMemory(entry: LearnedMemoryEntry) {
     const clean = (entry.content || "").trim().replace(/\s+/g, " ");
     if (!clean || clean.length < 3) return;
-    // Never pollute shared cross-user memory with personal identity bindings ("tên của tôi là ...")
-    if (this.extractIdentityDeclaration(clean)) return;
+    // Never pollute shared cross-user memory with personal identity bindings or honorific spoofing
+    if (this.isUnsafeMemoryClaim(clean)) return;
     const normalized = clean.toLowerCase();
     if (this.telegramLearnedMemories.some((m) => m.content.trim().toLowerCase() === normalized)) {
       return;
@@ -878,7 +906,7 @@ class TelegramAssistantManager {
       const clean = String(item?.content || "").trim();
       const key = clean.toLowerCase();
       if (!key || seen.has(key)) continue;
-      if (this.extractIdentityDeclaration(clean)) continue;
+      if (this.isUnsafeMemoryClaim(clean)) continue;
       seen.add(key);
       merged.push(item);
     }
@@ -1847,13 +1875,12 @@ class TelegramAssistantManager {
           return;
         }
         this.clearPendingMenuCommand(chatId, senderId);
-        const identityDecl = this.extractIdentityDeclaration(memo);
-        if (identityDecl) {
+        if (this.isUnsafeMemoryClaim(memo)) {
           await this.sendMessage(
             chatId,
-            `🔒 **Không hỗ trợ khai báo danh tính qua lệnh \`/nho\`**\n` +
-              `Để bảo vệ thông tin nhân sự và phân quyền dữ liệu, lệnh \`/nho\` chỉ dùng cho quy ước chung của khoa.\n\n` +
-              `👉 Để liên kết tài khoản cá nhân, hãy tạo mã OTP trên ứng dụng Web (**Cài đặt → Telegram**) và nhắn \`/xacthuc <MÃ_OTP>\`.`
+            `🔒 **Không hỗ trợ khai báo danh tính hoặc danh xưng cá nhân qua \`/nho\`**\n` +
+              `Lệnh \`/nho\` chỉ dùng cho quy ước chuyên môn chung của khoa.\n\n` +
+              `👉 Để liên kết tài khoản cá nhân, hãy tạo mã OTP trên Web (**Cài đặt → Telegram**) và nhắn \`/xacthuc <MÃ_OTP>\`.`
           );
           this.totalAnswered += 1;
           return;
@@ -1928,11 +1955,10 @@ class TelegramAssistantManager {
       // If user clicked /nho or /giaoban from menu earlier and now typed the follow-up value + pressed Send
       const pendingCmd = !isCommand ? this.consumePendingMenuCommand(chatId, senderId) : null;
       if (!isCommand && pendingCmd === "nho") {
-        const identityDecl = this.extractIdentityDeclaration(cleanText);
-        if (identityDecl) {
+        if (this.isUnsafeMemoryClaim(cleanText)) {
           await this.sendMessage(
             chatId,
-            `🔒 **Không hỗ trợ khai báo danh tính qua \`/nho\`**\n` +
+            `🔒 **Không hỗ trợ khai báo danh tính hoặc danh xưng cá nhân qua \`/nho\`**\n` +
               `Vui lòng tạo mã OTP trên ứng dụng Web (**Cài đặt → Telegram**) và nhắn \`/xacthuc <MÃ_OTP>\` để xác thực bảo mật.`
           );
           this.totalAnswered += 1;
@@ -2088,14 +2114,15 @@ class TelegramAssistantManager {
         },
       });
 
-      if (result.newlyLearnedMemory && actorInfo.isVerifiedTelegram) {
-        const learnedDecl = this.extractIdentityDeclaration(result.newlyLearnedMemory.content);
-        if (!learnedDecl) {
-          this.addLearnedMemory({
-            ...result.newlyLearnedMemory,
-            source: "telegram",
-          });
-        }
+      const safeNewMemory =
+        result.newlyLearnedMemory && !this.isUnsafeMemoryClaim(result.newlyLearnedMemory.content)
+          ? result.newlyLearnedMemory
+          : undefined;
+      if (safeNewMemory && actorInfo.isVerifiedTelegram) {
+        this.addLearnedMemory({
+          ...safeNewMemory,
+          source: "telegram",
+        });
       }
 
       const updatedHistory = [
@@ -2127,9 +2154,10 @@ class TelegramAssistantManager {
           ? `\n\n📂 Nguồn: ${result.dataSourcesUsed.join(", ")}`
           : "";
 
-      const learnedBanner = result.newlyLearnedMemory
-        ? `\n\n🧠 _Đã ghi nhớ thêm: "${result.newlyLearnedMemory.content}"_`
-        : "";
+      const learnedBanner =
+        safeNewMemory && actorInfo.isVerifiedTelegram
+          ? `\n\n🧠 _Đã ghi nhớ thêm: "${safeNewMemory.content}"_`
+          : "";
 
       await this.sendMessage(chatId, `${result.answer}${webLinksBlock}${learnedBanner}${sourcesLine}`);
       this.totalAnswered += 1;

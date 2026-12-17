@@ -6463,6 +6463,20 @@ export async function loadSettingsBucketWithMetaForServer(): Promise<{
   }
 }
 
+export interface LeaveSheetSettingsEntitySnapshot {
+  entityType: "settings";
+  id: string;
+  version: number;
+  updatedAtMs: number;
+  deletedAtMs: null;
+  record: Record<string, unknown>;
+}
+
+export interface UpdateLeaveSheetSettingsResult {
+  updated: boolean;
+  settingsEntity?: LeaveSheetSettingsEntitySnapshot;
+}
+
 export async function updateLeaveSheetStateInSettingsDb(params: {
   spreadsheetId?: string;
   spreadsheetUrl?: string;
@@ -6472,15 +6486,20 @@ export async function updateLeaveSheetStateInSettingsDb(params: {
   autoSyncIntervalMinutes?: number;
   actorId?: string;
   actorName?: string;
-}): Promise<boolean> {
+  viewerIsAdmin?: boolean;
+}): Promise<UpdateLeaveSheetSettingsResult> {
   const pool = getPool();
-  if (!pool) return false;
+  if (!pool) return { updated: false };
 
   try {
     await ensureSchema(pool);
     const nowMs = Date.now();
     const actorId = String(params.actorId || "SYS-LEAVE-SYNC").trim() || "SYS-LEAVE-SYNC";
     const actorName = String(params.actorName || "Tự động đồng bộ Lịch nghỉ").trim();
+    const SAMPLE_DEMO_SHEET_ID = "1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms";
+    let changed = false;
+    let settingsEntity: LeaveSheetSettingsEntitySnapshot | undefined;
+
     const client = await pool.connect();
     try {
       await client.query("BEGIN");
@@ -6493,7 +6512,6 @@ export async function updateLeaveSheetStateInSettingsDb(params: {
           ? ({ ...currentList[0] } as Partial<AppSettings>)
           : ({} as Partial<AppSettings>);
 
-      let changed = false;
       if (typeof params.autoSyncEnabled === "boolean") {
         if (baseSettings.autoSyncLeaveToGoogleSheet !== params.autoSyncEnabled) {
           baseSettings.autoSyncLeaveToGoogleSheet = params.autoSyncEnabled;
@@ -6540,8 +6558,7 @@ export async function updateLeaveSheetStateInSettingsDb(params: {
         const yearKey = String(params.year);
         const existingCfg = baseSettings.reportGoogleSheetsByYear?.[yearKey];
         const hasValidExisting = Boolean(
-          existingCfg?.sheetId &&
-            existingCfg.sheetId !== "1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms"
+          existingCfg?.sheetId && existingCfg.sheetId !== SAMPLE_DEMO_SHEET_ID
         );
         if (!hasValidExisting) {
           const baseUrl = params.spreadsheetUrl.split("#")[0];
@@ -6553,38 +6570,75 @@ export async function updateLeaveSheetStateInSettingsDb(params: {
               updatedAt: params.syncedAtIso,
             },
           };
+          if (
+            !baseSettings.reportGoogleSheetId ||
+            baseSettings.reportGoogleSheetId === SAMPLE_DEMO_SHEET_ID
+          ) {
+            baseSettings.reportGoogleSheetId = params.spreadsheetId;
+            baseSettings.googleSheetUrl = baseUrl;
+          }
           changed = true;
         }
       }
 
-      if (!changed) {
-        await client.query("ROLLBACK");
-        return false;
+      if (changed) {
+        await client.query(
+          `INSERT INTO app_buckets (bucket_key, items, item_count, updated_by_id, updated_by_name, updated_at_ms, updated_at)
+           VALUES ('settings', $1::jsonb, 1, $2, $3, $4, NOW())
+           ON CONFLICT (bucket_key)
+           DO UPDATE SET
+             items = EXCLUDED.items,
+             item_count = EXCLUDED.item_count,
+             updated_by_id = EXCLUDED.updated_by_id,
+             updated_by_name = EXCLUDED.updated_by_name,
+             updated_at_ms = EXCLUDED.updated_at_ms,
+             updated_at = NOW()`,
+          [JSON.stringify([baseSettings]), actorId, actorName, nowMs]
+        );
+        await syncNormalizedRowsFromBucketInTx(
+          client,
+          "settings",
+          [baseSettings as Record<string, unknown>],
+          actorId,
+          actorName,
+          nowMs,
+          true
+        );
       }
 
-      await client.query(
-        `INSERT INTO app_buckets (bucket_key, items, item_count, updated_by_id, updated_by_name, updated_at_ms, updated_at)
-         VALUES ('settings', $1::jsonb, 1, $2, $3, $4, NOW())
-         ON CONFLICT (bucket_key)
-         DO UPDATE SET
-           items = EXCLUDED.items,
-           item_count = EXCLUDED.item_count,
-           updated_by_id = EXCLUDED.updated_by_id,
-           updated_by_name = EXCLUDED.updated_by_name,
-           updated_at_ms = EXCLUDED.updated_at_ms,
-           updated_at = NOW()`,
-        [JSON.stringify([baseSettings]), actorId, actorName, nowMs]
+      const entityRes = await client.query<{
+        entity_id: string;
+        data: Record<string, unknown>;
+        version: number;
+        updated_at_ms: string;
+      }>(
+        `SELECT entity_id, data, version, updated_at_ms::text
+         FROM his_entities
+         WHERE entity_type = 'settings' AND entity_id = 'default' AND deleted_at_ms IS NULL
+         LIMIT 1`
       );
-      await syncNormalizedRowsFromBucketInTx(
-        client,
-        "settings",
-        [baseSettings as Record<string, unknown>],
-        actorId,
-        actorName,
-        nowMs,
-        true
-      );
-      await client.query("COMMIT");
+      const entityRow = entityRes.rows[0];
+      if (entityRow) {
+        const scrubbedRecord =
+          scrubBucketItemsForClient("settings", [entityRow.data || {}], Boolean(params.viewerIsAdmin))[0] ||
+          null;
+        if (scrubbedRecord) {
+          settingsEntity = {
+            entityType: "settings",
+            id: entityRow.entity_id || "default",
+            version: Number(entityRow.version || 1),
+            updatedAtMs: Number(entityRow.updated_at_ms || nowMs),
+            deletedAtMs: null,
+            record: scrubbedRecord,
+          };
+        }
+      }
+
+      if (changed) {
+        await client.query("COMMIT");
+      } else {
+        await client.query("ROLLBACK");
+      }
     } catch (txErr) {
       await client.query("ROLLBACK").catch(() => {});
       throw txErr;
@@ -6592,16 +6646,18 @@ export async function updateLeaveSheetStateInSettingsDb(params: {
       client.release();
     }
 
-    broadcastPostgresChange(pool, {
-      type: "bucket",
-      key: "settings",
-      updatedAtMs: nowMs,
-      actorId,
-    });
-    return true;
+    if (changed) {
+      broadcastPostgresChange(pool, {
+        type: "bucket",
+        key: "settings",
+        updatedAtMs: nowMs,
+        actorId,
+      });
+    }
+    return { updated: changed, settingsEntity };
   } catch (err: any) {
     console.error("[PostgresSync] updateLeaveSheetStateInSettingsDb error:", err?.message);
-    return false;
+    return { updated: false };
   }
 }
 

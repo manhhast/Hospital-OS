@@ -113,7 +113,8 @@ export function buildAiActorScopeFromInputs(input: ActorScopeInput): AiActorScop
       linkedStaffUserId: undefined,
       tier: 'staff',
       tierLabel: 'Chưa xác thực',
-      scopeLabel: 'Chỉ xem tổng hợp chung toàn khoa (cần /xacthuc để mở phạm vi cá nhân)',
+      scopeLabel:
+        'Chưa xác thực — chỉ xem số liệu dịch vụ công khai (/tomtat) & SOP; khóa lịch nghỉ, chấm công & nhân sự (cần /xacthuc)',
       isSystemAdmin: false,
       isDepartmentWide: false,
       allowedDepartments: [],
@@ -388,10 +389,43 @@ export function filterLiveContextByScope<T extends Record<string, any>>(
           }
         : undefined,
       callerIdentity: { asksForSelf: false, status: 'unmatched', matchMethod: 'unverified_telegram' },
+      accessRestrictions: {
+        isUnverifiedTelegram: true,
+        isGroupChat: scope.isGroupChat,
+        scopeTier: scope.tier,
+        scopeLabel: scope.scopeLabel,
+        isDepartmentWide: false,
+        leavesRestricted: true,
+        leavesScopedToPersonalOrUnit: false,
+        shiftsRestricted: true,
+        tasksRestricted: true,
+        attendanceRestricted: true,
+        staffProfilesRestricted: true,
+        restrictionMessage:
+          'Tài khoản Telegram chưa xác thực OTP (/xacthuc) nên không được phép xem lịch nghỉ phép, chấm công, lịch trực hoặc danh sách công việc.',
+      },
     } as T;
   }
 
   const out: Record<string, any> = { ...liveContext };
+  out.accessRestrictions = {
+    isUnverifiedTelegram: false,
+    isGroupChat: scope.isGroupChat,
+    scopeTier: scope.tier,
+    scopeLabel: scope.scopeLabel,
+    isDepartmentWide: scope.isDepartmentWide,
+    leavesRestricted: scope.isGroupChat,
+    leavesScopedToPersonalOrUnit: !scope.isGroupChat && !scope.isDepartmentWide,
+    shiftsRestricted: false,
+    tasksRestricted: false,
+    attendanceRestricted: scope.isGroupChat,
+    staffProfilesRestricted: scope.isGroupChat,
+    restrictionMessage: scope.isGroupChat
+      ? 'Đang ở trong nhóm chat Telegram: ẩn lịch nghỉ phép, số dư phép năm và thông tin cá nhân từng người.'
+      : !scope.isDepartmentWide
+      ? `Bạn đang ở vai trò ${scope.tierLabel} (${scope.scopeLabel}): dữ liệu lịch nghỉ và nhân sự chỉ gồm phạm vi được phân công, không bao gồm toàn khoa.`
+      : undefined,
+  };
 
   // 2. System Admin only data (audit logs, integrations, sync history payloads)
   if (!scope.isSystemAdmin) {

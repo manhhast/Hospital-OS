@@ -8,12 +8,12 @@ import {
   type SheetTabValuesPayload,
 } from '../utils/leaveGoogleSheetFormatter';
 import type { AttendanceLeaveRequest } from '../types/attendance';
-import type { LeaveRequest, StaffProfile } from '../types/hospital';
+import type { AppSettings, LeaveRequest, StaffProfile } from '../types/hospital';
 import { attendanceService } from './attendanceService';
 import { googleDriveService, isValidGoogleDriveId } from './googleDriveService';
 import { postgresSyncService } from './postgresSyncService';
 import { getReportSheetConfigForYear } from './reportArchiveService';
-import { storageService } from './storageService';
+import { storageService, type ServerEntityChangeItem } from './storageService';
 
 const SAMPLE_DEMO_SHEET_ID = '1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms';
 
@@ -683,6 +683,38 @@ class GoogleLeaveSheetService {
     return this.getAppsScriptConfigSnapshot();
   }
 
+  public async testAppsScriptUrl(
+    url: string,
+    spreadsheetId?: string
+  ): Promise<{
+    ok: boolean;
+    version?: string;
+    isUnifiedLatest: boolean;
+    spreadsheetId?: string;
+    workbookTitle?: string;
+    capabilities: string[];
+    latencyMs: number;
+    note?: string;
+  }> {
+    const res = await fetch('/api/leave-sheet/test-apps-script', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...postgresSyncService.getAuthHeaders(),
+      },
+      credentials: 'include',
+      body: JSON.stringify({
+        appsScriptUrl: url,
+        ...(spreadsheetId ? { spreadsheetId } : {}),
+      }),
+    });
+    const json = await res.json().catch(() => null);
+    if (!res.ok || !json?.success || !json?.data) {
+      throw new Error(json?.error || `Không thể kết nối tới Apps Script (HTTP ${res.status}).`);
+    }
+    return json.data;
+  }
+
   public async saveAutoSyncConfig(params: {
     enabled?: boolean;
     intervalMinutes?: number;
@@ -690,6 +722,7 @@ class GoogleLeaveSheetService {
     if (!postgresSyncService.isActiveBackend() || !storageService.isAuthenticated()) {
       return null;
     }
+    await postgresSyncService.flushPendingSync().catch(() => {});
     const res = await fetch('/api/leave-sheet/auto-sync', {
       method: 'PUT',
       headers: {
@@ -711,8 +744,50 @@ class GoogleLeaveSheetService {
       }
       throw new Error(json?.error || `Không thể lưu lịch tự động đồng bộ (HTTP ${res.status}).`);
     }
-    this.applyServerConfigPayload(json.data as Record<string, unknown>);
+    const payload = json.data as Record<string, unknown> & {
+      settingsEntity?: ServerEntityChangeItem;
+    };
+    if (payload.settingsEntity) {
+      postgresSyncService.applyExternalServerEntityChange(payload.settingsEntity);
+    }
+    this.applyServerConfigPayload(payload);
     return this.getAppsScriptConfigSnapshot();
+  }
+
+  public async updateAutoSyncPreference(params: {
+    enabled?: boolean;
+    intervalMinutes?: number;
+  }): Promise<AppSettings> {
+    const latest = storageService.getSettings();
+    const intervalMinutes =
+      params.intervalMinutes !== undefined
+        ? normalizeAutoSyncIntervalMinutes(params.intervalMinutes)
+        : normalizeAutoSyncIntervalMinutes(latest.autoSyncLeaveIntervalMinutes);
+    const enabled =
+      typeof params.enabled === 'boolean'
+        ? params.enabled
+        : Boolean(latest.autoSyncLeaveToGoogleSheet);
+
+    if (postgresSyncService.isActiveBackend() && storageService.isAuthenticated()) {
+      const serverCfg = await this.saveAutoSyncConfig({
+        ...(typeof params.enabled === 'boolean' ? { enabled } : {}),
+        ...(params.intervalMinutes !== undefined ? { intervalMinutes } : {}),
+      });
+      if (serverCfg === null) {
+        throw new Error(
+          'Bạn không có quyền thay đổi lịch tự động đồng bộ Google Sheet.'
+        );
+      }
+      return storageService.getSettings();
+    }
+
+    const next: AppSettings = {
+      ...latest,
+      autoSyncLeaveToGoogleSheet: enabled,
+      autoSyncLeaveIntervalMinutes: intervalMinutes,
+    };
+    storageService.saveSettings(next);
+    return next;
   }
 
   private persistLeaveSyncSettings(
@@ -2027,6 +2102,10 @@ class GoogleLeaveSheetService {
     attendanceLeaveRequests?: AttendanceLeaveRequest[];
     profiles: StaffProfile[];
   }): Promise<LeaveGoogleSheetSyncResult> {
+    if (postgresSyncService.isActiveBackend() && storageService.isAuthenticated()) {
+      await postgresSyncService.flushPendingSync().catch(() => {});
+    }
+
     if (!this.configLoadedOnce) {
       await this.fetchAppsScriptConfig().catch(() => null);
     }
@@ -2066,6 +2145,7 @@ class GoogleLeaveSheetService {
         },
         credentials: 'include',
         body: JSON.stringify({
+          year: params.year,
           spreadsheetId: preferredSpreadsheetId || DEFAULT_SHARED_REPORT_SPREADSHEET_ID,
           ...mainTab,
         }),
@@ -2083,6 +2163,7 @@ class GoogleLeaveSheetService {
         leaveSheetGid?: number;
         createdSheetTab: boolean;
         syncedAtIso: string;
+        settingsEntity?: ServerEntityChangeItem;
       };
       const syncedAtIso = data.syncedAtIso || new Date().toISOString();
       const syncedMs = Date.parse(syncedAtIso) || Date.now();
@@ -2101,12 +2182,18 @@ class GoogleLeaveSheetService {
         nextSyncAtMs: isEnabled ? syncedMs + intervalMins * 60 * 1000 : null,
       };
       this.notifyConfigListeners();
-      this.persistLeaveSyncSettings(
-        data.spreadsheetId,
-        data.spreadsheetUrl,
-        syncedAtIso,
-        params.year
-      );
+      if (postgresSyncService.isActiveBackend() && storageService.isAuthenticated()) {
+        if (data.settingsEntity) {
+          postgresSyncService.applyExternalServerEntityChange(data.settingsEntity);
+        }
+      } else {
+        this.persistLeaveSyncSettings(
+          data.spreadsheetId,
+          data.spreadsheetUrl,
+          syncedAtIso,
+          params.year
+        );
+      }
       return {
         spreadsheetId: data.spreadsheetId,
         spreadsheetUrl: data.spreadsheetUrl,
@@ -2300,6 +2387,9 @@ class GoogleLeaveSheetService {
     const syncedAtIso = new Date().toISOString();
 
     // 5. Persist target spreadsheet ID, direct tab link, and last sync time in AppSettings
+    if (postgresSyncService.isActiveBackend() && storageService.isAuthenticated()) {
+      await postgresSyncService.pollChanges(true).catch(() => {});
+    }
     this.persistLeaveSyncSettings(
       spreadsheetId,
       shareRes.spreadsheetUrl,

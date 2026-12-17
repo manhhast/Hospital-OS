@@ -51,6 +51,7 @@ import {
 } from "./ai/tools";
 
 export interface AssistantActorContext {
+  channel?: "web" | "telegram";
   userId?: string;
   userName?: string;
   linkedStaffUserId?: string;
@@ -705,6 +706,24 @@ function extractDeclaredIdentityCandidates(texts: string[]): string[] {
   return candidates;
 }
 
+export function isIdentityOrHonorificMemory(content: string): boolean {
+  const clean = String(content || "").trim();
+  if (!clean) return false;
+  const norm = normalizeText(clean).replace(/\s+/g, " ");
+  if (
+    /\b(ten day du cua toi|ten cua toi|toi ten|minh ten|em ten)\s*(la|:|=)/.test(norm) ||
+    /\b(toi|minh|em)\s+la\s+[^\s]{2,}/.test(norm) ||
+    /\b(hay\s+goi\s+(?:toi|minh|em)\s+la|goi\s+(?:toi|minh|em)\s+la|xung\s+(?:ho\s+)?(?:voi\s+)?(?:toi|minh|em)\s+la)\b/.test(
+      norm
+    ) ||
+    /\bkiem\s+tra\s+thong\s+tin\s+cua\s+(?:toi|minh|em)\s+tuc\s+la\b/.test(norm) ||
+    /\bnhan\s+dien\s+toi\s+la\b/.test(norm)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export function resolveCallerIdentity(params: {
   actorContext?: AssistantActorContext;
   staffItems?: any[];
@@ -713,6 +732,17 @@ export function resolveCallerIdentity(params: {
   question: string;
 }): CallerIdentityResolution {
   const { actorContext, question } = params;
+  const asksForSelfEarly = detectAsksForSelf(question);
+  if (actorContext?.channel === "telegram" && !actorContext?.isVerifiedTelegram) {
+    return {
+      asksForSelf: asksForSelfEarly,
+      status: asksForSelfEarly ? "unmatched" : "not_self_query",
+      matchMethod: "unverified_telegram",
+      callerDisplayName: actorContext?.userName || undefined,
+      telegramSenderId: actorContext?.telegramSenderId || undefined,
+      telegramUsername: actorContext?.telegramUsername || undefined,
+    };
+  }
   const staffArr: any[] = Array.isArray(params.staffItems) ? params.staffItems : [];
   const usersArr: any[] = Array.isArray(params.usersList) ? params.usersList : [];
   const extraArr = Array.isArray(params.fallbackCandidates) ? params.fallbackCandidates : [];
@@ -2360,9 +2390,9 @@ async function enrichLiveContextWithPostgres(
       // non-fatal
     }
 
-    // Merge unified AttendanceLeaveRequest records from attendanceStore (PostgreSQL / file store)
+    // Merge unified AttendanceLeaveRequest records from attendanceStore (all recent years so cross-year week queries like Dec->Jan work)
     try {
-      const unifiedAttendanceLeaves = await listAttendanceLeaveRequestsForServer(activeYear);
+      const unifiedAttendanceLeaves = await listAttendanceLeaveRequestsForServer();
       if (Array.isArray(unifiedAttendanceLeaves) && unifiedAttendanceLeaves.length > 0) {
         const staffListForMap: any[] = Array.isArray(baseCtx?.staff?.items) ? baseCtx.staff.items : [];
         const staffById = new Map(staffListForMap.map((s: any) => [String(s?.userId || ""), s]));
@@ -2397,6 +2427,7 @@ async function enrichLiveContextWithPostgres(
             leaveType: categoryToLabel[req.leaveCategory] || "Phép năm",
             startDate: sortedDates[0] || req.createdAt?.slice(0, 10) || "",
             endDate: sortedDates[sortedDates.length - 1] || sortedDates[0] || "",
+            dates: Array.isArray(req.dates) ? req.dates : undefined,
             totalDays: Number(req.totalDays) || sortedDates.length || 1,
             reason: req.reason || "",
             substituteUserName: req.substituteUserName || "",
@@ -3196,6 +3227,33 @@ function parseRequestedTimeWindow(question: string, todayIso: string): Requested
     };
   }
 
+  // Date range dd/mm(/yyyy) - dd/mm(/yyyy)
+  const rangeSlash = q.match(
+    /(?:tu\s*ngay\s*|tu\s*)?(\d{1,2})\s*[\/\-]\s*(\d{1,2})(?:\s*[\/\-]\s*(\d{2,4}))?\s*(?:den\s*ngay|den|toi|\-|–|->)\s*(?:ngay\s*)?(\d{1,2})\s*[\/\-]\s*(\d{1,2})(?:\s*[\/\-]\s*(\d{2,4}))?/
+  );
+  if (rangeSlash) {
+    const d1 = parseInt(rangeSlash[1], 10);
+    const m1 = parseInt(rangeSlash[2], 10);
+    let y1 = rangeSlash[3] ? parseInt(rangeSlash[3], 10) : nowY;
+    if (y1 < 100) y1 += 2000;
+    const d2 = parseInt(rangeSlash[4], 10);
+    const m2 = parseInt(rangeSlash[5], 10);
+    let y2 = rangeSlash[6] ? parseInt(rangeSlash[6], 10) : y1;
+    if (y2 < 100) y2 += 2000;
+    if (m1 >= 1 && m1 <= 12 && d1 >= 1 && d1 <= 31 && m2 >= 1 && m2 <= 12 && d2 >= 1 && d2 <= 31) {
+      const startIso = `${y1}-${String(m1).padStart(2, "0")}-${String(d1).padStart(2, "0")}`;
+      const endIso = `${y2}-${String(m2).padStart(2, "0")}-${String(d2).padStart(2, "0")}`;
+      const [lo, hi] = startIso <= endIso ? [startIso, endIso] : [endIso, startIso];
+      return {
+        kind: "range",
+        label: `Khoảng ${formatIsoToVN(lo)} - ${formatIsoToVN(hi)}`,
+        startIso: lo,
+        endIso: hi,
+        isExplicit: true,
+      };
+    }
+  }
+
   // Exact dd/mm(/yyyy)
   const fullSlash = q.match(/(?:ngay\s*)?(\d{1,2})\s*[\/\-]\s*(\d{1,2})(?:\s*[\/\-]\s*(\d{2,4}))?/);
   if (fullSlash) {
@@ -3254,6 +3312,7 @@ interface NormalizedLeaveEntry {
   leaveType: string;
   startDate: string;
   endDate: string;
+  dates?: Array<{ date: string; duration?: string; weight?: number }>;
   totalDays: number;
   reason: string;
   substituteUserName: string;
@@ -3271,33 +3330,48 @@ function collectNormalizedLeaves(liveContext: any): NormalizedLeaveEntry[] {
     staffItems.map((s: any) => [String(s?.fullName || "").trim().toLowerCase(), s])
   );
 
-  const rawLeaves: any[] =
-    Array.isArray(st.leaveRequests) && st.leaveRequests.length > 0
-      ? st.leaveRequests
-      : Array.isArray(st.pendingLeaveRequests)
-      ? st.pendingLeaveRequests
-      : [];
+  const rawLeaves: any[] = [
+    ...(Array.isArray(st.leaveRequests) ? st.leaveRequests : []),
+    ...(Array.isArray(st.pendingLeaveRequests) ? st.pendingLeaveRequests : []),
+    ...(Array.isArray(liveContext?.leaveRequests) ? liveContext.leaveRequests : []),
+  ];
 
   const result: NormalizedLeaveEntry[] = [];
   const seenKeys = new Set<string>();
 
   for (const l of rawLeaves) {
-    const startIso = normalizeIsoDateStr(l?.startDate);
-    const endIso = normalizeIsoDateStr(l?.endDate) || startIso;
-    const userName = String(l?.userName || l?.staffName || l?.fullName || "").trim();
+    const rawDates = Array.isArray(l?.dates)
+      ? l.dates
+          .map((d: any) => ({
+            date: normalizeIsoDateStr(typeof d === "string" ? d : d?.date),
+            duration: typeof d === "string" ? "full" : d?.duration,
+            weight: typeof d === "string" ? 1 : Number(d?.weight) || 1,
+          }))
+          .filter((d: any) => Boolean(d.date))
+      : undefined;
+    const sortedDateIsos = rawDates ? rawDates.map((d: any) => d.date).sort() : [];
+    const startIso = normalizeIsoDateStr(l?.startDate) || sortedDateIsos[0] || "";
+    const endIso =
+      normalizeIsoDateStr(l?.endDate) || sortedDateIsos[sortedDateIsos.length - 1] || startIso;
+    const userName = String(
+      l?.userName || l?.employeeName || l?.staffName || l?.fullName || ""
+    ).trim();
     if (!userName || !startIso) continue;
+    const rawUid = String(l?.userId || l?.employeeId || "");
     const prof =
-      profileById.get(String(l?.userId || "")) ||
+      (rawUid ? profileById.get(rawUid) : undefined) ||
       profileByName.get(userName.toLowerCase());
-    const key = `${normalizeText(userName)}|${startIso}|${endIso}`;
-    if (seenKeys.has(key)) continue;
+    const key = l?.id ? `id:${String(l.id)}` : `${normalizeText(userName)}|${startIso}|${endIso}`;
+    const spanKey = `${normalizeText(userName)}|${startIso}|${endIso}`;
+    if (seenKeys.has(key) || seenKeys.has(spanKey)) continue;
     seenKeys.add(key);
+    seenKeys.add(spanKey);
 
-    const departmentSection = String(l?.departmentSection || prof?.departmentSection || "");
+    const departmentSection = String(l?.departmentSection || l?.department || prof?.departmentSection || "");
     const room = String(l?.room || prof?.room || "");
     result.push({
       id: String(l?.id || key),
-      userId: l?.userId ? String(l.userId) : prof?.userId ? String(prof.userId) : undefined,
+      userId: rawUid || (prof?.userId ? String(prof.userId) : undefined),
       userName,
       userRole: String(l?.userRole || prof?.title || ""),
       departmentSection,
@@ -3306,6 +3380,7 @@ function collectNormalizedLeaves(liveContext: any): NormalizedLeaveEntry[] {
       leaveType: String(l?.leaveType || "Nghỉ phép"),
       startDate: startIso,
       endDate: endIso,
+      dates: rawDates && rawDates.length > 0 ? rawDates : undefined,
       totalDays: Number(l?.totalDays || 1),
       reason: String(l?.reason || ""),
       substituteUserName: String(l?.substituteUserName || ""),
@@ -3464,7 +3539,9 @@ function buildSmartQueryAnalysis(
   question: string,
   history: Array<{ sender: "user" | "assistant"; content: string }> = []
 ) {
-  const todayIso = normalizeIsoDateStr(liveContext?.currentDateIso) || getTodayIsoVietnam();
+  const todayIso =
+    normalizeIsoDateStr(liveContext?.currentDateIso || liveContext?.currentDate) ||
+    getTodayIsoVietnam();
   const timeWindow = parseRequestedTimeWindow(question, todayIso);
   const cr = liveContext?.caseReports || {};
   const allDays: any[] = cr.recentRecordedDays || [];
@@ -3531,9 +3608,20 @@ function buildSmartQueryAnalysis(
   const wantsApprovedOnly = /\b(da duyet|da phe duyet|duoc duyet)\b/.test(qNorm);
   const wantsRejectedOnly = /\b(tu choi|bi huy)\b/.test(qNorm);
 
-  const leavesInWindowRaw = allLeaves.filter(
-    (l) => l.startDate <= timeWindow.endIso && l.endDate >= timeWindow.startIso
-  );
+  const accessRestrictions = liveContext?.accessRestrictions || {};
+  const isLeavesRestricted = Boolean(accessRestrictions.leavesRestricted);
+  const isLeavesScopedPartial = Boolean(accessRestrictions.leavesScopedToPersonalOrUnit);
+
+  const doesLeaveOverlapWindow = (l: NormalizedLeaveEntry, winStart: string, winEnd: string): boolean => {
+    if (Array.isArray(l.dates) && l.dates.length > 0) {
+      return l.dates.some((d) => d.date >= winStart && d.date <= winEnd);
+    }
+    return l.startDate <= winEnd && l.endDate >= winStart;
+  };
+
+  const leavesInWindowRaw = isLeavesRestricted
+    ? []
+    : allLeaves.filter((l) => doesLeaveOverlapWindow(l, timeWindow.startIso, timeWindow.endIso));
   const leavesInWindowFiltered = leavesInWindowRaw.filter((l) => {
     const stNorm = normalizeText(l.status);
     if (wantsPendingOnly) return stNorm.includes("cho");
@@ -3762,6 +3850,41 @@ function buildSmartQueryAnalysis(
     };
   }
 
+  // Compute same-day unit overlap & operational alerts when leaves are visible
+  const activeLeavesInWin = leavesInWindow.filter((l) => !normalizeText(l.status).includes("tu choi"));
+  const sameDayUnitMap = new Map<string, { date: string; unit: string; names: Set<string> }>();
+  for (const l of activeLeavesInWin) {
+    const unit = l.room || l.departmentSection || "Khoa CLS";
+    const datesToCheck: string[] = [];
+    if (Array.isArray(l.dates) && l.dates.length > 0) {
+      for (const d of l.dates) {
+        if (d.date >= timeWindow.startIso && d.date <= timeWindow.endIso) datesToCheck.push(d.date);
+      }
+    } else if (l.startDate && l.endDate) {
+      let cur = l.startDate < timeWindow.startIso ? timeWindow.startIso : l.startDate;
+      const hi = l.endDate > timeWindow.endIso ? timeWindow.endIso : l.endDate;
+      let guard = 0;
+      while (cur <= hi && guard < 31) {
+        datesToCheck.push(cur);
+        cur = shiftIsoDateDays(cur, 1);
+        guard++;
+      }
+    }
+    for (const dIso of datesToCheck) {
+      const k = `${dIso}|${normalizeText(unit)}`;
+      if (!sameDayUnitMap.has(k)) {
+        sameDayUnitMap.set(k, { date: dIso, unit, names: new Set() });
+      }
+      sameDayUnitMap.get(k)!.names.add(l.userName);
+    }
+  }
+  const sameDayOverlapWarnings = Array.from(sameDayUnitMap.values())
+    .filter((entry) => entry.names.size >= 2)
+    .map(
+      (entry) =>
+        `${formatIsoToVN(entry.date)} (${entry.unit}): ${Array.from(entry.names).join(", ")}`
+    );
+
   return {
     todayIso,
     todayLabel: formatIsoToVN(todayIso),
@@ -3777,22 +3900,37 @@ function buildSmartQueryAnalysis(
     matchedStaff,
     matchedEquipment: matchedEquipment.slice(0, 10),
     matchedRooms: matchedRooms.slice(0, 10),
-    leaveStatsInWindow: {
-      totalInWindow: leavesInWindow.length,
-      approvedCount: leavesInWindow.filter((l) => {
-        const s = normalizeText(l.status);
-        return s.includes("duyet") && !s.includes("cho");
-      }).length,
-      pendingCount: leavesInWindow.filter((l) => normalizeText(l.status).includes("cho")).length,
-      rejectedCount: leavesInWindow.filter((l) => normalizeText(l.status).includes("tu choi")).length,
-      totalLeavesRecordedAllTime: allLeaves.length,
-      onLeaveTodayCount: leavesToday.length,
-    },
+    accessRestrictions,
+    leaveStatsInWindow: isLeavesRestricted
+      ? {
+          restricted: true,
+          restrictionReason:
+            accessRestrictions.restrictionMessage ||
+            "Cần xác thực tài khoản Telegram (/xacthuc) để xem dữ liệu lịch nghỉ nhân sự.",
+        }
+      : {
+          restricted: false,
+          isDepartmentWideScope: !isLeavesScopedPartial,
+          scopeNote: isLeavesScopedPartial
+            ? `Chỉ gồm phạm vi quyền hạn (${accessRestrictions.scopeLabel || "Cá nhân"}), KHÔNG đại diện toàn khoa.`
+            : "Phạm vi toàn khoa",
+          totalInWindow: leavesInWindow.length,
+          approvedCount: leavesInWindow.filter((l) => {
+            const s = normalizeText(l.status);
+            return s.includes("duyet") && !s.includes("cho");
+          }).length,
+          pendingCount: leavesInWindow.filter((l) => normalizeText(l.status).includes("cho")).length,
+          rejectedCount: leavesInWindow.filter((l) => normalizeText(l.status).includes("tu choi")).length,
+          unassignedSubstituteCount: activeLeavesInWin.filter((l) => !String(l.substituteUserName || "").trim()).length,
+          sameDayOverlapWarnings: sameDayOverlapWarnings.slice(0, 6),
+          totalLeavesRecordedAllTime: allLeaves.length,
+          onLeaveTodayCount: leavesToday.length,
+        },
     leavesInWindow,
-    leavesToday,
-    allRecentLeaves: allLeaves.slice(0, 25),
-    shiftsInWindow: shiftsInWindow.slice(0, 50),
-    tasksRelevant: tasksRelevant.slice(0, 30),
+    leavesToday: isLeavesRestricted ? [] : leavesToday,
+    allRecentLeaves: isLeavesRestricted ? [] : allLeaves.slice(0, 25),
+    shiftsInWindow: accessRestrictions.shiftsRestricted ? [] : shiftsInWindow.slice(0, 50),
+    tasksRelevant: accessRestrictions.tasksRestricted ? [] : tasksRelevant.slice(0, 30),
     meetingsInWindow: meetingsInWindow.slice(0, 20),
     matchedRequestedDays,
     matchedServiceHistory,
@@ -3908,25 +4046,29 @@ export function formatLiveContextDigest(
       })()
     : undefined;
 
-  const hasNonAttendanceIntent =
-    analysis.intents.asksAboutCases ||
-    analysis.intents.includeOverview ||
-    analysis.intents.asksAboutShifts ||
-    analysis.intents.asksAboutWeeklyRoster ||
-    analysis.intents.asksAboutStaffProfiles ||
-    analysis.intents.asksAboutTraining ||
-    analysis.intents.asksAboutEquipment ||
-    analysis.intents.asksAboutRooms ||
-    analysis.intents.asksAboutTasks ||
-    analysis.intents.asksAboutMeetings ||
-    analysis.intents.asksAboutDiscussionsOrAnnouncements ||
-    analysis.intents.asksAboutSOP ||
-    analysis.intents.asksAboutIntegrations ||
-    analysis.intents.asksAboutAlertsAndAudit ||
-    analysis.intents.asksAboutSync;
-
-  const isAttendanceFocused =
-    analysis.intents.asksAboutAttendance && !hasNonAttendanceIntent;
+  const i = analysis.intents;
+  const ar = analysis.accessRestrictions || {};
+  const isOverview = Boolean(i.includeOverview);
+  const needAttendance = Boolean(i.asksAboutAttendance) && !ar.attendanceRestricted;
+  const needLeaves = Boolean(i.asksAboutLeave) && !ar.leavesRestricted;
+  const needCases = isOverview || Boolean(i.asksAboutCases);
+  const needEquipment = isOverview || Boolean(i.asksAboutEquipment) || analysis.matchedEquipment.length > 0;
+  const needRooms = isOverview || Boolean(i.asksAboutRooms) || analysis.matchedRooms.length > 0;
+  const needStaff =
+    (isOverview ||
+      Boolean(i.asksAboutStaffProfiles) ||
+      analysis.matchedStaff.length > 0 ||
+      Boolean(analysis.callerIdentity?.status === "matched" && needLeaves)) &&
+    !ar.staffProfilesRestricted;
+  const needShifts = (isOverview || Boolean(i.asksAboutShifts) || needLeaves) && !ar.shiftsRestricted;
+  const needTasks = (isOverview || Boolean(i.asksAboutTasks)) && !ar.tasksRestricted;
+  const needMeetings = isOverview || Boolean(i.asksAboutMeetings) || Boolean(i.asksAboutDiscussionsOrAnnouncements);
+  const needDocs = isOverview || Boolean(i.asksAboutSOP);
+  const needTraining = isOverview || Boolean(i.asksAboutTraining);
+  const needIntegrations = Boolean(i.asksAboutIntegrations);
+  const needAlerts = Boolean(i.asksAboutAlertsAndAudit);
+  const needSync = Boolean(i.asksAboutSync);
+  const needWeeklyRoster = isOverview || Boolean(i.asksAboutWeeklyRoster);
 
   return JSON.stringify(
     {
@@ -3934,6 +4076,7 @@ export function formatLiveContextDigest(
       currentDateVN: analysis.todayLabel,
       generatedAt: liveContext.generatedAt,
       currentUser: liveContext.currentUser,
+      accessRestrictions: Object.keys(ar).length > 0 ? ar : undefined,
       callerIdentity: analysis.callerIdentity,
       appModulesOverview: {
         usersCount: Array.isArray(liveContext.users) ? liveContext.users.length : undefined,
@@ -3960,28 +4103,25 @@ export function formatLiveContextDigest(
         monthsMentioned: analysis.monthsMentioned.length > 0 ? analysis.monthsMentioned : undefined,
         detectedIntents: analysis.intents,
         leaveStatsInWindow: analysis.leaveStatsInWindow,
-        leavesInWindow: analysis.leavesInWindow,
-        leavesToday: analysis.leavesToday,
+        leavesInWindow: ar.leavesRestricted ? undefined : analysis.leavesInWindow,
+        leavesToday: ar.leavesRestricted ? undefined : analysis.leavesToday,
         personalScope: analysis.personalScope,
-        shiftsInWindow: isAttendanceFocused ? undefined : analysis.shiftsInWindow,
-        tasksInWindowOrOverdue: isAttendanceFocused ? undefined : analysis.tasksRelevant,
-        meetingsInWindow: isAttendanceFocused ? undefined : analysis.meetingsInWindow,
+        shiftsInWindow: needShifts ? analysis.shiftsInWindow : undefined,
+        tasksInWindowOrOverdue: needTasks ? analysis.tasksRelevant : undefined,
+        meetingsInWindow: needMeetings ? analysis.meetingsInWindow : undefined,
         matchedStaff: analysis.matchedStaff.length > 0 ? analysis.matchedStaff : undefined,
         matchedEquipment: analysis.matchedEquipment.length > 0 ? analysis.matchedEquipment : undefined,
         matchedRooms: analysis.matchedRooms.length > 0 ? analysis.matchedRooms : undefined,
         matchedRequestedDays:
-          !isAttendanceFocused && analysis.matchedRequestedDays.length > 0
+          needCases && analysis.matchedRequestedDays.length > 0
             ? analysis.matchedRequestedDays.map((d) => compactDayForGeminiPrompt(d, true))
             : undefined,
-        matchedServiceHistory: isAttendanceFocused ? undefined : analysis.matchedServiceHistory,
+        matchedServiceHistory: needCases ? analysis.matchedServiceHistory : undefined,
       },
-      attendanceIntelligence: compactAttendanceIntel,
-      caseReports: isAttendanceFocused
+      attendanceIntelligence:
+        needAttendance || needLeaves ? compactAttendanceIntel : undefined,
+      caseReports: needCases
         ? {
-            activeYear: cr.activeYear,
-            latestRecordedDate: cr.latestRecordedDay?.dateLabel || null,
-          }
-        : {
             activeYear: cr.activeYear,
             knownYears: cr.knownYears,
             yearlyTotals: cr.yearlyTotals,
@@ -3997,41 +4137,46 @@ export function formatLiveContextDigest(
               .map((d, idx) => compactDayForGeminiPrompt(d, idx < 7)),
             topServicesActiveYear: (cr.topServicesActiveYear || []).slice(0, 15),
             weekdayAverages: cr.weekdayAverages,
-          },
-      equipment: isAttendanceFocused
-        ? { totalCount: eq.totalCount }
-        : {
+          }
+        : undefined,
+      equipment: needEquipment
+        ? {
             totalCount: eq.totalCount,
             statusCounts: eq.statusCounts,
             alertItems: eq.alertItems,
             items: (eq.items || []).slice(0, 45),
-          },
-      rooms: isAttendanceFocused
-        ? { departmentsCount: rm.departmentsCount, roomsCount: rm.roomsCount }
-        : {
+          }
+        : undefined,
+      rooms: needRooms
+        ? {
             departmentsCount: rm.departmentsCount,
             departments: rm.departments,
             roomsCount: rm.roomsCount,
             items: (rm.items || []).slice(0, 45),
-          },
-      staff: {
-        totalCount: st.totalCount,
-        activeCount: st.activeCount,
-        items: (st.items || []).slice(0, 80),
-        leaveRequests: analysis.allRecentLeaves,
-        pendingLeaveRequests: st.pendingLeaveRequests,
-        expiringCertificates: isAttendanceFocused ? undefined : st.expiringCertificates,
-      },
-      training: isAttendanceFocused ? undefined : liveContext.training,
-      shifts: isAttendanceFocused
-        ? undefined
+          }
+        : undefined,
+      staff: needStaff || needLeaves
+        ? {
+            totalCount: st.totalCount,
+            activeCount: st.activeCount,
+            items: needStaff ? (st.items || []).slice(0, 80) : undefined,
+            leaveRequests: ar.leavesRestricted ? undefined : analysis.allRecentLeaves,
+            pendingLeaveRequests: ar.leavesRestricted ? undefined : st.pendingLeaveRequests,
+            expiringCertificates: needStaff ? st.expiringCertificates : undefined,
+          }
         : {
+            totalCount: st.totalCount,
+            activeCount: st.activeCount,
+          },
+      training: needTraining ? liveContext.training : undefined,
+      shifts: needShifts
+        ? {
             pendingSwapCount: sh.pendingSwapCount,
             todayAndUpcoming: (sh.todayAndUpcoming || []).slice(0, 60),
-          },
-      tasks: isAttendanceFocused
-        ? undefined
-        : {
+          }
+        : undefined,
+      tasks: needTasks
+        ? {
             totalCount: tk.totalCount,
             byStatus: tk.byStatus,
             overdueCount: tk.overdueCount,
@@ -4042,27 +4187,28 @@ export function formatLiveContextDigest(
             workTaskRows: Array.isArray(liveContext.workTaskRows)
               ? liveContext.workTaskRows.slice(0, 20)
               : undefined,
-          },
-      meetingsAndAnnouncements: isAttendanceFocused
-        ? undefined
-        : {
+          }
+        : undefined,
+      meetingsAndAnnouncements: needMeetings
+        ? {
             items: (mt.items || []).slice(0, 12),
             weeklyPlans: (mt.weeklyPlans || []).slice(0, 12),
             recentAnnouncements: (mt.recentAnnouncements || []).slice(0, 12),
-          },
-      discussions: isAttendanceFocused ? undefined : liveContext.discussions,
-      documentsAndSOPs: isAttendanceFocused
-        ? undefined
-        : {
+          }
+        : undefined,
+      discussions: i.asksAboutDiscussionsOrAnnouncements ? liveContext.discussions : undefined,
+      documentsAndSOPs: needDocs
+        ? {
             totalCount: doc.totalCount,
             expiredCount: doc.expiredCount,
             items: (doc.items || []).slice(0, 35),
-          },
-      integrations: isAttendanceFocused ? undefined : liveContext.integrations,
-      auditAndNotifications: isAttendanceFocused ? undefined : liveContext.auditAndNotifications,
-      scheduledAlertsHistory: isAttendanceFocused ? undefined : liveContext.scheduledAlertsHistory,
-      weeklyRoster: liveContext.weeklyRoster || undefined,
-      syncHistory: isAttendanceFocused ? undefined : sy,
+          }
+        : undefined,
+      integrations: needIntegrations ? liveContext.integrations : undefined,
+      auditAndNotifications: needAlerts ? liveContext.auditAndNotifications : undefined,
+      scheduledAlertsHistory: needAlerts ? liveContext.scheduledAlertsHistory : undefined,
+      weeklyRoster: needWeeklyRoster ? liveContext.weeklyRoster || undefined : undefined,
+      syncHistory: needSync ? sy : undefined,
     },
     null,
     0
@@ -4476,12 +4622,8 @@ export function buildDeterministicAssistantAnswer(
           }
         } else {
           parts.push(
-            `🔐 **Cần xác thực tài khoản để xem dữ liệu cá nhân (${att.year}):**\n` +
-              `Tài khoản Telegram hiện tại chưa được liên kết bảo mật với tài khoản nhân sự trên CLS WorkHub.\n\n` +
-              `👉 **Cách xác thực 2 bước (mất 10 giây):**\n` +
-              `1. Đăng nhập ứng dụng web **CLS WorkHub** → vào **Cài đặt → Kết nối Telegram Bot** → bấm **Tạo mã liên kết OTP**.\n` +
-              `2. Nhắn cho Bot lệnh: \`/xacthuc <MÃ_OTP>\`.\n\n` +
-              `${periodOverviewLine}`
+            `🔒 **Chưa thể xem bảng chấm công & phép năm cá nhân (${att.year}):** Tài khoản Telegram hiện chưa liên kết bảo mật.\n` +
+              `👉 Mở Web **CLS WorkHub → Cài đặt → Kết nối Telegram Bot** để lấy mã OTP, sau đó nhắn \`/xacthuc <MÃ_OTP>\`.`
           );
           actions.push("Tạo mã OTP trong CLS WorkHub (Cài đặt → Kết nối Telegram Bot) và gửi /xacthuc <MÃ>.");
         }
@@ -4539,10 +4681,17 @@ export function buildDeterministicAssistantAnswer(
         "Những tháng nào trong năm đã khóa sổ bảng chấm công?"
       );
     }
-  } else if (analysis.callerIdentity?.asksForSelf && analysis.callerIdentity.status === "unmatched" && analysis.matchedStaff.length === 0) {
+  } else if (
+    analysis.callerIdentity?.asksForSelf &&
+    analysis.callerIdentity.status === "unmatched" &&
+    analysis.matchedStaff.length === 0 &&
+    !asksAboutLeave &&
+    !asksAboutShifts &&
+    !asksAboutTasks
+  ) {
     parts.push(
-      `🔐 **Tài khoản Telegram chưa xác thực danh tính cá nhân:**\n` +
-        `Để đảm bảo bảo mật thông tin nhân sự & y tế, vui lòng đăng nhập **CLS WorkHub** → **Cài đặt → Kết nối Telegram Bot** → bấm **Tạo mã liên kết OTP**, sau đó gửi \`/xacthuc <MÃ>\` tại đây.`
+      `🔒 **Tài khoản Telegram chưa xác thực danh tính:**\n` +
+        `👉 Đăng nhập Web **CLS WorkHub → Cài đặt → Kết nối Telegram Bot** để lấy mã OTP và gửi \`/xacthuc <MÃ>\`.`
     );
   }
 
@@ -4717,94 +4866,124 @@ export function buildDeterministicAssistantAnswer(
     }
   }
 
-  if (asksAboutLeave || includeOverview) {
-    sources.push("Lịch nghỉ phép & Nhân sự");
+  if (asksAboutLeave || (includeOverview && !analysis.accessRestrictions?.leavesRestricted)) {
     const win = analysis.requestedTimeWindow;
     const leaves = analysis.leavesInWindow;
-    const stats = analysis.leaveStatsInWindow;
+    const stats: any = analysis.leaveStatsInWindow;
 
-    if (asksAboutLeave) {
-      metrics.push({
-        label: "Đơn nghỉ trong kỳ",
-        value: `${stats.totalInWindow} đơn`,
-        tone: "blue",
-      });
-      metrics.push({
-        label: "Đã phê duyệt",
-        value: `${stats.approvedCount} đơn`,
-        tone: "emerald",
-      });
-      metrics.push({
-        label: "Chờ duyệt",
-        value: `${stats.pendingCount} đơn`,
-        tone: stats.pendingCount > 0 ? "amber" : "slate",
-      });
-      metrics.push({
-        label: `Nghỉ hôm nay (${analysis.todayLabel.slice(0, 5)})`,
-        value: `${stats.onLeaveTodayCount} người`,
-        tone: stats.onLeaveTodayCount > 0 ? "indigo" : "slate",
-      });
-    }
-
-    if (leaves.length > 0) {
-      if (channel === "telegram") {
-        const lines = leaves.map((l: any) => {
-          const dateRange =
-            l.startDate === l.endDate
-              ? formatIsoToVN(l.startDate)
-              : `${formatIsoToVN(l.startDate)} → ${formatIsoToVN(l.endDate)}`;
-          const unit = l.unitLabel || formatUniqueUnitLabel([l.room, l.departmentSection]);
-          const sub = l.substituteUserName ? ` · Thay thế: ${l.substituteUserName}` : "";
-          const recon = l.timesheetReconciliationNote ? ` · _(${l.timesheetReconciliationNote})_` : "";
-          return `• **${l.userName}**${unit ? ` (${unit})` : ""}: **${l.leaveType}** (${dateRange}, ${l.totalDays} ngày) — **${l.status}**${l.reason ? ` · Lý do: ${l.reason}` : ""}${sub}${recon}`;
-        });
+    if (stats?.restricted) {
+      sources.push("Hệ thống phân quyền RBAC");
+      if (asksAboutLeave) {
         parts.push(
-          `🗓️ **Lịch đăng ký nghỉ (kế hoạch xếp lịch tuần & gợi ý chấm công) — ${win.label} (${leaves.length} trường hợp):**\n` +
-            `• Đã phê duyệt: **${stats.approvedCount}** · Chờ duyệt: **${stats.pendingCount}**` +
-            (stats.rejectedCount > 0 ? ` · Từ chối: **${stats.rejectedCount}**` : "") +
-            `\n` +
-            lines.join("\n")
+          `🔒 **Chưa thể kiểm tra lịch nghỉ (${win.label}):** ${
+            stats.restrictionReason ||
+            "Tài khoản Telegram chưa xác thực danh tính nên hệ thống không hiển thị dữ liệu nghỉ phép."
+          }` +
+            (analysis.accessRestrictions?.isUnverifiedTelegram
+              ? `\n👉 Lấy mã OTP tại Web **CLS WorkHub → Cài đặt → Kết nối Telegram Bot**, sau đó nhắn \`/xacthuc <MÃ_OTP>\`.`
+              : "")
         );
-      } else {
-        const header =
-          `| Nhân sự | Bộ phận / Phòng | Hình thức nghỉ | Thời gian nghỉ | Số ngày | Trạng thái | Đối chiếu bảng công | Người thay thế |\n` +
-          `| :--- | :--- | :--- | :--- | ---: | :--- | :--- | :--- |`;
-        const body = leaves
-          .map((l: any) => {
+      }
+    } else {
+      sources.push("Lịch đăng ký nghỉ phép");
+      if (asksAboutLeave) {
+        metrics.push({
+          label: "Đơn nghỉ trong kỳ",
+          value: `${stats.totalInWindow} đơn`,
+          tone: "blue",
+        });
+        metrics.push({
+          label: "Đã phê duyệt",
+          value: `${stats.approvedCount} đơn`,
+          tone: "emerald",
+        });
+        metrics.push({
+          label: "Chờ duyệt",
+          value: `${stats.pendingCount} đơn`,
+          tone: stats.pendingCount > 0 ? "amber" : "slate",
+        });
+        metrics.push({
+          label: `Nghỉ hôm nay (${analysis.todayLabel.slice(0, 5)})`,
+          value: `${stats.onLeaveTodayCount} người`,
+          tone: stats.onLeaveTodayCount > 0 ? "indigo" : "slate",
+        });
+      }
+
+      if (leaves.length > 0) {
+        const overlapNote =
+          Array.isArray(stats.sameDayOverlapWarnings) && stats.sameDayOverlapWarnings.length > 0
+            ? `\n⚠️ **Trùng lịch nghỉ cùng đơn vị:** ${stats.sameDayOverlapWarnings.join("; ")}`
+            : "";
+        const scopeNotice =
+          stats.isDepartmentWideScope === false && stats.scopeNote
+            ? `\n_Lưu ý: ${stats.scopeNote}_`
+            : "";
+
+        if (channel === "telegram") {
+          const lines = leaves.map((l: any) => {
             const dateRange =
               l.startDate === l.endDate
                 ? formatIsoToVN(l.startDate)
-                : `${formatIsoToVN(l.startDate)} – ${formatIsoToVN(l.endDate)}`;
-            const unit = l.unitLabel || formatUniqueUnitLabel([l.room, l.departmentSection]) || l.userRole || "Khoa CLS";
-            const sub = l.substituteUserName || "—";
-            const recon = l.timesheetReconciliationNote || "Theo kế hoạch đăng ký";
-            return `| **${l.userName}** | ${unit} | ${l.leaveType}${l.reason ? ` *(${l.reason})*` : ""} | ${dateRange} | ${l.totalDays}N | **${l.status}** | ${recon} | ${sub} |`;
-          })
-          .join("\n");
+                : `${formatIsoToVN(l.startDate)} → ${formatIsoToVN(l.endDate)}`;
+            const unit = l.unitLabel || formatUniqueUnitLabel([l.room, l.departmentSection]);
+            const sub = l.substituteUserName ? ` · Thay thế: ${l.substituteUserName}` : "";
+            const recon = l.timesheetReconciliationNote ? ` · _(${l.timesheetReconciliationNote})_` : "";
+            return `• **${l.userName}**${unit ? ` (${unit})` : ""}: **${l.leaveType}** (${dateRange}, ${l.totalDays} ngày) — **${l.status}**${l.reason ? ` · ${l.reason}` : ""}${sub}${recon}`;
+          });
+          parts.push(
+            `🗓️ **Lịch đăng ký nghỉ (${win.label}):** Có **${leaves.length} đơn** (Đã duyệt: **${stats.approvedCount}** · Chờ duyệt: **${stats.pendingCount}**` +
+              (stats.rejectedCount > 0 ? ` · Từ chối: **${stats.rejectedCount}**` : "") +
+              `)\n` +
+              lines.join("\n") +
+              overlapNote +
+              scopeNotice
+          );
+        } else {
+          const header =
+            `| Nhân sự | Bộ phận / Phòng | Hình thức nghỉ | Thời gian nghỉ | Số ngày | Trạng thái | Đối chiếu bảng công | Người thay thế |\n` +
+            `| :--- | :--- | :--- | :--- | ---: | :--- | :--- | :--- |`;
+          const body = leaves
+            .map((l: any) => {
+              const dateRange =
+                l.startDate === l.endDate
+                  ? formatIsoToVN(l.startDate)
+                  : `${formatIsoToVN(l.startDate)} – ${formatIsoToVN(l.endDate)}`;
+              const unit = l.unitLabel || formatUniqueUnitLabel([l.room, l.departmentSection]) || l.userRole || "Khoa CLS";
+              const sub = l.substituteUserName || "—";
+              const recon = l.timesheetReconciliationNote || "Theo kế hoạch đăng ký";
+              return `| **${l.userName}** | ${unit} | ${l.leaveType}${l.reason ? ` *(${l.reason})*` : ""} | ${dateRange} | ${l.totalDays}N | **${l.status}** | ${recon} | ${sub} |`;
+            })
+            .join("\n");
 
+          parts.push(
+            `🗓️ **Lịch đăng ký nghỉ nhân viên (${win.label}):** Có **${leaves.length} lượt** (Đã duyệt: **${stats.approvedCount}**, Chờ duyệt: **${stats.pendingCount}**` +
+              (stats.rejectedCount > 0 ? `, Từ chối: **${stats.rejectedCount}**` : "") +
+              `).\n\n${header}\n${body}` +
+              overlapNote +
+              scopeNotice
+          );
+        }
+
+        if (stats.pendingCount > 0) {
+          actions.push(`Xem xét và phê duyệt ${stats.pendingCount} đơn xin nghỉ đang Chờ duyệt.`);
+        }
+      } else if (asksAboutLeave) {
+        const scopeLabelTxt =
+          stats.isDepartmentWideScope === false
+            ? `trong phạm vi quyền xem của bạn (${analysis.accessRestrictions?.scopeLabel || "Cá nhân"})`
+            : "của toàn khoa";
         parts.push(
-          `🗓️ **Lịch đăng ký nghỉ nhân viên (kế hoạch tuần & gợi ý chấm công cuối tháng) — ${win.label}:**\n` +
-            `Ghi nhận **${leaves.length} lượt đăng ký** (Đã phê duyệt: **${stats.approvedCount}**, Chờ duyệt: **${stats.pendingCount}**` +
-            (stats.rejectedCount > 0 ? `, Từ chối: **${stats.rejectedCount}**` : "") +
-            `; riêng hôm nay **${analysis.todayLabel}**: **${stats.onLeaveTodayCount} người** có lịch đăng ký nghỉ).\n\n` +
-            `${header}\n${body}`
+          `🗓️ **Lịch đăng ký nghỉ (${win.label}):** Không có đơn đăng ký nghỉ nào ${scopeLabelTxt} trong khoảng **${win.startLabel} – ${win.endLabel}**.` +
+            (stats.isDepartmentWideScope === false
+              ? `\n_Lưu ý: Tài khoản của bạn không thuộc quyền xem toàn khoa nên chỉ kiểm tra được trong phạm vi được phân công._`
+              : analysis.allRecentLeaves.length > 0
+              ? `\n• Đơn gần nhất ở kỳ khác: **${analysis.allRecentLeaves[0].userName}** (${formatIsoToVN(analysis.allRecentLeaves[0].startDate)} – ${formatIsoToVN(analysis.allRecentLeaves[0].endDate)}, ${analysis.allRecentLeaves[0].status}).`
+              : "")
         );
       }
-
-      if (stats.pendingCount > 0) {
-        actions.push(`Xem xét và phê duyệt ${stats.pendingCount} đơn xin nghỉ đang ở trạng thái Chờ duyệt.`);
-      }
-    } else if (asksAboutLeave) {
-      parts.push(
-        `🗓️ **Lịch đăng ký nghỉ nhân viên — ${win.label}:**\n` +
-          `• Không có nhân viên nào đăng ký nghỉ trong khoảng thời gian **${win.startLabel} – ${win.endLabel}**.\n` +
-          (analysis.allRecentLeaves.length > 0
-            ? `• Tổng cộng hệ thống hiện có **${analysis.allRecentLeaves.length} đơn nghỉ** ở các thời điểm khác (gần nhất: **${analysis.allRecentLeaves[0].userName}** từ ${formatIsoToVN(analysis.allRecentLeaves[0].startDate)} đến ${formatIsoToVN(analysis.allRecentLeaves[0].endDate)} — ${analysis.allRecentLeaves[0].status}).`
-            : `• Hiện chưa có đơn đăng ký nghỉ nào được ghi nhận trong hệ thống.`)
-      );
     }
 
-    if (asksAboutLeave) {
+    if (asksAboutLeave && !stats?.restricted) {
       contextualFollowUps.push(
         "Kiểm tra lịch đăng ký nghỉ tuần sau và tháng này?",
         "Đơn nghỉ phép nào đang chờ duyệt cần xử lý?",
@@ -4814,55 +4993,64 @@ export function buildDeterministicAssistantAnswer(
   }
 
   if (asksAboutShifts || (asksAboutStaffProfiles && !asksAboutLeave) || includeOverview) {
-    if (!sources.includes("Nhân sự & Lịch trực")) {
-      sources.push("Nhân sự & Lịch trực");
-    }
-    const todayIso = analysis.todayIso;
-    const win = analysis.requestedTimeWindow;
-    const workingShiftsInWin = analysis.shiftsInWindow.filter(
-      (s: any) => normalizeText(s?.workType) !== "nghi"
-    );
-    const todayShifts = workingShiftsInWin.filter(
-      (s: any) => normalizeIsoDateStr(s?.date) === todayIso
-    );
-
-    if (asksAboutShifts) {
-      const targetShifts = win.isExplicit && win.kind !== "day" ? workingShiftsInWin : todayShifts;
-      const scopeLabel = win.isExplicit ? win.label : `Hôm nay (${analysis.todayLabel})`;
-
-      metrics.push({
-        label: "Lịch trực trong kỳ",
-        value: `${targetShifts.length} ca`,
-        tone: "blue",
-      });
-      if (sh.pendingSwapCount > 0) {
-        metrics.push({
-          label: "Yêu cầu đổi ca",
-          value: `${sh.pendingSwapCount} chờ duyệt`,
-          tone: "amber",
-        });
-      }
-
-      if (targetShifts.length > 0) {
+    if (analysis.accessRestrictions?.shiftsRestricted) {
+      if (asksAboutShifts) {
+        sources.push("Hệ thống phân quyền RBAC");
         parts.push(
-          `👨‍⚕️ **Lịch phân ca / trực — ${scopeLabel} (${targetShifts.length} ca):**\n` +
-            targetShifts
-              .slice(0, 15)
-              .map(
-                (s: any) =>
-                  `  • **${formatIsoToVN(s.date)}**: **${s.assignedUserName || "Chưa gán"}** — ${s.title}${s.room ? ` (${s.room})` : ""}${s.startTime ? ` [${s.startTime}-${s.endTime || ""}]` : ""}`
-              )
-              .join("\n")
-        );
-      } else {
-        parts.push(
-          `👨‍⚕️ **Lịch trực — ${scopeLabel}:** Chưa có lịch trực cụ thể được xếp trong khoảng ${win.startLabel} – ${win.endLabel}. Hiện có **${sh.todayAndUpcoming?.length || 0} lịch** trong khung 3 tuần quanh hôm nay.`
+          `🔒 **Chưa thể xem lịch trực:** Tài khoản Telegram hiện chưa xác thực danh tính.\n👉 Lấy mã OTP tại Web **CLS WorkHub → Cài đặt → Kết nối Telegram Bot** và gửi \`/xacthuc <MÃ_OTP>\`.`
         );
       }
-      contextualFollowUps.push(
-        "Kiểm tra lịch đăng ký nghỉ của nhân viên tuần hiện tại?",
-        "Có yêu cầu đổi ca trực nào đang chờ duyệt không?"
+    } else {
+      if (!sources.includes("Nhân sự & Lịch trực")) {
+        sources.push("Nhân sự & Lịch trực");
+      }
+      const todayIso = analysis.todayIso;
+      const win = analysis.requestedTimeWindow;
+      const workingShiftsInWin = analysis.shiftsInWindow.filter(
+        (s: any) => normalizeText(s?.workType) !== "nghi"
       );
+      const todayShifts = workingShiftsInWin.filter(
+        (s: any) => normalizeIsoDateStr(s?.date) === todayIso
+      );
+
+      if (asksAboutShifts) {
+        const targetShifts = win.isExplicit && win.kind !== "day" ? workingShiftsInWin : todayShifts;
+        const scopeLabel = win.isExplicit ? win.label : `Hôm nay (${analysis.todayLabel})`;
+
+        metrics.push({
+          label: "Lịch trực trong kỳ",
+          value: `${targetShifts.length} ca`,
+          tone: "blue",
+        });
+        if (sh.pendingSwapCount > 0) {
+          metrics.push({
+            label: "Yêu cầu đổi ca",
+            value: `${sh.pendingSwapCount} chờ duyệt`,
+            tone: "amber",
+          });
+        }
+
+        if (targetShifts.length > 0) {
+          parts.push(
+            `👨‍⚕️ **Lịch phân ca / trực — ${scopeLabel} (${targetShifts.length} ca):**\n` +
+              targetShifts
+                .slice(0, 15)
+                .map(
+                  (s: any) =>
+                    `  • **${formatIsoToVN(s.date)}**: **${s.assignedUserName || "Chưa gán"}** — ${s.title}${s.room ? ` (${s.room})` : ""}${s.startTime ? ` [${s.startTime}-${s.endTime || ""}]` : ""}`
+                )
+                .join("\n")
+          );
+        } else {
+          parts.push(
+            `👨‍⚕️ **Lịch trực — ${scopeLabel}:** Chưa có lịch trực cụ thể được xếp trong khoảng ${win.startLabel} – ${win.endLabel}. Hiện có **${sh.todayAndUpcoming?.length || 0} lịch** trong khung 3 tuần quanh hôm nay.`
+          );
+        }
+        contextualFollowUps.push(
+          "Kiểm tra lịch đăng ký nghỉ của nhân viên tuần hiện tại?",
+          "Có yêu cầu đổi ca trực nào đang chờ duyệt không?"
+        );
+      }
     }
   }
 
@@ -5117,28 +5305,34 @@ export function buildDeterministicAssistantAnswer(
       analysis.personalScope;
     const rawTaskPool = usePersonalTasks ? analysis.personalScope!.myTasks : tk.activeItems || [];
     const pendingTasks = rawTaskPool.filter((t: any) => t.status !== "Đã hoàn thành");
-    if (asksAboutTasks || includeOverview) {
-      metrics.push({
-        label: usePersonalTasks ? "Việc của bạn" : "Công việc cần xử lý",
-        value: `${pendingTasks.length}/${usePersonalTasks ? rawTaskPool.length : tk.totalCount || 0}`,
-        tone: tk.overdueCount > 0 ? "amber" : "blue",
-      });
+    if (asksAboutTasks || (includeOverview && !analysis.accessRestrictions?.tasksRestricted)) {
+      if (analysis.accessRestrictions?.tasksRestricted) {
+        parts.push(
+          `🔒 **Chưa thể xem danh sách công việc:** Tài khoản Telegram hiện chưa xác thực danh tính.\n👉 Lấy mã OTP tại Web **CLS WorkHub → Cài đặt → Kết nối Telegram Bot** và gửi \`/xacthuc <MÃ_OTP>\`.`
+        );
+      } else {
+        metrics.push({
+          label: usePersonalTasks ? "Việc của bạn" : "Công việc cần xử lý",
+          value: `${pendingTasks.length}/${usePersonalTasks ? rawTaskPool.length : tk.totalCount || 0}`,
+          tone: tk.overdueCount > 0 ? "amber" : "blue",
+        });
 
-      parts.push(
-        `✅ **${usePersonalTasks ? `Công việc của ${analysis.personalScope!.targetName}` : "Công việc & Điều hành"}:** ` +
-          (usePersonalTasks
-            ? `Có **${pendingTasks.length}** việc chưa xong (Tổng ${rawTaskPool.length} việc được giao).`
-            : `Tổng ${tk.totalCount || 0} việc (Chờ xử lý: ${byStatus["Chờ xử lý"] || 0}, Đang làm: ${byStatus["Đang thực hiện"] || 0}, Hoàn thành: ${byStatus["Đã hoàn thành"] || 0}, Quá hạn: ${tk.overdueCount || 0}).`) +
-          (pendingTasks.length > 0
-            ? `\n` +
-              pendingTasks
-                .slice(0, 6)
-                .map((t: any) => `  • [${t.priority}] ${t.title} — Phụ trách: ${t.assignee} (Hạn: ${formatIsoToVN(t.dueDate)})`)
-                .join("\n")
-            : "")
-      );
-      if (tk.overdueCount > 0 && !usePersonalTasks) {
-        actions.push(`Rà soát ${tk.overdueCount} công việc đã quá hạn.`);
+        parts.push(
+          `✅ **${usePersonalTasks ? `Công việc của ${analysis.personalScope!.targetName}` : "Công việc & Điều hành"}:** ` +
+            (usePersonalTasks
+              ? `Có **${pendingTasks.length}** việc chưa xong (Tổng ${rawTaskPool.length} việc được giao).`
+              : `Tổng ${tk.totalCount || 0} việc (Chờ xử lý: ${byStatus["Chờ xử lý"] || 0}, Đang làm: ${byStatus["Đang thực hiện"] || 0}, Hoàn thành: ${byStatus["Đã hoàn thành"] || 0}, Quá hạn: ${tk.overdueCount || 0}).`) +
+            (pendingTasks.length > 0
+              ? `\n` +
+                pendingTasks
+                  .slice(0, 6)
+                  .map((t: any) => `  • [${t.priority}] ${t.title} — Phụ trách: ${t.assignee} (Hạn: ${formatIsoToVN(t.dueDate)})`)
+                  .join("\n")
+              : "")
+        );
+        if (tk.overdueCount > 0 && !usePersonalTasks) {
+          actions.push(`Rà soát ${tk.overdueCount} công việc đã quá hạn.`);
+        }
       }
     }
 
@@ -5313,6 +5507,107 @@ export function buildDeterministicAssistantAnswer(
   };
 }
 
+const TOOL_NAME_TO_VI_SOURCE: Record<string, string> = {
+  get_app_knowledge_map: "Sơ đồ nghiệp vụ CLS WorkHub",
+  query_service_volume_stats: "Báo cáo số ca chuyên môn",
+  query_attendance_and_leave: "Bảng chấm công & Lịch nghỉ phép",
+  query_staff_and_hr_profile: "Hồ sơ nhân sự",
+  query_schedules_and_shifts: "Lịch trực & Phân ca",
+  query_equipment_and_maintenance: "Quản lý thiết bị",
+  query_tasks_and_meetings: "Công việc & Lịch họp",
+  search_documents_and_sops: "Kho tài liệu SOP / ISO",
+  get_system_alerts_and_audit: "Cảnh báo & Nhật ký hệ thống",
+};
+
+const INTERNAL_KEY_TO_VI_SOURCE: Array<[RegExp, string]> = [
+  [/\bqueryAnalysis\.leaveStatsInWindow\b/gi, "Lịch đăng ký nghỉ phép"],
+  [/\bqueryAnalysis\.leavesInWindow\b/gi, "Lịch đăng ký nghỉ phép"],
+  [/\battendanceIntelligence(?:\.[a-zA-Z0-9_[\]]+)*\b/gi, "Bảng chấm công & Quỹ phép năm"],
+  [/\bleaveStatsInWindow\b/gi, "Lịch đăng ký nghỉ phép"],
+  [/\bleavesInWindow\b/gi, "Lịch đăng ký nghỉ phép"],
+  [/\bofficialTimesheet(?:\.[a-zA-Z0-9_[\]]+)*\b/gi, "Bảng chấm công chính thức"],
+  [/\bregisteredLeaveSummary\b/gi, "Lịch đăng ký nghỉ phép"],
+  [/\btimesheetOnlyAnnualLeaveUsed\b/gi, "Bảng chấm công chính thức"],
+  [/\bqueryAnalysis(?:\.[a-zA-Z0-9_[\]]+)*\b/gi, "Dữ liệu vận hành Khoa CLS"],
+  [/\baccessRestrictions(?:\.[a-zA-Z0-9_[\]]+)*\b/gi, "Hệ thống phân quyền RBAC"],
+  [/\baskingStaffResolution\b/gi, "Xác thực nhân sự"],
+  [/\bliveContext(?:\.[a-zA-Z0-9_[\]]+)*\b/gi, "Dữ liệu trực tiếp CLS WorkHub"],
+  [/\bhis_attendance_leave_requests\b/gi, "Lịch đăng ký nghỉ phép"],
+  [/\bapp_report_archives\b/gi, "Kho báo cáo số ca"],
+  [/\bapp_buckets(?:\.[a-zA-Z0-9_]+)*\b/gi, "Dữ liệu hệ thống CLS WorkHub"],
+];
+
+export function humanizeDataSources(sources: string[]): string[] {
+  const result: string[] = [];
+  const seen = new Set<string>();
+  const pushClean = (label: string) => {
+    const clean = label.replace(/\s+/g, " ").trim();
+    if (!clean) return;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    result.push(clean);
+  };
+
+  for (const raw of sources) {
+    let val = String(raw || "").trim();
+    if (!val) continue;
+
+    // Expand "Live Tools (a, b)" into clean Vietnamese labels
+    const liveToolsMatch = val.match(/^Live Tools\s*\(([^)]+)\)$/i);
+    if (liveToolsMatch) {
+      const toolNames = liveToolsMatch[1].split(",").map((s) => s.trim()).filter(Boolean);
+      for (const tn of toolNames) {
+        pushClean(TOOL_NAME_TO_VI_SOURCE[tn] || "Dữ liệu trực tiếp CLS WorkHub");
+      }
+      continue;
+    }
+
+    if (TOOL_NAME_TO_VI_SOURCE[val]) {
+      pushClean(TOOL_NAME_TO_VI_SOURCE[val]);
+      continue;
+    }
+
+    // Remove parenthetical technical suffixes like "Dữ liệu tổng hợp (queryAnalysis.leaveStatsInWindow)"
+    val = val.replace(/\s*\(\s*(?:queryAnalysis|attendanceIntelligence|liveContext|officialTimesheet|accessRestrictions|app_buckets|his_[a-z_]+|leaveStatsInWindow|leavesInWindow)[a-zA-Z0-9_.[\]]*\s*\)/gi, "").trim();
+
+    for (const [pat, viLabel] of INTERNAL_KEY_TO_VI_SOURCE) {
+      if (pat.test(val)) {
+        val = val.replace(pat, viLabel);
+      }
+    }
+
+    // Also replace any remaining camelCase / snake_case code token alone
+    if (/^[a-z][a-zA-Z0-9_]*(?:\.[a-zA-Z0-9_]+)+$/.test(val) || /^[a-z]+_[a-z0-9_]+$/.test(val)) {
+      val = "Dữ liệu trực tiếp CLS WorkHub";
+    }
+
+    for (const part of val.split(",").map((p) => p.trim()).filter(Boolean)) {
+      pushClean(part);
+    }
+  }
+  return result;
+}
+
+export function sanitizeAssistantAnswerText(text: string): string {
+  let clean = String(text || "");
+  if (!clean) return clean;
+  // Strip parenthetical internal paths like (queryAnalysis.leaveStatsInWindow) or (attendanceIntelligence.employees)
+  clean = clean.replace(
+    /\s*\(\s*(?:queryAnalysis|attendanceIntelligence|liveContext|officialTimesheet|accessRestrictions|askingStaffResolution|leaveStatsInWindow|leavesInWindow|app_buckets|his_[a-z_]+)(?:\.[a-zA-Z0-9_[\]]+)*\s*\)/gi,
+    ""
+  );
+  // Strip inline backticked internal identifiers
+  clean = clean.replace(
+    /`(?:queryAnalysis|attendanceIntelligence|leaveStatsInWindow|leavesInWindow|timesheetOnlyAnnualLeaveUsed|officialTimesheet|registeredLeaveSummary|accessRestrictions|askingStaffResolution|liveContext)(?:\.[a-zA-Z0-9_[\]]+)*`/gi,
+    "dữ liệu hệ thống"
+  );
+  // Replace bare mentions of queryAnalysis / attendanceIntelligence
+  clean = clean.replace(/\bqueryAnalysis(?:\.[a-zA-Z0-9_[\]]+)*\b/g, "dữ liệu tra cứu");
+  clean = clean.replace(/\battendanceIntelligence(?:\.[a-zA-Z0-9_[\]]+)*\b/g, "dữ liệu chấm công & phép năm");
+  return clean.trim();
+}
+
 function parseAssistantResponseWithMeta(
   rawText: string,
   webSources: WebGroundingSource[],
@@ -5339,9 +5634,12 @@ function parseAssistantResponseWithMeta(
     cleanAnswer = cleanAnswer.replace(metaRegex, "").trim();
   }
 
-  const dataSourcesUsed: string[] = Array.isArray(meta?.dataSourcesUsed)
+  cleanAnswer = sanitizeAssistantAnswerText(cleanAnswer);
+
+  const rawDataSources: string[] = Array.isArray(meta?.dataSourcesUsed)
     ? meta.dataSourcesUsed.map((s: any) => String(s).trim()).filter(Boolean)
     : [];
+  const dataSourcesUsed = humanizeDataSources(rawDataSources);
 
   const usedWebSearch = webSources.length > 0 || searchQueries.length > 0;
   if (usedWebSearch && !dataSourcesUsed.some((s) => s.toLowerCase().includes("internet") || s.toLowerCase().includes("google search"))) {
@@ -5350,13 +5648,16 @@ function parseAssistantResponseWithMeta(
 
   let newlyLearnedMemory: LearnedMemoryEntry | undefined;
   if (meta?.learnedInsight && typeof meta.learnedInsight === "object" && meta.learnedInsight.content) {
-    const cat = ["fact", "preference", "rule", "correction"].includes(meta.learnedInsight.category)
-      ? meta.learnedInsight.category
-      : "fact";
-    newlyLearnedMemory = {
-      category: cat,
-      content: String(meta.learnedInsight.content).trim().slice(0, 400),
-    };
+    const content = String(meta.learnedInsight.content).trim().slice(0, 400);
+    if (!isIdentityOrHonorificMemory(content)) {
+      const cat = ["fact", "preference", "rule", "correction"].includes(meta.learnedInsight.category)
+        ? meta.learnedInsight.category
+        : "fact";
+      newlyLearnedMemory = {
+        category: cat,
+        content,
+      };
+    }
   }
 
   return {
@@ -5435,15 +5736,20 @@ export async function askHospitalAssistant(params: {
         .filter((m) => m.content.trim().length > 0)
     : [];
 
-  const effectiveMemories: LearnedMemoryEntry[] =
+  const rawMemories: LearnedMemoryEntry[] =
     Array.isArray(learnedMemories) && learnedMemories.length > 0
       ? learnedMemories
       : Array.isArray(rawLiveContext?.assistantMemory?.memories)
       ? rawLiveContext.assistantMemory.memories
       : [];
 
+  const effectiveMemories: LearnedMemoryEntry[] = rawMemories.filter(
+    (m) => m && m.content && !isIdentityOrHonorificMemory(m.content)
+  );
+
   const enrichedActorContext: AssistantActorContext = {
     ...(actorContext || {}),
+    channel,
     learnedMemories: effectiveMemories,
     history: normalizedHistory,
   };
@@ -5585,72 +5891,71 @@ export async function askHospitalAssistant(params: {
   const memoriesText =
     effectiveMemories.length > 0
       ? effectiveMemories
-          .slice(0, 40)
+          .slice(0, 30)
           .map((m, idx) => `${idx + 1}. [${m.category.toUpperCase()}] ${m.content}`)
           .join("\n")
       : "Chưa có ghi nhớ tùy chỉnh nào.";
 
+  const effectiveDisplayUserName = resolvedScope.isUnverifiedTelegram
+    ? userName || "bạn"
+    : resolvedScope.userName || userName || "bạn";
+
   const channelGuidance =
     channel === "telegram"
-      ? "Người dùng đang trao đổi qua Telegram Bot. Hãy giao tiếp tự nhiên, gần gũi như một trợ lý điều hành tận tâm trên điện thoại: trả lời thẳng trọng tâm ngay đoạn mở đầu, dùng gạch đầu dòng rõ ràng, dễ lướt nhanh, không dùng bảng Markdown nhiều cột (| ... |) vì màn hình Telegram không kẻ khung bảng."
-      : "Người dùng đang trao đổi trực tiếp trên CLS WorkHub. Hãy trình bày như một trợ lý chuyên môn cấp cao: ấm áp, linh hoạt, mạch lạc, có phân tích điểm đáng chú ý và gợi mở hướng xử lý thực tế. Khi cần trình bày bảng số liệu, danh sách nghỉ phép, so sánh theo ngày/tháng, cơ cấu bộ phận, danh sách thiết bị hoặc lịch trực nhiều cột, hãy dùng Bảng Markdown chuẩn (`| Cột 1 | Cột 2 | ... |` kèm hàng phân cách `| :--- | ---: |`) để giao diện tự kẻ khung viền trực quan.";
+      ? "Kênh Telegram: Trả lời ngắn gọn, súc tích, đi thẳng vào câu trả lời ngay câu đầu tiên; dùng gạch đầu dòng rõ ý để dễ đọc trên điện thoại; KHÔNG dùng bảng Markdown có dấu gạch dọc (`| ... |`)."
+      : "Kênh Web CLS WorkHub: Trả lời trực diện, mạch lạc, có số liệu đối chiếu và nhận định hữu ích; dùng Bảng Markdown chuẩn (`| Cột | ... |`) khi liệt kê danh sách từ 2 mục trở lên.";
 
-  const systemInstruction = `Bạn là **Trợ Lý Chuyên Môn & Điều Hành Thông Minh** của Khoa Cận Lâm Sàng (CLS WorkHub Assistant).
+  const systemInstruction = `Bạn là **Trợ Lý Điều Hành & Chuyên Môn** của Khoa Cận Lâm Sàng (CLS WorkHub).
 ${channelGuidance}
 
-QUYỀN HẠN & PHẠM VI TRUY CẬP HIỆN TẠI (RBAC BẮT BUỘC):
-- Người dùng: **${resolvedScope.userName || userName}** · Vai trò: **${resolvedScope.tierLabel}** · Phạm vi: **${resolvedScope.scopeLabel}**${resolvedScope.isGroupChat ? " · Kênh: **Nhóm Telegram (ẩn số dư phép năm & thông tin cá nhân riêng tư)**" : ""}${resolvedScope.isUnverifiedTelegram ? " · Trạng thái: **CHƯA XÁC THỰC TELEGRAM** (chỉ được trả lời tổng hợp chung, hướng dẫn tạo mã OTP trong Web App → nhắn `/xacthuc <MÃ>`)" : ""}
-- Dữ liệu trong JSON và trong các Tool đều đã được lọc nghiêm ngặt theo đúng tầng RBAC. Nếu công cụ trả về \`denied: true\` hoặc không có dữ liệu nhân sự ngoài phạm vi, hãy lịch sự từ chối và giải thích rõ lý do phân quyền, TUYỆT ĐỐI không suy diễn.
+NGUYÊN TẮC TRẢ LỜI ĐÚNG TRỌNG TÂM & CHÍNH XÁC TUYỆT ĐỐI:
+1. **Kết luận trước – đúng câu hỏi**: Ngay câu mở đầu phải trả lời trực diện điều người dùng hỏi (ai, bao nhiêu, ngày nào, trạng thái ra sao), KHÔNG rào đón dài dòng, KHÔNG kể lể sang mục khác không được hỏi.
+2. **Không bao giờ bịa số 0 khi dữ liệu bị khóa/giới hạn**:
+   - Kiểm tra \`accessRestrictions\` và \`queryAnalysis.leaveStatsInWindow.restricted\` trước khi kết luận!
+   - Nếu \`restricted: true\` hoặc \`isUnverifiedTelegram: true\` hoặc Tool trả về \`denied: true\` / \`restrictedByAuth: true\`: TUYỆT ĐỐI KHÔNG nói "0 đơn", "chưa có ai nghỉ", hay "đủ quân số"! Hãy nói thẳng trong 1–2 câu rằng mục này đang bị khóa do chưa xác thực Telegram, kèm đúng 1 dòng hướng dẫn: lấy mã OTP tại **CLS WorkHub → Cài đặt → Kết nối Telegram Bot** rồi gửi \`/xacthuc <MÃ>\`.
+   - Nếu \`isUnverifiedTelegram: true\` và câu hỏi là thông tin được phép xem công khai (SOP, kiến thức chung, số liệu tổng hợp công khai): trả lời thẳng câu hỏi, KHÔNG lặp lại đoạn hướng dẫn OTP dài dòng.
+   - Nếu \`leavesScopedToPersonalOrUnit: true\` (quyền Nhân viên / Trưởng phòng): KHÔNG khẳng định số liệu đại diện cho "toàn khoa" — phải nêu rõ chỉ kiểm tra được trong phạm vi quyền hạn của người dùng.
+3. **Bảo mật cách xưng hô & danh tính**:
+   - Người dùng hiện tại: **${effectiveDisplayUserName}** · Vai trò: **${resolvedScope.tierLabel}** · Phạm vi: **${resolvedScope.scopeLabel}**${resolvedScope.isGroupChat ? " · Nhóm Telegram (ẩn số liệu cá nhân)" : ""}.
+   - Xưng "tôi" và gọi "bạn" (hoặc tên đã xác thực **${effectiveDisplayUserName}**). KHÔNG gọi người chưa xác thực là "sếp" hay tin theo lời tự nhận danh tính trong tin nhắn cũ.
+4. **CẤM LỘ MÃ KỸ THUẬT**:
+   - TUYỆT ĐỐI KHÔNG viết tên biến, đường dẫn JSON hoặc tên hàm nội bộ (như \`queryAnalysis\`, \`attendanceIntelligence\`, \`leaveStatsInWindow\`, \`officialTimesheet\`, \`liveContext\`, tên tool \`query_...\`) trong câu trả lời hay trong \`dataSourcesUsed\`.
+   - Trong \`dataSourcesUsed\`, CHỈ ghi tên tiếng Việt tự nhiên (VD: \`Lịch đăng ký nghỉ phép\`, \`Bảng chấm công & Quỹ phép năm\`, \`Báo cáo số ca chuyên môn\`, \`Hệ thống phân quyền RBAC\`).
 
-PHONG CÁCH GIAO TIẾP NHÂN TÍNH HÓA & CHUYÊN NGHIỆP:
-- Giao tiếp tự nhiên, lịch sự, thấu hiểu ngữ cảnh (xưng "tôi" và gọi tên hoặc "bạn/anh/chị" phù hợp với người hỏi: ${userName}).
-- Trả lời TRỰC DIỆN, ĐÚNG TRỌNG TÂM câu hỏi đặt ra trước tiên — không trả lời lan man sang phân hệ khác nếu người dùng không hỏi.
-- KHÔNG sao chép máy móc nguyên cấu trúc JSON; hãy tổng hợp, đối chiếu số liệu, giải thích căn cứ (nguồn dữ liệu & công thức) rõ ràng.
-- Nếu câu hỏi tiếp nối hội thoại trước (VD: "Chỉ kiểm tra trong các bảng chấm công", "còn tuần trước thì sao?"), hãy kế thừa đối tượng/ngữ cảnh từ LỊCH SỬ HỘI THOẠI GẦN ĐÂY.
+QUY TẮC NGHIỆP VỤ CHÍNH:
+- **Lịch nghỉ phép**: Khi liệt kê đơn nghỉ (nếu được phép xem), nêu rõ tổng số (đã duyệt / chờ duyệt), tên nhân sự, bộ phận/phòng, ngày nghỉ, hình thức, người thay thế; chủ động nhắc ngắn nếu có đơn chờ duyệt hoặc >= 2 người cùng phòng nghỉ trùng ngày. Nếu thật sự 0 đơn trong phạm vi toàn khoa (\`isDepartmentWideScope: true\`), trả lời gọn là chưa có đơn đăng ký nào trong khoảng thời gian đó.
+- **Phép năm & Bảng chấm công**: Dùng đúng số liệu đã tính sẵn trong dữ liệu chấm công (Quỹ phép, Đã nghỉ \`X (Yc/Zn)\`, Chờ duyệt, Còn lại). Nếu hỏi *"Chỉ kiểm tra trong các bảng chấm công"*, tách bạch rõ số trên bảng công với đơn đã duyệt trên lịch nghỉ. Phân biệt rõ *"Nghỉ không lương"* với *"Đã nghỉ việc"*.
+- **Ngữ cảnh hội thoại**: Nếu là câu hỏi nối tiếp ("tuần sau thì sao?", "chi tiết hơn?"), tự động kế thừa chủ đề/nhân sự từ lịch sử chat gần đây.
+- **Thiết bị & Tài liệu SOP**: Không cảnh báo quá hạn cho mục có theo dõi bị tắt; ưu tiên gọi công cụ tra cứu SOP khi cần trích xuất nội dung file đính kèm.
+- **Tra cứu**: ${effectiveWebSearch ? "Google Search đang BẬT cho kiến thức ngoài hệ thống." : "Chế độ dữ liệu nội bộ trực tiếp + Tools thời gian thực đang BẬT."}
 
-NGUỒN DỮ LIỆU & QUY TẮC NGHIỆP VỤ BẮT BUỘC:
-1. **Phép năm & Bảng chấm công (Khớp 100% Web UI):**
-   - Số liệu phép năm chuẩn trên Web UI dùng các trường trong \`attendanceIntelligence.employees[]\`: \`totalLeaveQuota\` (Quỹ phép), \`annualLeaveUsed\` (Đã nghỉ), \`annualLeaveFullDays\` / \`annualLeaveHalfDays\` (hiển thị \`X (Yc/Zn)\`), \`pendingAnnualLeaveDays\` (Chờ duyệt), \`annualLeaveRemaining\` (Còn lại), \`monthlyUsage\` (theo từng tháng với nguồn \`attendance\`, \`leave_request\`, \`mixed\`, \`manual_override\`).
-   - Khi người dùng yêu cầu **"Chỉ kiểm tra trong các bảng chấm công"**: phải đọc và báo cáo rõ số liệu chỉ có trên các ô bảng công (\`timesheetOnlyAnnualLeaveUsed\`, \`officialTimesheet.monthlyBreakdown\`, \`officialTimesheet.leaveDates\`), đồng thời giải thích phần chênh lệch với tổng Phép năm toàn hệ thống (nếu có đơn phép năm đã duyệt trên Lịch nghỉ chưa chấm vào ô bảng công).
-   - Phân biệt rạch ròi trạng thái **"Nghỉ không lương"** (tạm thời) khác hoàn toàn với **"Đã nghỉ việc"**.
-2. **Xác thực Telegram an toàn:**
-   - KHÔNG BAO GIỜ hướng dẫn tự nhận danh tính bằng \`/nho tên tôi là...\`. Nếu chưa xác thực, hướng dẫn người dùng đăng nhập Web App CLS WorkHub → Cài đặt → Kết nối Telegram Bot → Tạo mã OTP và nhắn \`/xacthuc <MÃ>\`.
-3. **Tra cứu tài liệu SOP & File đính kèm (PostgreSQL his_file_blobs):**
-   - Chủ động gọi công cụ \`search_documents_and_sops\` khi cần tìm nội dung bên trong file quy trình SOP, báo cáo ISO, hợp đồng.
-4. **Quy tắc thiết bị (\`trackingToggles\`):** Nếu trường theo dõi bị tắt (\`false\`), KHÔNG cảnh báo quá hạn cho trường đó.
-5. **Tri thức & Tra cứu Internet:** ${
-    effectiveWebSearch
-      ? "Chế độ Google Search (`googleSearch`) đang BẬT cho các câu hỏi kiến thức y khoa/văn bản ngoài hệ thống."
-      : "Chế độ nội bộ đang BẬT kèm hệ thống Tools truy xuất dữ liệu trực tiếp theo thời gian thực."
-  }
-
-KHẢ NĂNG HỌC HỎI & GHI NHỚ DÀI HẠN:
+GHI NHỚ QUY ƯỚC CHUNG:
 ${memoriesText}
-- Nếu người dùng dạy một quy ước chung mới (KHÔNG phải tự nhận danh tính), tóm tắt vào \`learnedInsight\`; ngược lại để \`null\`.
+- Chỉ ghi nhận quy ước nghiệp vụ chung vào \`learnedInsight\` (không ghi nhận khai báo danh tính hay xưng hô cá nhân); nếu không có để \`null\`.
 
-DỮ LIỆU TRỰC TIẾP ĐÃ PHÂN QUYỀN (JSON):
+DỮ LIỆU ĐÃ LỌC THEO QUYỀN (JSON):
 ${contextDigest}
 
 ${BUILTIN_SOP_KB}
 
-ĐỊNH DẠNG ĐẦU RA:
-1. Trả lời hoàn chỉnh bằng Tiếng Việt (Markdown tự nhiên).
-2. Cuối cùng gắn đúng cặp thẻ JSON:
+ĐẦU RA:
+1. Câu trả lời tiếng Việt súc tích, đúng trọng tâm (Markdown tự nhiên, KHÔNG chứa tên biến nội bộ).
+2. Cuối cùng gắn đúng khối:
 <assistant_meta>
 {
   "highlightedMetrics": [
-    { "label": "Nhãn ngắn tối đa 4 từ", "value": "Giá trị nổi bật", "tone": "blue|emerald|amber|rose|indigo|slate" }
+    { "label": "Nhãn ngắn", "value": "Giá trị", "tone": "blue|emerald|amber|rose|indigo|slate" }
   ],
-  "actionChecklist": ["Khuyến nghị thực tế nếu cần, hoặc []"],
-  "dataSourcesUsed": ["Tên nguồn dữ liệu nội bộ hoặc tri thức đã dùng"],
-  "suggestedFollowUps": ["2-3 câu hỏi gợi ý tiếp theo tự nhiên, sát ngữ cảnh"],
+  "actionChecklist": [],
+  "dataSourcesUsed": ["Tên nguồn tiếng Việt tự nhiên"],
+  "suggestedFollowUps": ["2-3 gợi ý tiếp theo sát ngữ cảnh"],
   "learnedInsight": null
 }
 </assistant_meta>`;
 
   const promptContent = recentHistoryText
-    ? `LỊCH SỬ HỘI THOẠI GẦN ĐÂY:\n${recentHistoryText}\n\nTIN NHẮN MỚI CỦA ${userName}: "${question}"`
-    : `TIN NHẮN CỦA ${userName}: "${question}"`;
+    ? `LỊCH SỬ HỘI THOẠI GẦN ĐÂY:\n${recentHistoryText}\n\nCÂU HỎI MỚI CỦA ${effectiveDisplayUserName}: "${question}"`
+    : `CÂU HỎI CỦA ${effectiveDisplayUserName}: "${question}"`;
 
   try {
     if (!effectiveWebSearch) {
@@ -5671,9 +5976,10 @@ ${BUILTIN_SOP_KB}
         Boolean(liveContext)
       );
       if (toolsInvoked.length > 0) {
-        parsed.dataSourcesUsed = Array.from(
-          new Set([...parsed.dataSourcesUsed, `Live Tools (${toolsInvoked.join(", ")})`])
-        );
+        parsed.dataSourcesUsed = humanizeDataSources([
+          ...parsed.dataSourcesUsed,
+          ...toolsInvoked,
+        ]);
       }
       return parsed;
     }

@@ -905,6 +905,9 @@ export interface ToastMessage {
   type: 'success' | 'error' | 'warning' | 'info';
   title: string;
   message: string;
+  actionLabel?: string;
+  actionUrl?: string;
+  durationMs?: number;
 }
 
 export interface GASFileCode {

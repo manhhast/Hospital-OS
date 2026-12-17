@@ -330,16 +330,28 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
-  const handleSave = (e: React.FormEvent) => {
+  const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (postgresSyncService.isActiveBackend() && storageService.isAuthenticated()) {
+      await postgresSyncService.pollChanges(true).catch(() => {});
+    }
+    const latestStored = storageService.getSettings();
     const yearKey = String(selectedSheetYear);
     const cfg = getReportSheetConfigForYear(settings, selectedSheetYear);
     const normalizedSettings: AppSettings = {
+      ...latestStored,
       ...settings,
+      leaveScheduleLastSyncedAt:
+        latestStored.leaveScheduleLastSyncedAt || settings.leaveScheduleLastSyncedAt,
+      leaveScheduleGoogleSheetId:
+        settings.leaveScheduleGoogleSheetId || latestStored.leaveScheduleGoogleSheetId,
+      leaveScheduleGoogleSheetUrl:
+        settings.leaveScheduleGoogleSheetUrl || latestStored.leaveScheduleGoogleSheetUrl,
       reportSheetYear: selectedSheetYear,
       googleSheetUrl: cfg.url,
       reportGoogleSheetId: cfg.sheetId,
       reportGoogleSheetsByYear: {
+        ...(latestStored.reportGoogleSheetsByYear || {}),
         ...(settings.reportGoogleSheetsByYear || {}),
         [yearKey]: {
           url: cfg.url,
@@ -350,6 +362,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     };
     setSettings(normalizedSettings);
     storageService.saveSettings(normalizedSettings);
+    if (postgresSyncService.isActiveBackend() && storageService.isAuthenticated()) {
+      await postgresSyncService.flushPendingSync().catch(() => {});
+    }
     void googleLeaveSheetService
       .saveAutoSyncConfig({
         enabled: Boolean(normalizedSettings.autoSyncLeaveToGoogleSheet),

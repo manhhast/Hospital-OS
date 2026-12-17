@@ -221,9 +221,20 @@ export const AnnualLeaveRequestTab: React.FC<AnnualLeaveRequestTabProps> = ({
       autoSyncLeaveToGoogleSheet: enabled,
       autoSyncLeaveIntervalMinutes: intervalMinutes,
     };
-    storageService.saveSettings(next);
     setAppSettings(next);
-    void googleLeaveSheetService.saveAutoSyncConfig({ enabled, intervalMinutes }).catch(() => null);
+    void googleLeaveSheetService
+      .updateAutoSyncPreference({ enabled, intervalMinutes })
+      .then((synced) => {
+        setAppSettings(synced);
+      })
+      .catch((err: any) => {
+        setAppSettings(storageService.getSettings());
+        onShowToast(
+          'Không thể lưu cấu hình tự động cập nhật',
+          err?.message || 'Vui lòng thử lại sau.',
+          'warning'
+        );
+      });
   };
 
   const handleChangeAutoSyncIntervalMinutes = (minutes: number) => {
@@ -233,9 +244,20 @@ export const AnnualLeaveRequestTab: React.FC<AnnualLeaveRequestTabProps> = ({
       ...latest,
       autoSyncLeaveIntervalMinutes: intervalMinutes,
     };
-    storageService.saveSettings(next);
     setAppSettings(next);
-    void googleLeaveSheetService.saveAutoSyncConfig({ intervalMinutes }).catch(() => null);
+    void googleLeaveSheetService
+      .updateAutoSyncPreference({ intervalMinutes })
+      .then((synced) => {
+        setAppSettings(synced);
+      })
+      .catch((err: any) => {
+        setAppSettings(storageService.getSettings());
+        onShowToast(
+          'Không thể lưu chu kỳ tự động cập nhật',
+          err?.message || 'Vui lòng thử lại sau.',
+          'warning'
+        );
+      });
   };
 
   const handleManualSyncGoogleSheet = async () => {
