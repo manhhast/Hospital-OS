@@ -1160,7 +1160,80 @@ export const ScheduledAlertsPanel: React.FC<ScheduledAlertsPanelProps> = ({
                 : 'Không có bản ghi lịch sử nào khớp với bộ lọc hiện tại.'}
             </div>
           ) : (
-            <div className="overflow-x-auto">
+            <>
+            {/* Mobile Alert History Cards (<768px) */}
+            <div className="md:hidden divide-y divide-[#DFE7F0] dark:divide-slate-800 border border-[#DFE7F0] dark:border-slate-800 rounded-xl overflow-hidden">
+              {filteredHistory.slice(0, 25).map((item) => {
+                const canRetry =
+                  !isLoadingStatus &&
+                  (item.status === 'error' ||
+                    item.status === 'retrying' ||
+                    (item.status === 'partial' && !item.telegramSent));
+                const isRetryingThis = retryingHistoryId === item.id;
+
+                return (
+                  <div key={`mhist-${item.id}`} className="p-3.5 space-y-2">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="font-bold text-xs text-[#263445] dark:text-slate-100">{item.ruleName}</div>
+                        <div className="text-[11px] text-[#718096] dark:text-slate-400">
+                          {item.triggerMode === 'auto_schedule'
+                            ? 'Tự động đúng giờ'
+                            : item.triggerMode === 'manual_retry'
+                            ? 'Thử gửi lại thủ công'
+                            : 'Chạy kiểm tra'}
+                        </div>
+                      </div>
+                      <span
+                        className={`inline-flex items-center gap-1 text-[11px] font-bold shrink-0 ${
+                          item.status === 'success'
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : item.status === 'partial' || item.status === 'retrying'
+                            ? 'text-amber-600 dark:text-amber-400'
+                            : item.status === 'skipped'
+                            ? 'text-slate-500 dark:text-slate-400'
+                            : 'text-rose-600 dark:text-rose-400'
+                        }`}
+                      >
+                        {item.status === 'success' ? (
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                        ) : (
+                          <AlertTriangle className="w-3.5 h-3.5" />
+                        )}
+                        <span>{STATUS_LABELS[item.status] || item.status}</span>
+                      </span>
+                    </div>
+
+                    <div className="text-[11px] text-[#718096] dark:text-slate-400 tabular-nums space-y-0.5">
+                      {item.scheduledAtVN && <div>Lịch: {item.scheduledAtVN}</div>}
+                      <div>Chạy: {item.triggeredAt} · {item.recipient || defaultChatId || 'Mặc định'}</div>
+                    </div>
+
+                    {(item.summary || item.errorMessage) && (
+                      <p className="text-[11px] text-[#263445] dark:text-slate-300 bg-[#F4F7FB] dark:bg-slate-800/60 p-2 rounded-lg border border-[#DFE7F0]/70 dark:border-slate-700 leading-relaxed">
+                        {item.errorMessage ? `${item.summary} (${item.errorMessage})` : item.summary}
+                      </p>
+                    )}
+
+                    {canRetry && (
+                      <div className="flex justify-end">
+                        <button
+                          type="button"
+                          disabled={isRetryingThis}
+                          onClick={() => void handleRetryHistoryItem(item)}
+                          className="min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#EAF4FF] hover:bg-blue-100 dark:bg-blue-950/60 text-[#155A9C] dark:text-blue-300 border border-[#1976D2]/25 dark:border-blue-800 text-xs font-bold cursor-pointer disabled:opacity-50"
+                        >
+                          <RotateCcw className={`w-3.5 h-3.5 ${isRetryingThis ? 'animate-spin' : ''}`} />
+                          <span>{isRetryingThis ? 'Đang thử...' : 'Thử lại'}</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="hidden md:block overflow-x-auto">
               <table className="w-full text-left text-xs text-[#263445] dark:text-slate-200">
                 <thead className="bg-[#F4F7FB] dark:bg-slate-800/80 text-[10px] uppercase font-bold text-[#718096]">
                   <tr>
@@ -1270,6 +1343,7 @@ export const ScheduledAlertsPanel: React.FC<ScheduledAlertsPanelProps> = ({
                 </tbody>
               </table>
             </div>
+            </>
           )}
         </div>
       )}

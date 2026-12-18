@@ -210,13 +210,15 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs animate-in fade-in duration-150">
-      <div className="bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-[#DFE7F0] dark:border-slate-800 max-w-lg w-full p-5 space-y-4 relative text-[#263445] dark:text-slate-100 max-h-[92vh] overflow-y-auto custom-scrollbar">
+    <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4 bg-slate-950/60 backdrop-blur-xs animate-in fade-in duration-150">
+      <div className="bg-white dark:bg-slate-900 rounded-t-2xl sm:rounded-xl shadow-2xl border border-[#DFE7F0] dark:border-slate-800 max-w-lg w-full p-5 pb-safe sm:pb-5 space-y-4 relative text-[#263445] dark:text-slate-100 max-h-[92dvh] overflow-y-auto custom-scrollbar">
         
         {/* Close Button */}
         <button 
+          type="button"
+          aria-label="Đóng cửa sổ"
           onClick={onClose}
-          className="absolute top-3.5 right-3.5 p-1.5 text-[#718096] hover:text-[#263445] dark:hover:text-slate-200 rounded-lg hover:bg-[#F4F7FB] dark:hover:bg-slate-800 transition-colors"
+          className="absolute top-3 right-3 min-w-[40px] min-h-[40px] md:min-w-0 md:min-h-0 flex items-center justify-center p-1.5 text-[#718096] hover:text-[#263445] dark:hover:text-slate-200 rounded-lg hover:bg-[#F4F7FB] dark:hover:bg-slate-800 transition-colors"
           title="Đóng cửa sổ"
         >
           <X className="w-5 h-5" />

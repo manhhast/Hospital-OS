@@ -94,6 +94,8 @@ export interface TaskItem {
   level: string; // e.g. "Bộ phận Xét nghiệm", "Bộ phận CĐHA"
   recurrence: TaskRecurrence;
   recurrenceCount: number;
+  recurrenceInterval?: number;
+  advanceNoticeDays?: number;
   notes: string;
   attachments: TaskAttachment[];
   tags?: string[];

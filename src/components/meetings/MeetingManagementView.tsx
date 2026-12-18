@@ -1583,11 +1583,11 @@ export const MeetingManagementView: React.FC<MeetingManagementViewProps> = ({ on
       {/* Create / Edit Meeting Modal */}
       {showCreateModal && (
         <div
-          className="fixed inset-0 bg-slate-900/50 backdrop-blur-xs z-50 flex items-center justify-center p-4 overflow-y-auto"
+          className="fixed inset-0 bg-slate-900/50 backdrop-blur-xs z-50 flex items-end sm:items-center justify-center p-0 sm:p-4 overflow-y-auto"
           onClick={() => setShowCreateModal(false)}
         >
           <div
-            className="bg-white dark:bg-slate-900 rounded-xl max-w-2xl w-full max-h-[92vh] overflow-y-auto p-5 space-y-4 shadow-xl border border-[#DFE7F0] dark:border-slate-800"
+            className="bg-white dark:bg-slate-900 rounded-t-2xl sm:rounded-xl max-w-2xl w-full max-h-[92dvh] overflow-y-auto p-5 pb-safe sm:pb-5 space-y-4 shadow-xl border border-[#DFE7F0] dark:border-slate-800"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between pb-3 border-b border-[#DFE7F0] dark:border-slate-800">
@@ -1599,8 +1599,9 @@ export const MeetingManagementView: React.FC<MeetingManagementViewProps> = ({ on
               </div>
               <button
                 type="button"
+                aria-label="Đóng cửa sổ"
                 onClick={() => setShowCreateModal(false)}
-                className="p-1 rounded-lg text-[#718096] hover:text-[#263445] cursor-pointer"
+                className="min-w-[40px] min-h-[40px] md:min-w-0 md:min-h-0 flex items-center justify-center p-1 rounded-lg text-[#718096] hover:text-[#263445] cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -1781,16 +1782,17 @@ export const MeetingManagementView: React.FC<MeetingManagementViewProps> = ({ on
 
       {/* Minutes Modal */}
       {showMinutesModal && selectedMeeting && (
-        <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-xs z-50 flex items-center justify-center p-4 overflow-y-auto">
-          <div className="bg-white dark:bg-slate-900 rounded-xl max-w-2xl w-full max-h-[92vh] overflow-y-auto p-5 space-y-4 shadow-xl border border-[#DFE7F0] dark:border-slate-800">
+        <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-xs z-50 flex items-end sm:items-center justify-center p-0 sm:p-4 overflow-y-auto">
+          <div className="bg-white dark:bg-slate-900 rounded-t-2xl sm:rounded-xl max-w-2xl w-full max-h-[92dvh] overflow-y-auto p-5 pb-safe sm:pb-5 space-y-4 shadow-xl border border-[#DFE7F0] dark:border-slate-800">
             <div className="flex items-center justify-between gap-2">
               <h3 className="text-base font-bold text-[#263445] dark:text-white">
                 {isEditingMinutes ? '✏️ Chỉnh Sửa Biên Bản Cuộc Họp' : '📝 Lập Biên Bản Cuộc Họp & Giao Nhiệm Vụ'}
               </h3>
               <button
                 type="button"
+                aria-label="Đóng cửa sổ"
                 onClick={() => setShowMinutesModal(false)}
-                className="p-1 rounded-lg text-[#718096] hover:text-[#263445] cursor-pointer"
+                className="min-w-[40px] min-h-[40px] md:min-w-0 md:min-h-0 flex items-center justify-center p-1 rounded-lg text-[#718096] hover:text-[#263445] cursor-pointer shrink-0"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -1911,11 +1913,11 @@ export const MeetingManagementView: React.FC<MeetingManagementViewProps> = ({ on
       {/* Delete Meeting Confirmation Modal */}
       {confirmDeleteMeeting && (
         <div
-          className="fixed inset-0 bg-slate-900/50 backdrop-blur-xs z-50 flex items-center justify-center p-4"
+          className="fixed inset-0 bg-slate-900/50 backdrop-blur-xs z-50 flex items-end sm:items-center justify-center p-0 sm:p-4"
           onClick={() => setConfirmDeleteMeeting(null)}
         >
           <div
-            className="bg-white dark:bg-slate-900 rounded-xl max-w-md w-full p-5 space-y-4 shadow-xl border border-[#DFE7F0] dark:border-slate-800"
+            className="bg-white dark:bg-slate-900 rounded-t-2xl sm:rounded-xl max-w-md w-full max-h-[92dvh] overflow-y-auto p-5 pb-safe sm:pb-5 space-y-4 shadow-xl border border-[#DFE7F0] dark:border-slate-800"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-start gap-3">
@@ -1935,14 +1937,14 @@ export const MeetingManagementView: React.FC<MeetingManagementViewProps> = ({ on
               <button
                 type="button"
                 onClick={() => setConfirmDeleteMeeting(null)}
-                className="px-4 py-2 bg-[#F4F7FB] dark:bg-slate-800 text-[#263445] dark:text-slate-300 border border-[#DFE7F0] dark:border-slate-700 rounded-lg text-xs font-semibold cursor-pointer"
+                className="min-h-[42px] md:min-h-0 px-4 py-2 bg-[#F4F7FB] dark:bg-slate-800 text-[#263445] dark:text-slate-300 border border-[#DFE7F0] dark:border-slate-700 rounded-lg text-xs font-semibold cursor-pointer"
               >
                 Hủy
               </button>
               <button
                 type="button"
                 onClick={handleConfirmDeleteMeeting}
-                className="px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-xs font-semibold cursor-pointer"
+                className="min-h-[42px] md:min-h-0 px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-xs font-semibold cursor-pointer"
               >
                 Xác nhận xóa
               </button>
@@ -1954,11 +1956,11 @@ export const MeetingManagementView: React.FC<MeetingManagementViewProps> = ({ on
       {/* AI Detailed Meeting Minutes Modal */}
       {showAiReportModal && selectedMeeting && (
         <div
-          className="fixed inset-0 bg-slate-900/50 backdrop-blur-xs z-50 flex items-center justify-center p-4 overflow-y-auto"
+          className="fixed inset-0 bg-slate-900/50 backdrop-blur-xs z-50 flex items-end sm:items-center justify-center p-0 sm:p-4 overflow-y-auto"
           onClick={() => setShowAiReportModal(false)}
         >
           <div
-            className="bg-white dark:bg-slate-900 rounded-xl max-w-4xl w-full max-h-[92vh] flex flex-col shadow-xl border border-[#DFE7F0] dark:border-slate-800 overflow-hidden"
+            className="bg-white dark:bg-slate-900 rounded-t-2xl sm:rounded-xl max-w-4xl w-full max-h-[92dvh] flex flex-col shadow-xl border border-[#DFE7F0] dark:border-slate-800 overflow-hidden pb-safe sm:pb-0"
             onClick={(e) => e.stopPropagation()}
           >
             {/* Modal Header */}
@@ -1974,8 +1976,9 @@ export const MeetingManagementView: React.FC<MeetingManagementViewProps> = ({ on
               </div>
               <button
                 type="button"
+                aria-label="Đóng cửa sổ"
                 onClick={() => setShowAiReportModal(false)}
-                className="p-1.5 rounded-lg text-[#718096] hover:text-[#263445] dark:hover:text-white cursor-pointer"
+                className="min-w-[40px] min-h-[40px] md:min-w-0 md:min-h-0 flex items-center justify-center p-1.5 rounded-lg text-[#718096] hover:text-[#263445] dark:hover:text-white cursor-pointer shrink-0"
               >
                 <X className="w-4 h-4" />
               </button>

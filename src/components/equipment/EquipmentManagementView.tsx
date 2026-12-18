@@ -918,7 +918,7 @@ export const EquipmentManagementView: React.FC = () => {
           </div>
 
           {/* Bộ Lọc Theo Danh Mục & Trạng Thái */}
-          <div className="flex items-center gap-2 flex-wrap sm:flex-nowrap">
+          <div className="flex items-center gap-2 flex-wrap">
             <div className="flex items-center gap-1.5 text-xs text-[#718096] shrink-0 font-medium mr-0.5">
               <Filter className="w-3.5 h-3.5" />
               <span className="hidden sm:inline">Lọc theo:</span>
@@ -927,7 +927,7 @@ export const EquipmentManagementView: React.FC = () => {
             <select
               value={selectedCategory}
               onChange={e => setSelectedCategory(e.target.value)}
-              className="flex-1 sm:flex-none px-2.5 py-1.5 bg-[#F4F7FB] dark:bg-slate-800 border border-[#DFE7F0] dark:border-slate-700 text-[#263445] dark:text-slate-200 rounded-lg text-xs font-medium focus:ring-2 focus:ring-[#1976D2]/20 focus:border-[#1976D2] outline-none cursor-pointer"
+              className="flex-1 min-w-[140px] sm:flex-none min-h-[40px] md:min-h-0 px-2.5 py-1.5 bg-[#F4F7FB] dark:bg-slate-800 border border-[#DFE7F0] dark:border-slate-700 text-[#263445] dark:text-slate-200 rounded-lg text-xs font-medium focus:ring-2 focus:ring-[#1976D2]/20 focus:border-[#1976D2] outline-none cursor-pointer"
             >
               <option value="all">Tất cả bộ phận</option>
               <option value="Chẩn đoán hình ảnh">Chẩn đoán hình ảnh</option>
@@ -939,7 +939,7 @@ export const EquipmentManagementView: React.FC = () => {
             <select
               value={selectedStatus}
               onChange={e => setSelectedStatus(e.target.value)}
-              className="flex-1 sm:flex-none px-2.5 py-1.5 bg-[#F4F7FB] dark:bg-slate-800 border border-[#DFE7F0] dark:border-slate-700 text-[#263445] dark:text-slate-200 rounded-lg text-xs font-medium focus:ring-2 focus:ring-[#1976D2]/20 focus:border-[#1976D2] outline-none cursor-pointer"
+              className="flex-1 min-w-[140px] sm:flex-none min-h-[40px] md:min-h-0 px-2.5 py-1.5 bg-[#F4F7FB] dark:bg-slate-800 border border-[#DFE7F0] dark:border-slate-700 text-[#263445] dark:text-slate-200 rounded-lg text-xs font-medium focus:ring-2 focus:ring-[#1976D2]/20 focus:border-[#1976D2] outline-none cursor-pointer"
             >
               <option value="all">Tất cả trạng thái</option>
               <option value="Hoạt động tốt">Hoạt động tốt</option>
@@ -953,7 +953,7 @@ export const EquipmentManagementView: React.FC = () => {
                 type="button"
                 onClick={() => setScopeOnlyFilter(prev => !prev)}
                 title="Chỉ hiển thị thiết bị thuộc phạm vi bạn quản lý"
-                className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors flex items-center gap-1.5 border shrink-0 cursor-pointer ${
+                className={`min-h-[40px] md:min-h-0 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors flex items-center gap-1.5 border shrink-0 cursor-pointer ${
                   scopeOnlyFilter
                     ? 'bg-[#1976D2] text-white border-[#1976D2]'
                     : 'bg-[#F4F7FB] dark:bg-slate-800 text-[#263445] dark:text-slate-300 border-[#DFE7F0] dark:border-slate-700 hover:bg-[#EAF4FF]'
@@ -973,7 +973,7 @@ export const EquipmentManagementView: React.FC = () => {
                   setDeadlineFilter('all');
                   setScopeOnlyFilter(false);
                 }}
-                className="px-2.5 py-1.5 text-xs font-medium text-[#718096] hover:text-rose-600 dark:text-slate-400 dark:hover:text-rose-400 bg-[#F4F7FB] hover:bg-rose-50 dark:bg-slate-800 dark:hover:bg-rose-950/30 rounded-lg transition-colors shrink-0 border border-[#DFE7F0] dark:border-slate-700"
+                className="min-h-[40px] md:min-h-0 px-2.5 py-1.5 text-xs font-medium text-[#718096] hover:text-rose-600 dark:text-slate-400 dark:hover:text-rose-400 bg-[#F4F7FB] hover:bg-rose-50 dark:bg-slate-800 dark:hover:bg-rose-950/30 rounded-lg transition-colors shrink-0 border border-[#DFE7F0] dark:border-slate-700"
                 title="Xóa tất cả bộ lọc"
               >
                 Xóa lọc
@@ -986,8 +986,167 @@ export const EquipmentManagementView: React.FC = () => {
         {activeTab === 'list' && (
           <div>
             {viewMode === 'list' ? (
-              /* DẠNG LIST / TABLE BẢNG CHI TIẾT */
-              <div className="overflow-x-auto bg-white dark:bg-slate-900">
+              <>
+              {/* MOBILE CARDS (<768px) FOR LIST VIEW */}
+              <div className="md:hidden p-3 space-y-3 bg-[#F4F7FB]/50 dark:bg-slate-950/40">
+                {filteredList.length === 0 ? (
+                  <div className="py-10 text-center text-xs text-[#718096] dark:text-slate-500">
+                    Không tìm thấy thiết bị nào phù hợp với điều kiện tìm kiếm.
+                  </div>
+                ) : (
+                  filteredList.map(item => {
+                    const tracking = resolveEquipmentTrackingToggles(item);
+                    const isOverdueMaint = tracking.maintenance ? isDatePastVN(item.nextMaintenanceDate) : false;
+                    const radExpiryValue = item.radiationSurveyExpiry || item.radiationLicenseExpiry;
+                    const isOverdueRad = tracking.radiation && radExpiryValue ? isDatePastVN(radExpiryValue) : false;
+                    const isOverduePermit = tracking.permit && item.operatingPermitExpiry ? isDatePastVN(item.operatingPermitExpiry) : false;
+                    const isOverdueCalib = tracking.calibration && item.calibrationExpiry ? isDatePastVN(item.calibrationExpiry) : false;
+                    const oee = calculateEquipmentOEE(item);
+                    const roomDisplay = resolveRoomDisplay(item.room, roomsList);
+                    const activeManager = filterActiveStaffDisplayName(item.managerInCharge, inactiveStaff.names);
+                    const activeTech = filterActiveStaffDisplayName(item.assignedTechnician, inactiveStaff.names);
+
+                    return (
+                      <div
+                        key={`mobile-${item.id}`}
+                        className={`bg-white dark:bg-slate-900 rounded-xl border border-[#DFE7F0] dark:border-slate-700 p-3.5 space-y-2.5 shadow-2xs ${
+                          item.isLockedOut ? 'ring-2 ring-rose-500 bg-rose-50/20 dark:bg-rose-950/20' : ''
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5 flex-wrap mb-1">
+                              <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-mono uppercase border border-slate-300 dark:border-slate-700">
+                                {item.code}
+                              </span>
+                              {item.isLockedOut ? (
+                                <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-black bg-rose-600 text-white">
+                                  <Lock className="w-2.5 h-2.5" />
+                                  LOTO KHÓA
+                                </span>
+                              ) : (
+                                <span className={`px-1.5 py-0.5 rounded text-[10px] font-black ${
+                                  oee.oee >= 80 ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300' :
+                                  oee.oee >= 60 ? 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300' :
+                                  'bg-rose-100 text-rose-800 dark:bg-rose-950 dark:text-rose-300'
+                                }`}>
+                                  OEE {oee.oee}%
+                                </span>
+                              )}
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => setDetailEquipment(item)}
+                              className="text-left font-bold text-sm text-[#263445] dark:text-white hover:text-[#1976D2] dark:hover:text-sky-400 leading-snug flex items-start gap-1"
+                            >
+                              <span>{item.name}</span>
+                              <ArrowUpRight className="w-3.5 h-3.5 text-[#1976D2] shrink-0 mt-0.5" />
+                            </button>
+                            <div className="text-[11px] text-[#718096] dark:text-slate-400 mt-0.5">
+                              {item.model} · {item.manufacturer}
+                            </div>
+                          </div>
+                          <div className="shrink-0">{getStatusBadge(item.status)}</div>
+                        </div>
+
+                        <div className="bg-[#F4F7FB] dark:bg-slate-800/50 rounded-lg p-2.5 border border-[#DFE7F0] dark:border-slate-700 space-y-1.5 text-xs">
+                          <div className="flex items-start justify-between gap-2">
+                            <span className="text-[#718096] shrink-0">Phòng / Bộ phận:</span>
+                            <span className="font-semibold text-[#263445] dark:text-slate-100 text-right">
+                              {roomDisplay.code ? `[${roomDisplay.code}] ` : ''}{roomDisplay.name} · {item.category}
+                            </span>
+                          </div>
+                          <div className="flex items-start justify-between gap-2">
+                            <span className="text-[#718096] shrink-0">Quản lý / KTV:</span>
+                            <span className="font-semibold text-[#263445] dark:text-slate-200 text-right">
+                              {activeManager || 'Chưa chỉ định'}{activeTech ? ` · KTV: ${activeTech}` : ''}
+                            </span>
+                          </div>
+                          <div className="grid grid-cols-2 gap-x-2 gap-y-1 pt-1.5 border-t border-[#DFE7F0]/70 dark:border-slate-700 tabular-nums text-[11px]">
+                            <div>
+                              <span className="text-[#718096]">Bảo dưỡng: </span>
+                              <strong className={isOverdueMaint ? 'text-rose-600 dark:text-rose-400' : 'text-[#263445] dark:text-slate-200'}>
+                                {tracking.maintenance ? formatDateVN(item.nextMaintenanceDate) : 'K.áp dụng'}
+                              </strong>
+                            </div>
+                            <div>
+                              <span className="text-[#718096]">Kiểm định: </span>
+                              <strong className={isOverdueCalib ? 'text-rose-600 dark:text-rose-400' : 'text-[#263445] dark:text-slate-200'}>
+                                {tracking.calibration ? formatDateVN(item.calibrationExpiry, 'Hàng năm') : 'K.áp dụng'}
+                              </strong>
+                            </div>
+                            <div>
+                              <span className="text-[#718096]">Kiểm xạ: </span>
+                              <strong className={isOverdueRad ? 'text-rose-600 dark:text-rose-400' : 'text-[#263445] dark:text-slate-200'}>
+                                {tracking.radiation && radExpiryValue ? formatDateVN(radExpiryValue) : 'K.áp dụng'}
+                              </strong>
+                            </div>
+                            <div>
+                              <span className="text-[#718096]">Cấp phép: </span>
+                              <strong className={isOverduePermit ? 'text-rose-600 dark:text-rose-400' : 'text-[#263445] dark:text-slate-200'}>
+                                {tracking.permit ? formatDateVN(item.operatingPermitExpiry || (tracking.radiation ? item.radiationLicenseExpiry : undefined), 'Chuẩn BYT') : 'K.áp dụng'}
+                              </strong>
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                          <button
+                            type="button"
+                            onClick={() => setDetailEquipment(item)}
+                            className="flex-1 min-w-[120px] min-h-[40px] px-3 py-1.5 rounded-lg bg-[#1976D2] hover:bg-[#155A9C] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                          >
+                            <Eye className="w-3.5 h-3.5" />
+                            <span>Hồ sơ máy</span>
+                          </button>
+                          {canManageEquipmentTarget(actorAccess, 'maintenance', item, roomsList, departmentsList) && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSelectedItem(item);
+                                setShowMaintenanceModal(true);
+                              }}
+                              className="min-h-[40px] px-3 py-1.5 rounded-lg bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:bg-emerald-950/50 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 text-xs font-semibold inline-flex items-center gap-1"
+                            >
+                              <Wrench className="w-3.5 h-3.5" />
+                              <span>Bảo trì</span>
+                            </button>
+                          )}
+                          {canManageEquipmentTarget(actorAccess, 'report_issue', item, roomsList, departmentsList) && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSelectedItem(item);
+                                setShowRepairModal(true);
+                              }}
+                              className="min-h-[40px] px-3 py-1.5 rounded-lg bg-amber-50 text-amber-800 hover:bg-amber-100 dark:bg-amber-950/50 dark:text-amber-300 border border-amber-200 dark:border-amber-800 text-xs font-semibold inline-flex items-center gap-1"
+                            >
+                              <AlertTriangle className="w-3.5 h-3.5" />
+                              <span>Sự cố</span>
+                            </button>
+                          )}
+                          {canManageEquipmentTarget(actorAccess, 'delete', item, roomsList, departmentsList) && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setDeleteTarget(item);
+                                setShowDeleteConfirm(true);
+                              }}
+                              className="min-w-[40px] min-h-[40px] rounded-lg bg-rose-50 text-rose-600 hover:bg-rose-100 dark:bg-rose-950/50 dark:text-rose-300 border border-rose-200 dark:border-rose-900 inline-flex items-center justify-center"
+                              aria-label="Xóa Thiết Bị"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+
+              {/* DẠNG LIST / TABLE BẢNG CHI TIẾT (Desktop >=768px) */}
+              <div className="hidden md:block overflow-x-auto bg-white dark:bg-slate-900">
                 <table className="w-full text-left text-xs text-[#263445] dark:text-slate-300 border-collapse">
                   <thead className="bg-[#F4F7FB] dark:bg-slate-800 text-[#263445] dark:text-slate-100 font-bold uppercase tracking-wider text-[11px] border-b border-[#DFE7F0] dark:border-slate-700">
                     <tr>
@@ -1068,7 +1227,7 @@ export const EquipmentManagementView: React.FC = () => {
                                     title="Nhấn để xem toàn bộ hồ sơ lý lịch máy, người quản lý, hạn kiểm định và nhật ký"
                                   >
                                     <span>{item.name}</span>
-                                    <ArrowUpRight className="w-3.5 h-3.5 text-[#1976D2] opacity-0 group-hover:opacity-100 transition-opacity shrink-0 mt-0.5" />
+                                    <ArrowUpRight className="w-3.5 h-3.5 text-[#1976D2] opacity-60 md:opacity-0 md:group-hover:opacity-100 transition-opacity shrink-0 mt-0.5" />
                                   </button>
                                   <div className="text-[11px] text-[#718096] dark:text-slate-500 mt-0.5">
                                     S/N: {item.serialNumber} • Ngày nhập: {formatDateVN(item.purchaseDate || item.installationDate)}
@@ -1377,6 +1536,7 @@ export const EquipmentManagementView: React.FC = () => {
                   </tbody>
                 </table>
               </div>
+              </>
             ) : (
               /* DẠNG GRID THẺ */
               <div className="p-4 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
@@ -2573,8 +2733,8 @@ export const EquipmentManagementView: React.FC = () => {
 
       {/* MODAL CÀI ĐẶT THỜI HẠN MẶC ĐỊNH TRƯỚC KHI NHẬP THIẾT BỊ */}
       {showDurationSettingsModal && (
-        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs z-[60] flex items-center justify-center p-4">
-          <div className="bg-white dark:bg-slate-900 rounded-xl max-w-md w-full p-5 space-y-4 shadow-2xl border border-[#DFE7F0] dark:border-slate-800 animate-in fade-in zoom-in-95">
+        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs z-[60] flex items-end sm:items-center justify-center p-0 sm:p-4">
+          <div className="bg-white dark:bg-slate-900 rounded-t-2xl sm:rounded-xl max-w-md w-full max-h-[92dvh] overflow-y-auto p-5 pb-safe sm:pb-5 space-y-4 shadow-2xl border border-[#DFE7F0] dark:border-slate-800 animate-in fade-in zoom-in-95">
             <div className="flex items-center justify-between border-b border-[#DFE7F0] dark:border-slate-800 pb-3">
               <div className="flex items-center gap-2.5">
                 <div className="p-2 rounded-lg bg-[#EAF4FF] dark:bg-sky-950 text-[#1976D2] dark:text-sky-400">
@@ -2587,8 +2747,9 @@ export const EquipmentManagementView: React.FC = () => {
               </div>
               <button
                 type="button"
+                aria-label="Đóng cửa sổ"
                 onClick={() => setShowDurationSettingsModal(false)}
-                className="p-1.5 text-[#718096] hover:text-[#263445] dark:hover:text-slate-200 rounded-lg cursor-pointer"
+                className="min-w-[40px] min-h-[40px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-1.5 text-[#718096] hover:text-[#263445] dark:hover:text-slate-200 rounded-lg cursor-pointer"
               >
                 <X className="w-5 h-5" />
               </button>
@@ -2681,13 +2842,13 @@ export const EquipmentManagementView: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => setShowDurationSettingsModal(false)}
-                  className="px-4 py-2 bg-[#F4F7FB] dark:bg-slate-800 text-[#263445] dark:text-slate-300 border border-[#DFE7F0] dark:border-slate-700 rounded-lg font-semibold hover:bg-[#EAF4FF] dark:hover:bg-slate-700 transition-colors cursor-pointer"
+                  className="min-h-[42px] md:min-h-0 px-4 py-2 bg-[#F4F7FB] dark:bg-slate-800 text-[#263445] dark:text-slate-300 border border-[#DFE7F0] dark:border-slate-700 rounded-lg font-semibold hover:bg-[#EAF4FF] dark:hover:bg-slate-700 transition-colors cursor-pointer"
                 >
                   Đóng
                 </button>
                 <button
                   type="submit"
-                  className="px-5 py-2 bg-[#1976D2] hover:bg-[#155A9C] text-white rounded-lg font-semibold transition-colors shadow-xs cursor-pointer"
+                  className="min-h-[42px] md:min-h-0 px-5 py-2 bg-[#1976D2] hover:bg-[#155A9C] text-white rounded-lg font-semibold transition-colors shadow-xs cursor-pointer"
                 >
                   Lưu Cài Đặt Mặc Định
                 </button>
@@ -2699,9 +2860,19 @@ export const EquipmentManagementView: React.FC = () => {
 
       {/* Repair Report Modal */}
       {showRepairModal && selectedItem && (
-        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs z-50 flex items-center justify-center p-4">
-          <div className="bg-white dark:bg-slate-900 rounded-xl max-w-md w-full p-5 space-y-4 shadow-xl border border-[#DFE7F0] dark:border-slate-800">
-            <h3 className="text-base font-bold text-[#263445] dark:text-white">🚨 Ghi Nhận Báo Sự Cố Thiết Bị</h3>
+        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs z-50 flex items-end sm:items-center justify-center p-0 sm:p-4">
+          <div className="bg-white dark:bg-slate-900 rounded-t-2xl sm:rounded-xl max-w-md w-full max-h-[92dvh] overflow-y-auto p-5 pb-safe sm:pb-5 space-y-4 shadow-xl border border-[#DFE7F0] dark:border-slate-800">
+            <div className="flex items-start justify-between gap-2">
+              <h3 className="text-base font-bold text-[#263445] dark:text-white">🚨 Ghi Nhận Báo Sự Cố Thiết Bị</h3>
+              <button
+                type="button"
+                aria-label="Đóng cửa sổ"
+                onClick={() => setShowRepairModal(false)}
+                className="min-w-[40px] min-h-[40px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-1 text-[#718096] hover:text-[#263445] dark:hover:text-slate-200 rounded-lg cursor-pointer shrink-0"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
             <p className="text-xs text-[#718096] dark:text-slate-400">Thiết bị: <strong className="text-[#263445] dark:text-slate-200">{selectedItem.name}</strong> ({selectedItem.code})</p>
             
             <form onSubmit={handleAddRepairLog} className="space-y-3.5 text-xs">
@@ -2732,13 +2903,13 @@ export const EquipmentManagementView: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => setShowRepairModal(false)}
-                  className="px-4 py-2 bg-[#F4F7FB] dark:bg-slate-800 text-[#263445] dark:text-slate-300 border border-[#DFE7F0] dark:border-slate-700 rounded-lg font-semibold hover:bg-[#EAF4FF] dark:hover:bg-slate-700 transition-colors cursor-pointer"
+                  className="min-h-[42px] md:min-h-0 px-4 py-2 bg-[#F4F7FB] dark:bg-slate-800 text-[#263445] dark:text-slate-300 border border-[#DFE7F0] dark:border-slate-700 rounded-lg font-semibold hover:bg-[#EAF4FF] dark:hover:bg-slate-700 transition-colors cursor-pointer"
                 >
                   Hủy
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-2 bg-rose-600 text-white rounded-lg font-semibold hover:bg-rose-700 transition-colors shadow-xs cursor-pointer"
+                  className="min-h-[42px] md:min-h-0 px-4 py-2 bg-rose-600 text-white rounded-lg font-semibold hover:bg-rose-700 transition-colors shadow-xs cursor-pointer"
                 >
                   Gửi Báo Cáo Sự Cố
                 </button>
@@ -2750,9 +2921,19 @@ export const EquipmentManagementView: React.FC = () => {
 
       {/* Maintenance Log Modal */}
       {showMaintenanceModal && selectedItem && (
-        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs z-50 flex items-center justify-center p-4">
-          <div className="bg-white dark:bg-slate-900 rounded-xl max-w-md w-full p-5 space-y-4 shadow-xl border border-[#DFE7F0] dark:border-slate-800">
-            <h3 className="text-base font-bold text-[#263445] dark:text-white">🔧 Cập Nhật Lịch Bảo Trì / Kiểm Định</h3>
+        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs z-50 flex items-end sm:items-center justify-center p-0 sm:p-4">
+          <div className="bg-white dark:bg-slate-900 rounded-t-2xl sm:rounded-xl max-w-md w-full max-h-[92dvh] overflow-y-auto p-5 pb-safe sm:pb-5 space-y-4 shadow-xl border border-[#DFE7F0] dark:border-slate-800">
+            <div className="flex items-start justify-between gap-2">
+              <h3 className="text-base font-bold text-[#263445] dark:text-white">🔧 Cập Nhật Lịch Bảo Trì / Kiểm Định</h3>
+              <button
+                type="button"
+                aria-label="Đóng cửa sổ"
+                onClick={() => setShowMaintenanceModal(false)}
+                className="min-w-[40px] min-h-[40px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-1 text-[#718096] hover:text-[#263445] dark:hover:text-slate-200 rounded-lg cursor-pointer shrink-0"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
             <p className="text-xs text-[#718096] dark:text-slate-400">Thiết bị: <strong className="text-[#263445] dark:text-slate-200">{selectedItem.name}</strong></p>
 
             <form onSubmit={handleAddMaintenanceLog} className="space-y-3.5 text-xs">
@@ -2784,13 +2965,13 @@ export const EquipmentManagementView: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => setShowMaintenanceModal(false)}
-                  className="px-4 py-2 bg-[#F4F7FB] dark:bg-slate-800 text-[#263445] dark:text-slate-300 border border-[#DFE7F0] dark:border-slate-700 rounded-lg font-semibold hover:bg-[#EAF4FF] dark:hover:bg-slate-700 transition-colors cursor-pointer"
+                  className="min-h-[42px] md:min-h-0 px-4 py-2 bg-[#F4F7FB] dark:bg-slate-800 text-[#263445] dark:text-slate-300 border border-[#DFE7F0] dark:border-slate-700 rounded-lg font-semibold hover:bg-[#EAF4FF] dark:hover:bg-slate-700 transition-colors cursor-pointer"
                 >
                   Hủy
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-2 bg-[#1976D2] text-white rounded-lg font-semibold hover:bg-[#155A9C] transition-colors shadow-xs cursor-pointer"
+                  className="min-h-[42px] md:min-h-0 px-4 py-2 bg-[#1976D2] text-white rounded-lg font-semibold hover:bg-[#155A9C] transition-colors shadow-xs cursor-pointer"
                 >
                   Lưu Nhật Ký Bảo Trì
                 </button>
@@ -2802,8 +2983,8 @@ export const EquipmentManagementView: React.FC = () => {
 
       {/* MODAL XÁC NHẬN XÓA THIẾT BỊ KHỎI DANH SÁCH */}
       {showDeleteConfirm && deleteTarget && (
-        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs z-50 flex items-center justify-center p-4">
-          <div className="bg-white dark:bg-slate-900 rounded-xl max-w-md w-full p-5 space-y-4 shadow-2xl border border-[#DFE7F0] dark:border-slate-800 animate-in fade-in zoom-in-95">
+        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs z-50 flex items-end sm:items-center justify-center p-0 sm:p-4">
+          <div className="bg-white dark:bg-slate-900 rounded-t-2xl sm:rounded-xl max-w-md w-full max-h-[92dvh] overflow-y-auto p-5 pb-safe sm:pb-5 space-y-4 shadow-2xl border border-[#DFE7F0] dark:border-slate-800 animate-in fade-in zoom-in-95">
             <div className="flex items-center gap-3">
               <div className="p-2.5 bg-rose-100 dark:bg-rose-950/70 text-rose-600 dark:text-rose-400 rounded-xl shrink-0">
                 <Trash2 className="w-5 h-5" />
@@ -2844,14 +3025,14 @@ export const EquipmentManagementView: React.FC = () => {
                   setShowDeleteConfirm(false);
                   setDeleteTarget(null);
                 }}
-                className="px-4 py-2 bg-[#F4F7FB] dark:bg-slate-800 hover:bg-[#EAF4FF] dark:hover:bg-slate-700 text-[#263445] dark:text-slate-300 border border-[#DFE7F0] dark:border-slate-700 rounded-lg font-semibold text-xs transition-colors cursor-pointer"
+                className="min-h-[42px] md:min-h-0 px-4 py-2 bg-[#F4F7FB] dark:bg-slate-800 hover:bg-[#EAF4FF] dark:hover:bg-slate-700 text-[#263445] dark:text-slate-300 border border-[#DFE7F0] dark:border-slate-700 rounded-lg font-semibold text-xs transition-colors cursor-pointer"
               >
                 Hủy Bỏ
               </button>
               <button
                 type="button"
                 onClick={() => handleDeleteEquipment(deleteTarget.id)}
-                className="px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-lg font-bold text-xs transition-colors shadow-xs inline-flex items-center gap-1.5 cursor-pointer"
+                className="min-h-[42px] md:min-h-0 px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-lg font-bold text-xs transition-colors shadow-xs inline-flex items-center gap-1.5 cursor-pointer"
               >
                 <Trash2 className="w-3.5 h-3.5" />
                 <span>Xác Nhận Xóa Vĩnh Viễn</span>
@@ -2863,7 +3044,7 @@ export const EquipmentManagementView: React.FC = () => {
 
       {/* TOAST THÔNG BÁO HOÀN THÀNH THAO TÁC */}
       {toastMessage && (
-        <div className="fixed bottom-6 right-6 z-50 bg-slate-900 dark:bg-emerald-950 text-white dark:text-emerald-100 px-4 py-3 rounded-2xl shadow-xl border border-slate-700 dark:border-emerald-800 flex items-center gap-2 text-xs font-semibold animate-in fade-in slide-in-from-bottom-3">
+        <div className="fixed bottom-[calc(5rem+env(safe-area-inset-bottom))] md:bottom-6 left-4 right-4 sm:left-auto sm:right-6 z-50 bg-slate-900 dark:bg-emerald-950 text-white dark:text-emerald-100 px-4 py-3 rounded-2xl shadow-xl border border-slate-700 dark:border-emerald-800 flex items-center gap-2 text-xs font-semibold animate-in fade-in slide-in-from-bottom-3">
           <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
           <span>{toastMessage}</span>
         </div>

@@ -49,8 +49,10 @@ export const ToastContainer: React.FC<ToastContainerProps> = ({ toasts, onDismis
             </div>
 
             <button
+              type="button"
               onClick={() => onDismiss(toast.id)}
-              className="shrink-0 text-[#718096] hover:text-[#263445] dark:hover:text-slate-200 p-1 rounded-md"
+              aria-label="Đóng thông báo"
+              className="shrink-0 text-[#718096] hover:text-[#263445] dark:hover:text-slate-200 min-w-[36px] min-h-[36px] -mr-1.5 -mt-1.5 flex items-center justify-center rounded-lg cursor-pointer"
             >
               <X className="w-4 h-4" />
             </button>

@@ -146,15 +146,22 @@ export const Sidebar: React.FC<SidebarProps> = ({
     return () => unsubscribe();
   }, []);
 
+  const drawerTouchStartXRef = useRef<number | null>(null);
+
   useEffect(() => {
     if (!mobileOpen || !onCloseMobile) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         onCloseMobile();
       }
     };
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener('keydown', onKeyDown);
+    };
   }, [mobileOpen, onCloseMobile]);
 
   const actorAccess = resolveEffectiveUserAccess(
@@ -443,9 +450,28 @@ export const Sidebar: React.FC<SidebarProps> = ({
     return (
       <aside
         aria-label={isMobileDrawer ? 'Menu điều hướng trên di động' : 'Thanh điều hướng HIS'}
+        onTouchStart={
+          isMobileDrawer
+            ? (e) => {
+                drawerTouchStartXRef.current = e.touches[0]?.clientX ?? null;
+              }
+            : undefined
+        }
+        onTouchEnd={
+          isMobileDrawer
+            ? (e) => {
+                const startX = drawerTouchStartXRef.current;
+                drawerTouchStartXRef.current = null;
+                const endX = e.changedTouches[0]?.clientX;
+                if (startX !== null && typeof endX === 'number' && startX - endX > 64) {
+                  onCloseMobile?.();
+                }
+              }
+            : undefined
+        }
         className={
           isMobileDrawer
-            ? 'print:hidden md:hidden fixed inset-y-0 left-0 z-[75] w-[min(86vw,300px)] flex flex-col h-dvh bg-[#0F355B] dark:bg-[#0D1628] text-slate-100 dark:text-slate-200 border-r border-[#0B2A4A] dark:border-slate-800 shadow-2xl pt-safe pb-safe pl-safe select-none animate-in slide-in-from-left duration-200'
+            ? 'print:hidden md:hidden fixed inset-y-0 left-0 z-[75] w-[min(86vw,300px)] flex flex-col h-dvh bg-[#0F355B] dark:bg-[#0D1628] text-slate-100 dark:text-slate-200 border-r border-[#0B2A4A] dark:border-slate-800 shadow-2xl pt-safe pb-safe pl-safe select-none animate-in slide-in-from-left duration-200 overscroll-contain'
             : `print:hidden hidden md:flex relative flex-col h-dvh bg-[#0F355B] dark:bg-[#0D1628] text-slate-100 dark:text-slate-200 border-r border-[#0B2A4A] dark:border-slate-800 transition-all duration-200 z-40 select-none shrink-0 shadow-xs ${
                 effectiveCollapsed ? 'w-[68px]' : 'w-64'
               }`
@@ -963,7 +989,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                         <button
                           type="button"
                           onClick={() => handleSelectNav(item.id)}
-                          className={`flex-1 min-w-0 flex items-center justify-between px-2.5 min-h-[40px] md:min-h-0 py-2 rounded-lg text-xs transition-colors cursor-pointer whitespace-nowrap relative ${
+                          className={`flex-1 min-w-0 flex items-center justify-between px-2.5 min-h-[44px] md:min-h-0 py-2 rounded-lg text-xs transition-colors cursor-pointer whitespace-nowrap relative ${
                             isActive
                               ? 'bg-white text-[#155A9C] dark:bg-[#1976D2] dark:text-white font-bold shadow-xs border border-white/90 dark:border-sky-400/40'
                               : 'text-sky-50/90 dark:text-slate-200 font-medium hover:bg-white/12 dark:hover:bg-slate-800/80 hover:text-white border border-transparent'
@@ -1083,7 +1109,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                         <button
                           type="button"
                           onClick={() => handleSelectNav(item.id)}
-                          className={`flex-1 min-w-0 flex items-center gap-2.5 px-2.5 min-h-[38px] md:min-h-0 py-1.5 rounded-lg text-xs transition-colors cursor-pointer whitespace-nowrap ${
+                          className={`flex-1 min-w-0 flex items-center gap-2.5 px-2.5 min-h-[44px] md:min-h-0 py-1.5 rounded-lg text-xs transition-colors cursor-pointer whitespace-nowrap ${
                             isActive
                               ? 'bg-white text-[#155A9C] dark:bg-[#1976D2] dark:text-white font-bold shadow-xs border border-white/90 dark:border-sky-400/40'
                               : 'text-sky-50/90 dark:text-slate-200 font-medium hover:bg-white/12 dark:hover:bg-slate-800/80 hover:text-white border border-transparent'

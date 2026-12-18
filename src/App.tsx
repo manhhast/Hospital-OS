@@ -13,6 +13,7 @@ import { ToastContainer } from './components/common/ToastContainer';
 import { ConfirmModal } from './components/common/ConfirmModal';
 import { GlobalSearchModal } from './components/common/GlobalSearchModal';
 import { MobileBottomNav } from './components/pwa/MobileBottomNav';
+import { PWAInstallBanner } from './components/pwa/PWAInstallBanner';
 import { PWAInstallDialog } from './components/pwa/PWAInstallDialog';
 import { DashboardView } from './components/dashboard/DashboardView';
 import { ATTENDANCE_MODULE_IDS, CONFIG_MODULE_IDS, type ConfigModuleId } from './utils/moduleIds';
@@ -1130,10 +1131,10 @@ export default function App() {
         />
 
         {(!isBrowserOnline || (pgState.configured && pgState.status === 'error' && !isCloudBannerDismissed)) && (
-          <div className="px-4 md:px-5 py-1.5 border-b text-xs flex flex-wrap items-center justify-between gap-2 bg-rose-50 dark:bg-rose-950/35 border-rose-200 dark:border-rose-900/60 text-rose-800 dark:text-rose-200">
-            <div className="flex items-center gap-2 min-w-0 flex-1">
-              {!isBrowserOnline ? <WifiOff className="w-4 h-4 shrink-0" /> : <CloudOff className="w-4 h-4 shrink-0" />}
-              <span className="truncate">
+          <div className="px-3 sm:px-4 md:px-5 py-2 border-b text-xs flex flex-wrap items-center justify-between gap-2 bg-rose-50 dark:bg-rose-950/35 border-rose-200 dark:border-rose-900/60 text-rose-800 dark:text-rose-200 print:hidden">
+            <div className="flex items-start sm:items-center gap-2 min-w-0 flex-1">
+              {!isBrowserOnline ? <WifiOff className="w-4 h-4 shrink-0 mt-0.5 sm:mt-0" /> : <CloudOff className="w-4 h-4 shrink-0 mt-0.5 sm:mt-0" />}
+              <span className="line-clamp-2 sm:truncate leading-relaxed">
                 {!isBrowserOnline ? (
                   <>
                     <strong>Mất kết nối mạng:</strong> Các thay đổi đang được lưu tạm cục bộ
@@ -1173,6 +1174,12 @@ export default function App() {
         )}
 
         <main className="flex-1 md:overflow-y-auto p-3 sm:p-3.5 md:p-4 pb-[calc(5.25rem+env(safe-area-inset-bottom))] md:pb-4 custom-scrollbar print:overflow-visible print:p-0">
+          {activeModule === 'dashboard' && (
+            <PWAInstallBanner
+              onOpenInstallDialog={() => setIsPWAInstallOpen(true)}
+              onShowToast={showToast}
+            />
+          )}
           <ErrorBoundary fallbackTitle="Không thể hiển thị phân hệ này">
           <Suspense
             fallback={

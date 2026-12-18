@@ -214,6 +214,15 @@
   -webkit-overflow-scrolling: touch;
 }
 
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
 /* Prevent iOS Safari automatic zoom when focusing form fields on mobile */
 @media (max-width: 767px) {
   input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),

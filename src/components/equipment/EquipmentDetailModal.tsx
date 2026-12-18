@@ -670,10 +670,10 @@ export const EquipmentDetailModal: React.FC<EquipmentDetailModalProps> = ({
   const isPermitOverdue = tracking.permit && equipment.operatingPermitExpiry ? isDatePastVN(equipment.operatingPermitExpiry) : false;
 
   return (
-    <div id="equipment-detail-modal-backdrop" className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-3 sm:p-5 overflow-y-auto">
+    <div id="equipment-detail-modal-backdrop" className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex items-end sm:items-center justify-center p-0 sm:p-5 overflow-y-auto">
       <div 
         id="equipment-detail-modal-container" 
-        className="bg-white dark:bg-slate-900 rounded-xl w-full max-w-4xl shadow-2xl border border-[#DFE7F0] dark:border-slate-800 flex flex-col max-h-[92vh] overflow-hidden animate-in fade-in zoom-in-95 duration-150"
+        className="bg-white dark:bg-slate-900 rounded-t-2xl sm:rounded-xl w-full max-w-4xl shadow-2xl border border-[#DFE7F0] dark:border-slate-800 flex flex-col max-h-[92dvh] overflow-hidden pb-safe sm:pb-0 animate-in fade-in zoom-in-95 duration-150"
       >
         {/* Header Bar */}
         <div className="p-4 sm:px-6 border-b border-[#DFE7F0] dark:border-slate-800 bg-[#F4F7FB] dark:bg-slate-900 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shrink-0">
@@ -751,8 +751,9 @@ export const EquipmentDetailModal: React.FC<EquipmentDetailModalProps> = ({
             {canDeleteEq && (
               <button
                 type="button"
+                aria-label="Xóa thiết bị này khỏi danh sách"
                 onClick={() => setShowDeleteModal(true)}
-                className="p-2 text-rose-600 dark:text-rose-400 bg-white dark:bg-slate-800 hover:bg-rose-50 dark:hover:bg-rose-950/50 rounded-lg border border-rose-200 dark:border-rose-900/60 transition-all shadow-xs"
+                className="min-w-[40px] min-h-[40px] md:min-w-0 md:min-h-0 flex items-center justify-center p-2 text-rose-600 dark:text-rose-400 bg-white dark:bg-slate-800 hover:bg-rose-50 dark:hover:bg-rose-950/50 rounded-lg border border-rose-200 dark:border-rose-900/60 transition-all shadow-xs"
                 title="Xóa thiết bị này khỏi danh sách"
               >
                 <Trash2 className="w-4 h-4" />
@@ -761,8 +762,9 @@ export const EquipmentDetailModal: React.FC<EquipmentDetailModalProps> = ({
 
             <button
               type="button"
+              aria-label="In phiếu lý lịch máy"
               onClick={() => window.print()}
-              className="p-2 bg-white dark:bg-slate-800 text-[#263445] hover:text-[#1976D2] dark:text-slate-300 hover:bg-[#EAF4FF] dark:hover:bg-slate-700 rounded-lg border border-[#DFE7F0] dark:border-slate-700 transition-all shadow-xs"
+              className="min-w-[40px] min-h-[40px] md:min-w-0 md:min-h-0 flex items-center justify-center p-2 bg-white dark:bg-slate-800 text-[#263445] hover:text-[#1976D2] dark:text-slate-300 hover:bg-[#EAF4FF] dark:hover:bg-slate-700 rounded-lg border border-[#DFE7F0] dark:border-slate-700 transition-all shadow-xs"
               title="In phiếu lý lịch máy"
             >
               <Printer className="w-4 h-4" />
@@ -770,8 +772,9 @@ export const EquipmentDetailModal: React.FC<EquipmentDetailModalProps> = ({
 
             <button
               type="button"
+              aria-label="Đóng cửa sổ"
               onClick={onClose}
-              className="p-2 bg-white dark:bg-slate-800 text-[#718096] hover:text-rose-600 dark:text-slate-400 hover:bg-rose-50 dark:hover:bg-slate-700 rounded-lg border border-[#DFE7F0] dark:border-slate-700 transition-all shadow-xs"
+              className="min-w-[40px] min-h-[40px] md:min-w-0 md:min-h-0 flex items-center justify-center p-2 bg-white dark:bg-slate-800 text-[#718096] hover:text-rose-600 dark:text-slate-400 hover:bg-rose-50 dark:hover:bg-slate-700 rounded-lg border border-[#DFE7F0] dark:border-slate-700 transition-all shadow-xs"
               title="Đóng cửa sổ"
             >
               <X className="w-5 h-5" />

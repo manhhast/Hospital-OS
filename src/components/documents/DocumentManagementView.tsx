@@ -806,8 +806,8 @@ export const DocumentManagementView: React.FC<DocumentManagementViewProps> = ({
 
       {/* UPLOAD MODAL (GATED BY GOOGLE SIGN-IN) */}
       {showUploadModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs animate-in fade-in duration-150">
-          <div className="bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-[#DFE7F0] dark:border-slate-800 max-w-lg w-full p-5 space-y-4 max-h-[92vh] overflow-y-auto">
+        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4 bg-slate-900/60 backdrop-blur-xs animate-in fade-in duration-150">
+          <div className="bg-white dark:bg-slate-900 rounded-t-2xl sm:rounded-xl shadow-2xl border border-[#DFE7F0] dark:border-slate-800 max-w-lg w-full p-5 pb-safe sm:pb-5 space-y-4 max-h-[92dvh] overflow-y-auto">
             <div className="flex items-center justify-between border-b border-[#DFE7F0] dark:border-slate-800 pb-3">
               <div className="flex items-center gap-2">
                 <div className="w-8 h-8 rounded-lg bg-[#EAF4FF] dark:bg-blue-900/50 text-[#1976D2] dark:text-blue-400 flex items-center justify-center font-bold">
@@ -820,8 +820,9 @@ export const DocumentManagementView: React.FC<DocumentManagementViewProps> = ({
               </div>
               <button
                 type="button"
+                aria-label="Đóng cửa sổ"
                 onClick={handleCloseModal}
-                className="text-[#718096] hover:text-[#263445] dark:hover:text-slate-200 p-1.5 rounded-lg hover:bg-[#F4F7FB] dark:hover:bg-slate-800 transition-colors"
+                className="min-w-[40px] min-h-[40px] md:min-w-0 md:min-h-0 flex items-center justify-center text-[#718096] hover:text-[#263445] dark:hover:text-slate-200 p-1.5 rounded-lg hover:bg-[#F4F7FB] dark:hover:bg-slate-800 transition-colors"
               >
                 <X className="w-5 h-5" />
               </button>
@@ -1132,8 +1133,8 @@ export const DocumentManagementView: React.FC<DocumentManagementViewProps> = ({
 
       {/* GOOGLE AUTH GATE MODAL WHEN DELETING WITHOUT GOOGLE LOGIN */}
       {pendingDeleteDoc && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs animate-in fade-in duration-150">
-          <div className="bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-[#DFE7F0] dark:border-slate-800 max-w-md w-full p-5 space-y-4">
+        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4 bg-slate-900/60 backdrop-blur-xs animate-in fade-in duration-150">
+          <div className="bg-white dark:bg-slate-900 rounded-t-2xl sm:rounded-xl shadow-2xl border border-[#DFE7F0] dark:border-slate-800 max-w-md w-full max-h-[92dvh] overflow-y-auto p-5 pb-safe sm:pb-5 space-y-4">
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-center gap-2.5">
                 <div className="w-10 h-10 rounded-lg bg-amber-100 dark:bg-amber-950/60 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0">
@@ -1150,8 +1151,9 @@ export const DocumentManagementView: React.FC<DocumentManagementViewProps> = ({
               </div>
               <button
                 type="button"
+                aria-label="Đóng cửa sổ"
                 onClick={() => setPendingDeleteDoc(null)}
-                className="text-[#718096] hover:text-[#263445] dark:hover:text-slate-200 p-1"
+                className="min-w-[40px] min-h-[40px] md:min-w-0 md:min-h-0 flex items-center justify-center text-[#718096] hover:text-[#263445] dark:hover:text-slate-200 p-1 rounded-lg"
               >
                 <X className="w-5 h-5" />
               </button>
@@ -1165,7 +1167,7 @@ export const DocumentManagementView: React.FC<DocumentManagementViewProps> = ({
               <button
                 type="button"
                 onClick={() => setPendingDeleteDoc(null)}
-                className="px-4 py-2 text-xs font-semibold text-[#263445] dark:text-slate-300 hover:bg-[#F4F7FB] border border-[#DFE7F0] dark:border-slate-700 dark:hover:bg-slate-800 rounded-lg"
+                className="min-h-[42px] md:min-h-0 px-4 py-2 text-xs font-semibold text-[#263445] dark:text-slate-300 hover:bg-[#F4F7FB] border border-[#DFE7F0] dark:border-slate-700 dark:hover:bg-slate-800 rounded-lg"
               >
                 Hủy
               </button>
@@ -1207,11 +1209,11 @@ export const DocumentManagementView: React.FC<DocumentManagementViewProps> = ({
 
       {/* VERSION HISTORY MODAL */}
       {versionDoc && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50 backdrop-blur-xs animate-in fade-in duration-150">
-          <div className="bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-[#DFE7F0] dark:border-slate-800 max-w-lg w-full p-5 space-y-4">
+        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4 bg-slate-900/50 backdrop-blur-xs animate-in fade-in duration-150">
+          <div className="bg-white dark:bg-slate-900 rounded-t-2xl sm:rounded-xl shadow-2xl border border-[#DFE7F0] dark:border-slate-800 max-w-lg w-full max-h-[92dvh] overflow-y-auto p-5 pb-safe sm:pb-5 space-y-4">
             <div className="flex items-center justify-between border-b border-[#DFE7F0] dark:border-slate-800 pb-3">
-              <h3 className="text-base font-bold text-[#263445] dark:text-slate-100">Lịch sử phiên bản {versionDoc.title}</h3>
-              <button onClick={() => setVersionDoc(null)} className="text-[#718096] hover:text-[#263445] p-1">
+              <h3 className="text-base font-bold text-[#263445] dark:text-slate-100 truncate pr-2">Lịch sử phiên bản {versionDoc.title}</h3>
+              <button type="button" aria-label="Đóng cửa sổ" onClick={() => setVersionDoc(null)} className="min-w-[40px] min-h-[40px] md:min-w-0 md:min-h-0 flex items-center justify-center text-[#718096] hover:text-[#263445] p-1 rounded-lg shrink-0">
                 <X className="w-5 h-5" />
               </button>
             </div>
@@ -1230,7 +1232,7 @@ export const DocumentManagementView: React.FC<DocumentManagementViewProps> = ({
 
             <button
               onClick={handleAddVersion}
-              className="w-full py-2 bg-[#1976D2] hover:bg-[#155A9C] text-white font-semibold text-xs rounded-lg transition-colors"
+              className="min-h-[42px] md:min-h-0 w-full py-2 bg-[#1976D2] hover:bg-[#155A9C] text-white font-semibold text-xs rounded-lg transition-colors"
             >
               + Tạo phiên bản mới ({(parseFloat(versionDoc.version.replace('v', '')) + 0.1).toFixed(1)})
             </button>

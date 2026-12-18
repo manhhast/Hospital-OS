@@ -314,32 +314,34 @@ export const SafetyInterlockTab: React.FC<SafetyInterlockTabProps> = ({
 
       {/* Interactive Telegram / Email Alert Dispatch Modal */}
       {selectedViolationForAlert && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs animate-in fade-in duration-200">
-          <div className="bg-white dark:bg-slate-900 rounded-2xl max-w-2xl w-full border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden animate-in zoom-in-95 duration-200">
+        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4 bg-slate-900/60 backdrop-blur-xs animate-in fade-in duration-200">
+          <div className="bg-white dark:bg-slate-900 rounded-t-2xl sm:rounded-2xl max-w-2xl w-full max-h-[92dvh] flex flex-col border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden pb-safe sm:pb-0 animate-in zoom-in-95 duration-200">
             {/* Modal Header */}
-            <div className="p-5 bg-gradient-to-r from-rose-600 to-indigo-700 text-white flex items-center justify-between">
-              <div className="flex items-center gap-2.5">
-                <div className="p-2 bg-white/20 rounded-xl">
+            <div className="p-4 sm:p-5 bg-gradient-to-r from-rose-600 to-indigo-700 text-white flex items-center justify-between gap-2 shrink-0">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="p-2 bg-white/20 rounded-xl shrink-0">
                   <Send className="w-5 h-5" />
                 </div>
-                <div>
-                  <h3 className="font-bold text-base">Phát Cảnh Báo Khẩn Qua Telegram Bot & Email</h3>
-                  <p className="text-xs text-white/80 mt-0.5">Quy trình xử lý sự cố An toàn Bức xạ & Kiểm chuẩn ISO 15189</p>
+                <div className="min-w-0">
+                  <h3 className="font-bold text-sm sm:text-base truncate">Phát Cảnh Báo Khẩn Qua Telegram Bot & Email</h3>
+                  <p className="text-xs text-white/80 mt-0.5 truncate">Quy trình xử lý sự cố An toàn Bức xạ & Kiểm chuẩn ISO 15189</p>
                 </div>
               </div>
               <button
+                type="button"
+                aria-label="Đóng cửa sổ"
                 onClick={() => {
                   setSelectedViolationForAlert(null);
                   setAlertSuccessInfo(null);
                 }}
-                className="p-1.5 rounded-lg text-white/80 hover:text-white hover:bg-white/10 transition-colors"
+                className="min-w-[40px] min-h-[40px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-1.5 rounded-lg text-white/80 hover:text-white hover:bg-white/10 transition-colors shrink-0 cursor-pointer"
               >
                 ✕
               </button>
             </div>
 
             {/* Modal Body */}
-            <div className="p-6 space-y-4 max-h-[75vh] overflow-y-auto custom-scrollbar">
+            <div className="p-4 sm:p-6 space-y-4 overflow-y-auto custom-scrollbar flex-1">
               {alertSuccessInfo ? (
                 <div className="p-5 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900/60 rounded-xl space-y-4">
                   <div className="flex items-center gap-3">
@@ -363,7 +365,7 @@ export const SafetyInterlockTab: React.FC<SafetyInterlockTabProps> = ({
                   <div className="flex items-center justify-end gap-2 pt-2">
                     <button
                       onClick={() => handleCopyTelegramText(alertSuccessInfo.telegramMsg)}
-                      className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all"
+                      className="min-h-[40px] md:min-h-0 px-4 py-2 bg-slate-800 hover:bg-slate-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer"
                     >
                       {copiedMsg ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
                       <span>{copiedMsg ? 'Đã sao chép!' : 'Sao chép thông điệp'}</span>

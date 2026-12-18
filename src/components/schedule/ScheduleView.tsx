@@ -1056,7 +1056,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
           <div className="flex flex-wrap items-center gap-1 bg-[#F4F7FB] dark:bg-slate-800 p-1 rounded-lg border border-[#DFE7F0] dark:border-slate-700">
             <button
               onClick={() => setViewMode('day')}
-              className={`px-2.5 sm:px-3 py-1.5 text-xs font-bold rounded-md transition-all ${
+              className={`min-h-[40px] md:min-h-0 px-2.5 sm:px-3 py-1.5 text-xs font-bold rounded-md transition-all ${
                 viewMode === 'day' ? 'bg-[#1976D2] text-white' : 'text-[#718096] dark:text-slate-400 hover:text-[#263445]'
               }`}
             >
@@ -1064,7 +1064,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
             </button>
             <button
               onClick={() => setViewMode('week')}
-              className={`px-2.5 sm:px-3 py-1.5 text-xs font-bold rounded-md transition-all ${
+              className={`min-h-[40px] md:min-h-0 px-2.5 sm:px-3 py-1.5 text-xs font-bold rounded-md transition-all ${
                 viewMode === 'week' ? 'bg-[#1976D2] text-white' : 'text-[#718096] dark:text-slate-400 hover:text-[#263445]'
               }`}
             >
@@ -1072,7 +1072,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
             </button>
             <button
               onClick={() => setViewMode('month')}
-              className={`px-2.5 sm:px-3 py-1.5 text-xs font-bold rounded-md transition-all ${
+              className={`min-h-[40px] md:min-h-0 px-2.5 sm:px-3 py-1.5 text-xs font-bold rounded-md transition-all ${
                 viewMode === 'month' ? 'bg-[#1976D2] text-white' : 'text-[#718096] dark:text-slate-400 hover:text-[#263445]'
               }`}
             >
@@ -1080,7 +1080,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
             </button>
             <button
               onClick={() => setViewMode('timeline')}
-              className={`px-2.5 sm:px-3 py-1.5 text-xs font-bold rounded-md transition-all ${
+              className={`min-h-[40px] md:min-h-0 px-2.5 sm:px-3 py-1.5 text-xs font-bold rounded-md transition-all ${
                 viewMode === 'timeline' ? 'bg-[#1976D2] text-white' : 'text-[#718096] dark:text-slate-400 hover:text-[#263445]'
               }`}
             >
@@ -1091,15 +1091,18 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
           {/* Date Picker & Prev/Next */}
           <div className="flex flex-wrap items-center gap-2">
             <button
+              type="button"
+              aria-label="Ngày trước"
               onClick={handlePrevDate}
-              className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300"
+              className="min-w-[40px] min-h-[40px] md:min-w-0 md:min-h-0 flex items-center justify-center p-1.5 rounded-lg border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300"
             >
               <ChevronLeft className="w-4 h-4" />
             </button>
 
             <button
+              type="button"
               onClick={handleToday}
-              className="px-3 py-1 bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-bold rounded-lg hover:bg-slate-200"
+              className="min-h-[40px] md:min-h-0 px-3 py-1 bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-bold rounded-lg hover:bg-slate-200"
             >
               Hôm nay
             </button>
@@ -1108,12 +1111,14 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
               type="date"
               value={selectedDate}
               onChange={(e) => setSelectedDate(e.target.value)}
-              className="px-2.5 py-1 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-bold text-slate-800 dark:text-slate-200"
+              className="min-h-[40px] md:min-h-0 px-2.5 py-1 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-bold text-slate-800 dark:text-slate-200"
             />
 
             <button
+              type="button"
+              aria-label="Ngày tiếp theo"
               onClick={handleNextDate}
-              className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300"
+              className="min-w-[40px] min-h-[40px] md:min-w-0 md:min-h-0 flex items-center justify-center p-1.5 rounded-lg border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300"
             >
               <ChevronRight className="w-4 h-4" />
             </button>

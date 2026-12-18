@@ -441,7 +441,44 @@ export const NotificationCenterView: React.FC<NotificationCenterViewProps> = ({
             Chưa có lịch sử phát thông báo nào.
           </div>
         ) : (
-          <div className="overflow-x-auto">
+          <>
+          {/* Mobile Notification Log Cards (<768px) */}
+          <div className="md:hidden divide-y divide-[#DFE7F0] dark:divide-slate-800 border border-[#DFE7F0] dark:border-slate-800 rounded-xl overflow-hidden">
+            {notifications.map((log, idx) => (
+              <div key={`mnotif-${log.id}-${idx}`} className="p-3 space-y-1.5">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="font-bold text-xs text-[#263445] dark:text-slate-100 break-words">{log.title}</div>
+                    <div className="text-[11px] text-[#718096] mt-0.5">
+                      {log.recipient} · <span className="font-mono">{log.id}</span>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleDeleteNotification(log.id)}
+                    title="Xóa thông báo này"
+                    aria-label="Xóa thông báo này"
+                    className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-[#718096] hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition-colors cursor-pointer shrink-0"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] pt-1">
+                  <div className="flex items-center gap-1.5">
+                    <span className="px-2 py-0.5 bg-[#EAF4FF] text-[#155A9C] dark:bg-blue-950/60 dark:text-blue-300 font-semibold rounded">
+                      {log.channel}
+                    </span>
+                    <span className="px-2 py-0.5 bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300 font-bold rounded">
+                      {log.status}
+                    </span>
+                  </div>
+                  <span className="text-[#718096] tabular-nums">{log.sentAt}</span>
+                </div>
+              </div>
+            ))}
+          </div>
+
+          <div className="hidden md:block overflow-x-auto">
             <table className="w-full text-left text-xs text-[#263445] dark:text-slate-200">
               <thead className="bg-[#F4F7FB] dark:bg-slate-800 uppercase font-bold text-[10px] text-[#718096]">
                 <tr>
@@ -486,6 +523,7 @@ export const NotificationCenterView: React.FC<NotificationCenterViewProps> = ({
               </tbody>
             </table>
           </div>
+          </>
         )}
       </div>
 

@@ -1,6 +1,8 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
+  Check,
   CheckCircle2,
+  Copy,
   Download,
   ExternalLink,
   PlusSquare,
@@ -10,6 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import { usePWAInstall } from '../../hooks/usePWAInstall';
+import { copyCurrentUrl } from '../../utils/pwaUtils';
 
 interface PWAInstallDialogProps {
   isOpen: boolean;
@@ -32,8 +35,28 @@ export const PWAInstallDialog: React.FC<PWAInstallDialogProps> = ({
     isInstalling,
     promptNativeInstall,
   } = usePWAInstall();
+  const [copiedUrl, setCopiedUrl] = useState(false);
 
   if (!isOpen) return null;
+
+  const handleCopyUrl = async () => {
+    const ok = await copyCurrentUrl();
+    if (ok) {
+      setCopiedUrl(true);
+      onShowToast?.(
+        'Đã sao chép liên kết',
+        `Hãy dán liên kết vào trình duyệt ${isIOS ? 'Safari' : 'Google Chrome'} để cài đặt ứng dụng.`,
+        'success'
+      );
+      window.setTimeout(() => setCopiedUrl(false), 2500);
+    } else {
+      onShowToast?.(
+        'Không thể tự động sao chép',
+        'Vui lòng chọn menu mở trình duyệt ngoài trong ứng dụng.',
+        'warning'
+      );
+    }
+  };
 
   const handleInstallNow = async () => {
     const outcome = await promptNativeInstall();
@@ -125,15 +148,23 @@ export const PWAInstallDialog: React.FC<PWAInstallDialogProps> = ({
               </div>
 
               {inAppBrowser && (
-                <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 text-amber-900 dark:text-amber-200 space-y-1.5">
+                <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 text-amber-900 dark:text-amber-200 space-y-2.5">
                   <p className="font-bold flex items-center gap-1.5">
                     <ExternalLink className="w-4 h-4 shrink-0" />
                     <span>Bạn đang mở bằng trình duyệt trong {inAppBrowser}</span>
                   </p>
                   <p className="text-xs leading-relaxed">
-                    Trình duyệt nhúng của {inAppBrowser} chưa hỗ trợ cài đặt ứng dụng. Vui lòng chọn mở liên kết bằng{' '}
-                    <strong>{isIOS ? 'Safari' : 'Google Chrome'}</strong> để cài đặt lên màn hình chính.
+                    Trình duyệt nhúng của {inAppBrowser} chưa hỗ trợ cài đặt ứng dụng. Vui lòng chọn menu mở liên kết bằng{' '}
+                    <strong>{isIOS ? 'Safari' : 'Google Chrome'}</strong> hoặc sao chép liên kết bên dưới.
                   </p>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyUrl()}
+                    className="min-h-[40px] w-full px-3 py-2 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                  >
+                    {copiedUrl ? <Check className="w-3.5 h-3.5 shrink-0" /> : <Copy className="w-3.5 h-3.5 shrink-0" />}
+                    <span>{copiedUrl ? 'Đã sao chép liên kết ứng dụng!' : `Sao chép liên kết mở bằng ${isIOS ? 'Safari' : 'Chrome'}`}</span>
+                  </button>
                 </div>
               )}
 

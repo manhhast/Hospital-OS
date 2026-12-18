@@ -39,6 +39,8 @@ export function detectInAppBrowser(userAgent?: string): string | null {
   if (/Zalo/i.test(ua)) return 'Zalo';
   if (/FBAN|FBAV/i.test(ua)) return 'Facebook';
   if (/Messenger/i.test(ua)) return 'Messenger';
+  if (/Instagram/i.test(ua)) return 'Instagram';
+  if (/\bLine\//i.test(ua)) return 'LINE';
   return null;
 }
 
@@ -81,3 +83,34 @@ export async function clearProtectedRuntimeCaches(): Promise<void> {
     // ignore CacheStorage cleanup errors in restricted/incognito contexts
   }
 }
+
+export async function copyCurrentUrl(urlOverride?: string): Promise<boolean> {
+  if (typeof window === 'undefined' && !urlOverride) return false;
+  const targetUrl = urlOverride || window.location.href;
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(targetUrl);
+      return true;
+    }
+  } catch {
+    // fall through to textarea copy fallback
+  }
+
+  if (typeof document === 'undefined') return false;
+  try {
+    const textarea = document.createElement('textarea');
+    textarea.value = targetUrl;
+    textarea.setAttribute('readonly', '');
+    textarea.style.position = 'fixed';
+    textarea.style.opacity = '0';
+    document.body.appendChild(textarea);
+    textarea.select();
+    textarea.setSelectionRange(0, textarea.value.length);
+    const copied = document.execCommand('copy');
+    document.body.removeChild(textarea);
+    return copied;
+  } catch {
+    return false;
+  }
+}
+

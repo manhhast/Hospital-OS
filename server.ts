@@ -52,6 +52,7 @@ import {
   stopLeaveSheetAutoSyncEngine,
   triggerLeaveSheetAutoSyncCatchUp,
 } from "./server/leaveSheetStore";
+import { getStaticAssetCacheHeaders } from "./src/utils/pwaConfig";
 
 function getRequestHostLabel(req: express.Request): string {
   const fwd = String(req.headers["x-forwarded-host"] || "").split(",")[0].trim();
@@ -1430,8 +1431,19 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distPath = path.join(process.cwd(), "dist");
-    app.use(express.static(distPath));
+    app.use(
+      express.static(distPath, {
+        index: false,
+        setHeaders: (res, filePath) => {
+          const headers = getStaticAssetCacheHeaders(filePath);
+          for (const [key, value] of Object.entries(headers)) {
+            res.setHeader(key, value);
+          }
+        },
+      })
+    );
     app.get("/{*splat}", (_req, res) => {
+      res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
       res.sendFile(path.join(distPath, "index.html"));
     });
   }

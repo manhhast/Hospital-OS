@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, it } from 'node:test';
-import { PWA_API_DENYLIST_REGEX, PWA_MANIFEST } from '../src/utils/pwaConfig';
+import { getStaticAssetCacheHeaders, PWA_API_DENYLIST_REGEX, PWA_MANIFEST } from '../src/utils/pwaConfig';
 import {
   detectAndroidDevice,
   detectIOSDevice,
@@ -62,6 +62,30 @@ describe('PWA Manifest, Icons & Platform Detection', () => {
     assert.equal(PWA_API_DENYLIST_REGEX.test('/index.html'), false);
   });
 
+  it('computes safe Cache-Control & MIME headers for Service Worker, manifest, HTML, and hashed bundles', () => {
+    assert.equal(
+      getStaticAssetCacheHeaders('/app/dist/sw.js')['Cache-Control'],
+      'no-cache, no-store, must-revalidate'
+    );
+    assert.equal(
+      getStaticAssetCacheHeaders('/app/dist/workbox-abc123.js')['Cache-Control'],
+      'no-cache, no-store, must-revalidate'
+    );
+    assert.equal(
+      getStaticAssetCacheHeaders('/app/dist/index.html')['Cache-Control'],
+      'no-cache, no-store, must-revalidate'
+    );
+
+    const manifestHeaders = getStaticAssetCacheHeaders('/app/dist/manifest.webmanifest');
+    assert.equal(manifestHeaders['Content-Type'], 'application/manifest+json; charset=utf-8');
+    assert.equal(manifestHeaders['Cache-Control'], 'public, max-age=0, must-revalidate');
+
+    assert.equal(
+      getStaticAssetCacheHeaders('/app/dist/assets/index-12345.js')['Cache-Control'],
+      'public, max-age=31536000, immutable'
+    );
+  });
+
   it('accurately detects iOS Safari, iPadOS desktop UA, Android, and embedded in-app browsers', () => {
     const iphoneSafariUA =
       'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1';
@@ -81,6 +105,9 @@ describe('PWA Manifest, Icons & Platform Detection', () => {
 
     assert.equal(detectInAppBrowser(telegramAndroidUA), 'Telegram');
     assert.equal(detectInAppBrowser('Zalo/24.05.01'), 'Zalo');
+    assert.equal(detectInAppBrowser('Instagram 330.0.0.0'), 'Instagram');
+    assert.equal(detectInAppBrowser('Line/14.2.0'), 'LINE');
     assert.equal(detectInAppBrowser(iphoneSafariUA), null);
   });
 });
+

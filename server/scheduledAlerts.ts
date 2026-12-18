@@ -32,6 +32,11 @@ import type { ArchivedCaseReportItem } from "../src/services/reportArchiveServic
 import { formatUniqueUnitLabel } from "../src/utils/roomDisplay";
 import { DEFAULT_SCHEDULED_ALERT_RULES } from "../src/utils/scheduledAlertDefaults";
 import {
+  formatTaskRecurrenceBadge,
+  isTaskInAdvanceNoticeWindow,
+  normalizeAdvanceNoticeDays,
+} from "../src/utils/taskRecurrence";
+import {
   getGeminiClient,
   VALID_FALLBACK_MODEL,
   VALID_PRIMARY_MODEL,
@@ -1185,6 +1190,14 @@ export function buildMorningBriefing(
     })
     .sort((a, b) => String(a.dueDate).localeCompare(String(b.dueDate)));
 
+  const tasksAdvanceNotice = openTasks
+    .filter((t) => isTaskInAdvanceNoticeWindow(t, todayISO))
+    .sort((a, b) => {
+      const dDiff = String(a.dueDate || "").localeCompare(String(b.dueDate || ""));
+      if (dDiff !== 0) return dDiff;
+      return priorityScore(a.priority) - priorityScore(b.priority);
+    });
+
   const leaveList = collectUnifiedLeavesForDate(
     data.leaveRequests,
     data.attendanceLeaveRequests,
@@ -1253,12 +1266,14 @@ export function buildMorningBriefing(
   if (filters.includeTasks !== false) {
     lines.push(`📋 **1. CÔNG VIỆC & LỊCH TRỰC TRONG NGÀY**`);
     lines.push(
-      `• Tổng quan việc: Chưa bắt đầu **${pendingTasksCount}** · Đang làm **${inProgressTasksCount}** · Hoàn thành hôm nay **${completedTodayCount}** · Quá hạn **${tasksOverdue.length}**`
+      `• Tổng quan việc: Chưa bắt đầu **${pendingTasksCount}** · Đang làm **${inProgressTasksCount}** · Hoàn thành hôm nay **${completedTodayCount}** · Báo trước **${tasksAdvanceNotice.length}** · Quá hạn **${tasksOverdue.length}**`
     );
     if (tasksDueToday.length > 0) {
       lines.push(`• **Đến hạn hôm nay (${tasksDueToday.length}):**`);
       tasksDueToday.slice(0, 6).forEach((t, idx) => {
-        lines.push(`  ${idx + 1}. [${t.priority}] ${t.title} — _${t.assignee || "Chưa gán"}_ (${t.status})`);
+        const recBadge = formatTaskRecurrenceBadge(t.recurrence, t.recurrenceInterval);
+        const recNote = recBadge ? ` · 🔁 ${recBadge}` : "";
+        lines.push(`  ${idx + 1}. [${t.priority}] ${t.title} — _${t.assignee || "Chưa gán"}_ (${t.status}${recNote})`);
       });
       if (tasksDueToday.length > 6) lines.push(`  _... và ${tasksDueToday.length - 6} việc khác._`);
     }
@@ -1266,8 +1281,28 @@ export function buildMorningBriefing(
       lines.push(`• 🔴 **Công việc quá hạn (${tasksOverdue.length}):**`);
       tasksOverdue.slice(0, 6).forEach((t, idx) => {
         const lateDays = Math.abs(diffDaysBetweenISO(t.dueDate, todayISO) || 0);
-        lines.push(`  ${idx + 1}. ${t.title} — _${t.assignee || "Chưa gán"}_ (Hạn ${formatDateISOToVN(t.dueDate)}, trễ ${lateDays} ngày)`);
+        const recBadge = formatTaskRecurrenceBadge(t.recurrence, t.recurrenceInterval);
+        const recNote = recBadge ? ` · 🔁 ${recBadge}` : "";
+        lines.push(`  ${idx + 1}. ${t.title} — _${t.assignee || "Chưa gán"}_ (Hạn ${formatDateISOToVN(t.dueDate)}, trễ ${lateDays} ngày${recNote})`);
       });
+      if (tasksOverdue.length > 6) lines.push(`  _... và ${tasksOverdue.length - 6} việc quá hạn khác._`);
+    }
+    if (tasksAdvanceNotice.length > 0) {
+      lines.push(`• 🔔 **Công việc trong thời hạn báo trước (${tasksAdvanceNotice.length}):**`);
+      tasksAdvanceNotice.slice(0, 8).forEach((t, idx) => {
+        const remainDays = diffDaysBetweenISO(todayISO, t.dueDate) || 0;
+        const advDays = normalizeAdvanceNoticeDays(t.advanceNoticeDays);
+        const recBadge = formatTaskRecurrenceBadge(t.recurrence, t.recurrenceInterval);
+        const recNote = recBadge ? ` · 🔁 ${recBadge}` : "";
+        lines.push(
+          `  ${idx + 1}. [${t.priority}] ${t.title} — _${t.assignee || "Chưa gán"}_ (Hạn ${formatDateISOToVN(
+            t.dueDate
+          )}, còn ${remainDays} ngày · báo trước ${advDays} ngày${recNote} · ${t.status})`
+        );
+      });
+      if (tasksAdvanceNotice.length > 8) {
+        lines.push(`  _... và ${tasksAdvanceNotice.length - 8} việc báo trước khác._`);
+      }
     }
     if (dutyList.length > 0) {
       lines.push(`• 🩺 **Ca trực & phân công hôm nay (${dutyList.length} lượt):**`);
@@ -1413,7 +1448,8 @@ export function buildMorningBriefing(
   }
 
   const expiredTotal = docGroups.expired.length + eqGroups.expired.length;
-  const inAppSummary = `Báo cáo 06:00 ngày ${dateVN}: ${tasksDueToday.length} việc hôm nay (${tasksOverdue.length} trễ), ${expectedWorking}/${totalActiveStaff} dự kiến làm (${leaveList.length} nghỉ), ${docCertItems.length} hồ sơ/chứng chỉ & ${eqScan.expiringAlerts.length} mốc thiết bị ≤${maxThreshold} ngày (${expiredTotal} quá hạn).`;
+  const noticePart = tasksAdvanceNotice.length > 0 ? `, ${tasksAdvanceNotice.length} báo trước` : "";
+  const inAppSummary = `Báo cáo 06:00 ngày ${dateVN}: ${tasksDueToday.length} việc hôm nay (${tasksOverdue.length} trễ${noticePart}), ${expectedWorking}/${totalActiveStaff} dự kiến làm (${leaveList.length} nghỉ), ${docCertItems.length} hồ sơ/chứng chỉ & ${eqScan.expiringAlerts.length} mốc thiết bị ≤${maxThreshold} ngày (${expiredTotal} quá hạn).`;
 
   return {
     ruleId: "morning_0700",
@@ -1425,9 +1461,14 @@ export function buildMorningBriefing(
     inAppSummary,
     stats: [
       {
-        label: "Việc hôm nay / Trễ",
-        value: `${tasksDueToday.length} việc · ${tasksOverdue.length} trễ`,
-        tone: tasksOverdue.length > 0 ? "danger" : tasksDueToday.length > 0 ? "warn" : "good",
+        label: "Việc hôm nay / Báo trước",
+        value: `${tasksDueToday.length} nay · ${tasksAdvanceNotice.length} báo trước · ${tasksOverdue.length} trễ`,
+        tone:
+          tasksOverdue.length > 0
+            ? "danger"
+            : tasksDueToday.length > 0 || tasksAdvanceNotice.length > 0
+            ? "warn"
+            : "good",
       },
       {
         label: "Quân số hôm nay",
@@ -2931,13 +2972,31 @@ export function buildEveningPrepBriefing(
   const openTasks = data.tasks.filter(
     (t) => t && t.status !== "Đã hoàn thành" && t.status !== "Hủy"
   );
-  const unfinishedToday = openTasks.filter(
-    (t) => String(t.dueDate || "").trim().slice(0, 10) <= todayISO
-  );
+  const unfinishedToday = openTasks.filter((t) => {
+    const d = String(t.dueDate || "").trim().slice(0, 10);
+    return Boolean(d) && d <= todayISO;
+  });
+  const tasksOverdueEvening = unfinishedToday
+    .filter((t) => String(t.dueDate || "").trim().slice(0, 10) < todayISO)
+    .sort((a, b) => String(a.dueDate).localeCompare(String(b.dueDate)));
+  const tasksDueTodayEvening = unfinishedToday
+    .filter((t) => String(t.dueDate || "").trim().slice(0, 10) === todayISO)
+    .sort((a, b) => priorityScore(a.priority) - priorityScore(b.priority));
 
   const tasksTomorrow = openTasks
     .filter((t) => String(t.dueDate || "").trim().slice(0, 10) === tomorrowISO)
     .sort((a, b) => priorityScore(a.priority) - priorityScore(b.priority));
+
+  const tasksAdvanceNoticeAll = openTasks
+    .filter((t) => isTaskInAdvanceNoticeWindow(t, todayISO))
+    .sort((a, b) => {
+      const dDiff = String(a.dueDate || "").localeCompare(String(b.dueDate || ""));
+      if (dDiff !== 0) return dDiff;
+      return priorityScore(a.priority) - priorityScore(b.priority);
+    });
+  const tasksAdvanceNoticeBeyondTomorrow = tasksAdvanceNoticeAll.filter(
+    (t) => String(t.dueDate || "").trim().slice(0, 10) !== tomorrowISO
+  );
 
   const dutiesTomorrow = collectOnDutyForDate(data.shifts, tomorrowISO);
   const leaveTomorrow = collectUnifiedLeavesForDate(
@@ -2986,11 +3045,63 @@ export function buildEveningPrepBriefing(
 
   if (filters.includeTasks !== false) {
     lines.push(`✅ **1. TỔNG KẾT HÔM NAY & LỊCH LÀM VIỆC NGÀY MAI**`);
-    lines.push(`• Hôm nay đã xong **${completedToday.length}** việc · Tồn đọng bàn giao: **${unfinishedToday.length}** việc`);
+    lines.push(
+      `• Hôm nay đã xong **${completedToday.length}** việc · Chưa hoàn thành đến hạn/trễ: **${unfinishedToday.length}** việc · Đang báo trước: **${tasksAdvanceNoticeAll.length}** việc`
+    );
+    if (tasksOverdueEvening.length > 0) {
+      lines.push(`• 🔴 **Việc quá hạn chưa hoàn thành (${tasksOverdueEvening.length}):**`);
+      tasksOverdueEvening.slice(0, 6).forEach((t, idx) => {
+        const lateDays = Math.abs(diffDaysBetweenISO(t.dueDate, todayISO) || 0);
+        const recBadge = formatTaskRecurrenceBadge(t.recurrence, t.recurrenceInterval);
+        const recNote = recBadge ? ` · 🔁 ${recBadge}` : "";
+        lines.push(
+          `  ${idx + 1}. [${t.priority}] ${t.title} — _${t.assignee || "Chưa gán"}_ (Hạn ${formatDateISOToVN(
+            t.dueDate
+          )}, trễ ${lateDays} ngày${recNote} · ${t.status})`
+        );
+      });
+      if (tasksOverdueEvening.length > 6) {
+        lines.push(`  _... và ${tasksOverdueEvening.length - 6} việc quá hạn khác._`);
+      }
+    }
+    if (tasksDueTodayEvening.length > 0) {
+      lines.push(`• 🟠 **Việc đến hạn hôm nay chưa hoàn thành (${tasksDueTodayEvening.length}):**`);
+      tasksDueTodayEvening.slice(0, 6).forEach((t, idx) => {
+        const recBadge = formatTaskRecurrenceBadge(t.recurrence, t.recurrenceInterval);
+        const recNote = recBadge ? ` · 🔁 ${recBadge}` : "";
+        lines.push(
+          `  ${idx + 1}. [${t.priority}] ${t.title} — _${t.assignee || "Chưa gán"}_ (${t.status}${recNote})`
+        );
+      });
+      if (tasksDueTodayEvening.length > 6) {
+        lines.push(`  _... và ${tasksDueTodayEvening.length - 6} việc hôm nay khác._`);
+      }
+    }
     lines.push(`• Việc đến hạn ngày mai (${tomorrowVN}): **${tasksTomorrow.length}** đầu việc`);
     tasksTomorrow.slice(0, 6).forEach((t, idx) => {
-      lines.push(`  ${idx + 1}. [${t.priority}] ${t.title} — _${t.assignee || "Chưa gán"}_`);
+      const advDays = normalizeAdvanceNoticeDays(t.advanceNoticeDays);
+      const advNote = advDays > 0 ? ` · 🔔 báo trước ${advDays} ngày` : "";
+      const recBadge = formatTaskRecurrenceBadge(t.recurrence, t.recurrenceInterval);
+      const recNote = recBadge ? ` · 🔁 ${recBadge}` : "";
+      lines.push(`  ${idx + 1}. [${t.priority}] ${t.title} — _${t.assignee || "Chưa gán"}_${advNote}${recNote}`);
     });
+    if (tasksAdvanceNoticeBeyondTomorrow.length > 0) {
+      lines.push(`• 🔔 **Công việc đang trong thời hạn báo trước (${tasksAdvanceNoticeBeyondTomorrow.length}):**`);
+      tasksAdvanceNoticeBeyondTomorrow.slice(0, 8).forEach((t, idx) => {
+        const remainDays = diffDaysBetweenISO(todayISO, t.dueDate) || 0;
+        const advDays = normalizeAdvanceNoticeDays(t.advanceNoticeDays);
+        const recBadge = formatTaskRecurrenceBadge(t.recurrence, t.recurrenceInterval);
+        const recNote = recBadge ? ` · 🔁 ${recBadge}` : "";
+        lines.push(
+          `  ${idx + 1}. [${t.priority}] ${t.title} — _${t.assignee || "Chưa gán"}_ (Hạn ${formatDateISOToVN(
+            t.dueDate
+          )}, còn ${remainDays} ngày · báo trước ${advDays} ngày${recNote})`
+        );
+      });
+      if (tasksAdvanceNoticeBeyondTomorrow.length > 8) {
+        lines.push(`  _... và ${tasksAdvanceNoticeBeyondTomorrow.length - 8} việc báo trước khác._`);
+      }
+    }
     if (dutiesTomorrow.length > 0) {
       lines.push(`• 🩺 **Phân công trực / làm việc ngày mai (${dutiesTomorrow.length} lượt):**`);
       dutiesTomorrow.slice(0, 8).forEach((sh, idx) => {
@@ -3072,8 +3183,15 @@ export function buildEveningPrepBriefing(
     if (missingSubTomorrow.length > 0) {
       mandatoryItems.push(`Bố trí người thay ca cho ${missingSubTomorrow.map((m) => m.name).join(", ")}`);
     }
-    if (tasksTomorrow.length > 0 || unfinishedToday.length > 0) {
-      importantItems.push(`Bàn giao ${unfinishedToday.length} việc tồn và rà soát ${tasksTomorrow.length} việc đến hạn ${tomorrowVN}`);
+    if (tasksTomorrow.length > 0 || unfinishedToday.length > 0 || tasksAdvanceNoticeAll.length > 0) {
+      const taskParts = [
+        unfinishedToday.length > 0 ? `xử lý/bàn giao ${unfinishedToday.length} việc tồn/đến hạn` : "",
+        tasksTomorrow.length > 0 ? `rà soát ${tasksTomorrow.length} việc hạn ${tomorrowVN}` : "",
+        tasksAdvanceNoticeBeyondTomorrow.length > 0
+          ? `theo dõi ${tasksAdvanceNoticeBeyondTomorrow.length} việc đang báo trước`
+          : "",
+      ].filter(Boolean);
+      importantItems.push(`Công việc cần bám sát: ${taskParts.join(", ")}`);
     }
     if (meetingsTomorrow.length > 0) {
       importantItems.push(`Chuẩn bị tài liệu cho ${meetingsTomorrow.length} lịch họp/hội chẩn ngày mai`);
@@ -3096,7 +3214,8 @@ export function buildEveningPrepBriefing(
     monitorItems.forEach((txt) => lines.push(`• **[THEO DÕI]** ${txt}`));
   }
 
-  const inAppSummary = `Chuẩn bị ngày mai (${tomorrowVN}): ${expectedWorkingTomorrow}/${totalActiveStaff} nhân sự dự kiến làm (${leaveTomorrow.length} nghỉ), ${tasksTomorrow.length} việc đến hạn, ${dutiesTomorrow.length} lượt trực, ${eqScanTomorrow.brokenOrLocked.length} máy sự cố.`;
+  const advSummaryPart = tasksAdvanceNoticeAll.length > 0 ? `, ${tasksAdvanceNoticeAll.length} việc đang báo trước` : "";
+  const inAppSummary = `Chuẩn bị ngày mai (${tomorrowVN}): ${expectedWorkingTomorrow}/${totalActiveStaff} nhân sự dự kiến làm (${leaveTomorrow.length} nghỉ), ${tasksTomorrow.length} việc đến hạn${advSummaryPart}, ${dutiesTomorrow.length} lượt trực, ${eqScanTomorrow.brokenOrLocked.length} máy sự cố.`;
 
   return {
     ruleId: "evening_1700",
@@ -3407,14 +3526,20 @@ export async function generateCompactSummaryReport(params: {
     (t) => t && t.status !== "Đã hoàn thành" && t.status !== "Hủy"
   );
   const sortedOpenTasks = [...openTasks].sort((a, b) => {
-    const dA = String(a.dueDate || "").trim().slice(0, 10);
-    const dB = String(b.dueDate || "").trim().slice(0, 10);
-    const rank = (d: string) => (d && d < opsDateISO ? 0 : d === opsDateISO ? 1 : 2);
-    const rDiff = rank(dA) - rank(dB);
+    const rank = (t: TaskItem) => {
+      const d = String(t.dueDate || "").trim().slice(0, 10);
+      if (d && d < opsDateISO) return 0;
+      if (d === opsDateISO) return 1;
+      if (isTaskInAdvanceNoticeWindow(t, opsDateISO)) return 2;
+      return 3;
+    };
+    const rDiff = rank(a) - rank(b);
     if (rDiff !== 0) return rDiff;
     const pDiff = priorityScore(a.priority) - priorityScore(b.priority);
     if (pDiff !== 0) return pDiff;
-    return (dA || "9999").localeCompare(dB || "9999");
+    return (String(a.dueDate || "").trim().slice(0, 10) || "9999").localeCompare(
+      String(b.dueDate || "").trim().slice(0, 10) || "9999"
+    );
   });
 
   const overdueCount = openTasks.filter((t) => {
@@ -3423,6 +3548,9 @@ export async function generateCompactSummaryReport(params: {
   }).length;
   const dueTodayCount = openTasks.filter(
     (t) => String(t.dueDate || "").trim().slice(0, 10) === opsDateISO
+  ).length;
+  const advanceNoticeCount = openTasks.filter((t) =>
+    isTaskInAdvanceNoticeWindow(t, opsDateISO)
   ).length;
 
   // Compact leave summary
@@ -3437,6 +3565,7 @@ export async function generateCompactSummaryReport(params: {
       `${openTasks.length} mở`,
       ...(overdueCount > 0 ? [`${overdueCount} quá hạn`] : []),
       ...(dueTodayCount > 0 ? [`${dueTodayCount} đến hạn`] : []),
+      ...(advanceNoticeCount > 0 ? [`${advanceNoticeCount} báo trước`] : []),
     ].join(" · ");
     extraLines.push(`📋 **CÔNG VIỆC (${taskSummaryTags})**`);
 
@@ -3445,11 +3574,14 @@ export async function generateCompactSummaryReport(params: {
     } else {
       sortedOpenTasks.slice(0, 5).forEach((t) => {
         const dueISO = String(t.dueDate || "").trim().slice(0, 10);
+        const isAdv = isTaskInAdvanceNoticeWindow(t, opsDateISO);
         const tag =
           dueISO && dueISO < opsDateISO
             ? "🔴 Quá hạn"
             : dueISO === opsDateISO
             ? "🟠 Hôm nay"
+            : isAdv
+            ? `🔔 Báo trước ${normalizeAdvanceNoticeDays(t.advanceNoticeDays)}d`
             : t.priority;
         const dueShort = dueISO ? ` · ${formatShortDM(dueISO)}` : "";
         extraLines.push(
@@ -3844,8 +3976,17 @@ export async function generateFullBriefingReport(params: {
   const tasksDueToday = openTasks
     .filter((t) => String(t.dueDate || "").trim().slice(0, 10) === opsDateISO)
     .sort((a, b) => priorityScore(a.priority) - priorityScore(b.priority));
+  const tasksAdvanceNotice = openTasks
+    .filter((t) => isTaskInAdvanceNoticeWindow(t, opsDateISO))
+    .sort((a, b) => {
+      const dDiff = String(a.dueDate || "").localeCompare(String(b.dueDate || ""));
+      if (dDiff !== 0) return dDiff;
+      return priorityScore(a.priority) - priorityScore(b.priority);
+    });
+  const advanceNoticeIds = new Set(tasksAdvanceNotice.map((t) => t.id));
   const tasksUrgentOther = openTasks
     .filter((t) => {
+      if (advanceNoticeIds.has(t.id)) return false;
       const d = String(t.dueDate || "").trim().slice(0, 10);
       return (!d || d > opsDateISO) && (t.priority === "Khẩn cấp" || t.priority === "Cao");
     })
@@ -4145,6 +4286,20 @@ export async function generateFullBriefingReport(params: {
       );
     });
   }
+  if (tasksAdvanceNotice.length > 0) {
+    lines.push(`• 🔔 **Công việc trong thời hạn báo trước (${tasksAdvanceNotice.length}):**`);
+    tasksAdvanceNotice.slice(0, 6).forEach((t, idx) => {
+      const remainDays = diffDaysBetweenISO(opsDateISO, t.dueDate) || 0;
+      const advDays = normalizeAdvanceNoticeDays(t.advanceNoticeDays);
+      const recBadge = formatTaskRecurrenceBadge(t.recurrence, t.recurrenceInterval);
+      const recNote = recBadge ? ` · 🔁 ${recBadge}` : "";
+      lines.push(
+        `  ${idx + 1}. [${t.priority}] ${t.title} — _${t.assignee || "Chưa gán"}_ (Hạn ${formatShortDM(
+          t.dueDate
+        )}, còn ${remainDays} ngày · báo trước ${advDays} ngày${recNote})`
+      );
+    });
+  }
   if (tasksUrgentOther.length > 0) {
     lines.push(`• ⚡ **Việc ưu tiên Cao/Khẩn cấp hạn sắp tới (${tasksUrgentOther.length}):**`);
     tasksUrgentOther.slice(0, 5).forEach((t, idx) => {
@@ -4157,7 +4312,12 @@ export async function generateFullBriefingReport(params: {
   }
   if (openTasks.length === 0) {
     lines.push(`• ✅ Hiện không có công việc tồn đọng hoặc quá hạn.`);
-  } else if (tasksOverdue.length === 0 && tasksDueToday.length === 0 && tasksUrgentOther.length === 0) {
+  } else if (
+    tasksOverdue.length === 0 &&
+    tasksDueToday.length === 0 &&
+    tasksAdvanceNotice.length === 0 &&
+    tasksUrgentOther.length === 0
+  ) {
     lines.push(`• ✅ Không có việc quá hạn hay đến hạn trong ngày; còn ${openTasks.length} việc hạn sau ${opsDateVN}.`);
   }
 

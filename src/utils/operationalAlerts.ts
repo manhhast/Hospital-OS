@@ -8,6 +8,7 @@ import {
 } from '../types/hospital';
 import { storageService } from '../services/storageService';
 import { formatDateVN, getNowVNString, getTodayISODateVN, toInputDateFormat } from './dateUtils';
+import { normalizeAdvanceNoticeDays } from './taskRecurrence';
 
 export type ExpirationTrack = 'PERMIT' | 'CALIBRATION' | 'RADIATION' | 'MAINTENANCE';
 export type AlertUrgency = 'OVERDUE' | 'CRITICAL' | 'WARNING' | 'UPCOMING' | 'VALID';
@@ -48,6 +49,7 @@ export interface TaskReminderAlert {
   urgency: TaskReminderUrgency;
   lastRemindedAt?: string;
   reminderCount: number;
+  isAdvanceNotice?: boolean;
 }
 
 export interface TaskReminderSummary {
@@ -332,12 +334,15 @@ export function scanTaskReminders(tasks: TaskItem[], windowDays: number = 7): Ta
   tasks.forEach((task) => {
     if (task.status === 'Đã hoàn thành' || task.status === 'Hủy') return;
     const daysRemaining = getDaysDiffFromTodayVN(task.dueDate);
-    if (daysRemaining === null || daysRemaining > windowDays) return;
+    const noticeDays = normalizeAdvanceNoticeDays(task.advanceNoticeDays);
+    const effectiveWindow = Math.max(windowDays, noticeDays);
+    if (daysRemaining === null || daysRemaining > effectiveWindow) return;
 
+    const isAdvanceNotice = noticeDays > 0 && daysRemaining > 0 && daysRemaining <= noticeDays;
     let urgency: TaskReminderUrgency = 'UPCOMING';
     if (daysRemaining < 0) urgency = 'OVERDUE';
     else if (daysRemaining === 0) urgency = 'DUE_TODAY';
-    else if (daysRemaining <= 3) urgency = 'DUE_SOON';
+    else if (daysRemaining <= 3 || isAdvanceNotice) urgency = 'DUE_SOON';
 
     const log = reminderMap[task.id];
     alerts.push({
@@ -345,7 +350,8 @@ export function scanTaskReminders(tasks: TaskItem[], windowDays: number = 7): Ta
       daysRemaining,
       urgency,
       lastRemindedAt: log?.lastRemindedAt,
-      reminderCount: log?.count || 0
+      reminderCount: log?.count || 0,
+      isAdvanceNotice
     });
   });
 

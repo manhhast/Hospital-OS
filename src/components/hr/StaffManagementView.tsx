@@ -3033,8 +3033,119 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({ onShow
                       </div>
                     </div>
 
-                    {/* Staff List Table inside Department */}
-                    <div className="overflow-x-auto">
+                    {/* Mobile Staff Cards inside Department (<768px) */}
+                    <div className="md:hidden divide-y divide-[#DFE7F0] dark:divide-slate-800">
+                      {deptStaffList.map((staff, idx) => (
+                        <div key={`m-${staff.userId}-${idx}`} className="p-3.5 space-y-2.5">
+                          <div className="flex items-start justify-between gap-2">
+                            <button
+                              type="button"
+                              onClick={() => handleOpenDetailModal(staff, 'profile')}
+                              className="flex items-center gap-2.5 text-left min-w-0 flex-1 cursor-pointer"
+                            >
+                              <div className="w-10 h-10 rounded-lg overflow-hidden shrink-0 border border-[#DFE7F0] dark:border-slate-700 bg-[#EAF4FF] dark:bg-blue-950 flex items-center justify-center text-xs font-bold text-[#155A9C] dark:text-blue-300">
+                                {staff.avatar ? (
+                                  <img
+                                    src={staff.avatar}
+                                    alt={staff.fullName}
+                                    className="w-full h-full object-cover"
+                                    onError={(e) => {
+                                      (e.target as HTMLElement).style.display = 'none';
+                                    }}
+                                  />
+                                ) : (
+                                  staff.fullName.charAt(0) || 'NV'
+                                )}
+                              </div>
+                              <div className="min-w-0">
+                                <div className="font-bold text-sm text-[#263445] dark:text-white truncate">{staff.fullName}</div>
+                                <div className="text-[11px] text-[#718096] dark:text-slate-400 truncate">
+                                  {staff.title} · {staff.role}
+                                </div>
+                              </div>
+                            </button>
+                            <div className="shrink-0">{getEmploymentStatusBadge(staff.currentStatus)}</div>
+                          </div>
+
+                          <div className="grid grid-cols-2 gap-2 text-[11px] bg-[#F4F7FB] dark:bg-slate-800/60 p-2.5 rounded-lg border border-[#DFE7F0]/70 dark:border-slate-700/70">
+                            <div className="min-w-0">
+                              <span className="text-[#718096] block text-[10px]">Phòng &amp; Chuyên môn</span>
+                              <span className="font-semibold text-[#263445] dark:text-slate-200 block truncate">
+                                {staff.room || 'Phòng chung khoa'}
+                              </span>
+                              <span className="text-[#718096] dark:text-slate-400 block truncate">
+                                {staff.educationLevel ? `${staff.educationLevel} · ` : ''}{staff.specialty}
+                              </span>
+                            </div>
+                            <div className="min-w-0 text-right">
+                              <span className="text-[#718096] block text-[10px]">Liên hệ &amp; Thâm niên</span>
+                              {staff.phone && (
+                                <span className="font-mono font-semibold text-[#263445] dark:text-slate-200 block truncate">
+                                  {normalizeVietnamesePhone(staff.phone)}
+                                </span>
+                              )}
+                              <span className="text-[#718096] dark:text-slate-400 block">
+                                {staff.joinDate ? `${formatDateVN(staff.joinDate)} (${staff.experienceYears} năm)` : `${staff.experienceYears} năm`}
+                              </span>
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => handleOpenDetailModal(staff, 'profile')}
+                              className="min-h-[38px] px-2.5 py-1.5 bg-[#EAF4FF] text-[#155A9C] dark:bg-blue-950/60 dark:text-blue-300 rounded-lg text-xs font-semibold border border-[#1976D2]/20"
+                            >
+                              Chi tiết
+                            </button>
+                            {canManageStaffTarget(actorAccess, 'rbac', staff, rooms) && (
+                              <button
+                                type="button"
+                                onClick={() => handleOpenDetailModal(staff, 'permissions')}
+                                className="min-h-[38px] px-2.5 py-1.5 bg-purple-50 text-purple-700 dark:bg-purple-950/60 dark:text-purple-300 rounded-lg text-xs font-semibold inline-flex items-center gap-1 border border-purple-200 dark:border-purple-800"
+                              >
+                                <ShieldCheck className="w-3.5 h-3.5" /> Phân quyền
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => setHistoryViewingStaff(staff)}
+                              className="min-h-[38px] px-2.5 py-1.5 bg-[#F4F7FB] text-[#263445] dark:bg-slate-800 dark:text-slate-300 rounded-lg text-xs font-semibold inline-flex items-center gap-1 border border-[#DFE7F0] dark:border-slate-700"
+                            >
+                              <History className="w-3.5 h-3.5 text-[#1976D2]" /> Lịch sử
+                            </button>
+                            {canManageStaffTarget(actorAccess, 'edit', staff, rooms) && (
+                              <button
+                                type="button"
+                                onClick={() => setEditingStaff({
+                                  ...staff,
+                                  title: staff.title?.trim() ? staff.title : 'Nhân viên',
+                                  joinDate: staff.joinDate ? formatDateVN(staff.joinDate, '') : '',
+                                  experienceYears: staff.joinDate ? calculateYearsOfService(staff.joinDate, staff.experienceYears) : staff.experienceYears
+                                })}
+                                className="min-h-[38px] px-2.5 py-1.5 bg-[#EAF4FF] text-[#155A9C] dark:bg-blue-950/60 dark:text-blue-300 rounded-lg text-xs font-semibold inline-flex items-center gap-1 border border-[#DFE7F0] dark:border-blue-800"
+                              >
+                                <Edit3 className="w-3 h-3" /> Sửa
+                              </button>
+                            )}
+                            {canManageStaffTarget(actorAccess, 'delete', staff, rooms) && (
+                              <button
+                                type="button"
+                                onClick={() => setDeleteConfirmStaff(staff)}
+                                title="Xóa nhân viên"
+                                aria-label="Xóa nhân viên"
+                                className="min-w-[38px] min-h-[38px] ml-auto inline-flex items-center justify-center text-rose-600 bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/40 dark:text-rose-400 rounded-lg border border-rose-200 dark:border-rose-900"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+
+                    {/* Staff List Table inside Department (Desktop >=768px) */}
+                    <div className="hidden md:block overflow-x-auto">
                       <table className="w-full text-left text-xs text-[#263445] dark:text-slate-300">
                         <thead className="bg-[#F4F7FB] dark:bg-slate-800/60 text-[#718096] dark:text-slate-300 font-bold uppercase tracking-wider text-[11px] border-b border-[#DFE7F0] dark:border-slate-800">
                           <tr>

@@ -306,6 +306,8 @@ const TaskService = {
         level: taskData.level || "Chung",
         recurrence: taskData.recurrence || "Không",
         recurrenceCount: taskData.recurrenceCount || 0,
+        recurrenceInterval: taskData.recurrenceInterval || (taskData.recurrence && taskData.recurrence !== "Không" ? 1 : 0),
+        advanceNoticeDays: taskData.advanceNoticeDays || 0,
         notes: Utils.sanitizeInput(taskData.notes || "")
       };
 

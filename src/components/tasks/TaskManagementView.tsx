@@ -1,8 +1,8 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { 
-  Plus, Search, Filter, Download, Upload, Trash2, CheckCircle2, 
+  Plus, Minus, Repeat, Search, Filter, Download, Upload, Trash2, CheckCircle2, 
   Copy, Edit2, Calendar as CalendarIcon, LayoutList, Kanban, 
-  MoreVertical, FileSpreadsheet, FileText, RefreshCw, X, ArrowUpDown, 
+  MoreVertical, FileSpreadsheet, FileText, RefreshCw, RotateCcw, X, ArrowUpDown, 
   AlertCircle, ChevronLeft, ChevronRight, Eye, Paperclip, Send, BellRing, Clock, AlertTriangle
 } from 'lucide-react';
 import { exportObjectsToXlsxFile, readSpreadsheetFileToObjects } from '../../utils/excelWorkbook';
@@ -17,6 +17,15 @@ import {
   formatDaysRemainingLabel,
   dispatchTaskReminder
 } from '../../utils/operationalAlerts';
+import {
+  compareTasksIncompleteFirst,
+  computeAdvanceNoticeStartDate,
+  computeNextRecurrenceDueDate,
+  formatTaskRecurrenceBadge,
+  getRecurrenceUnitLabel,
+  normalizeAdvanceNoticeDays,
+  normalizeRecurrenceInterval
+} from '../../utils/taskRecurrence';
 
 interface TaskManagementViewProps {
   tasks: TaskItem[];
@@ -58,8 +67,7 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
   const users = storageService.getUsers();
   const currentUser = storageService.getCurrentUser();
 
-  // Form State for Create / Edit
-  const [formData, setFormData] = useState<Partial<TaskItem>>({
+  const createDefaultFormData = (): Partial<TaskItem> => ({
     title: '',
     description: '',
     dueDate: getTodayISODateVN(),
@@ -72,8 +80,47 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
     level: 'Bộ phận Xét nghiệm',
     recurrence: 'Không',
     recurrenceCount: 0,
+    recurrenceInterval: 1,
+    advanceNoticeDays: 0,
     notes: ''
   });
+
+  // Form State for Create / Edit
+  const [formData, setFormData] = useState<Partial<TaskItem>>(createDefaultFormData);
+  const [recurrenceIntervalInput, setRecurrenceIntervalInput] = useState<string>('1');
+  const [advanceNoticeInput, setAdvanceNoticeInput] = useState<string>('0');
+
+  useEffect(() => {
+    if (isCreateOpen && !editingTask) {
+      setFormData(createDefaultFormData());
+      setRecurrenceIntervalInput('1');
+      setAdvanceNoticeInput('0');
+    }
+  }, [isCreateOpen]);
+
+  const openEditTaskModal = (task: TaskItem) => {
+    const normalizedInterval =
+      task.recurrence !== 'Không'
+        ? normalizeRecurrenceInterval(task.recurrence, task.recurrenceInterval)
+        : 1;
+    const normalizedNotice = normalizeAdvanceNoticeDays(task.advanceNoticeDays);
+    setEditingTask(task);
+    setFormData({
+      ...task,
+      recurrenceInterval: normalizedInterval,
+      advanceNoticeDays: normalizedNotice
+    });
+    setRecurrenceIntervalInput(String(normalizedInterval));
+    setAdvanceNoticeInput(String(normalizedNotice));
+  };
+
+  const closeTaskModal = () => {
+    setEditingTask(null);
+    setFormData(createDefaultFormData());
+    setRecurrenceIntervalInput('1');
+    setAdvanceNoticeInput('0');
+    onCloseCreateModal();
+  };
 
   const taskReminderSummary = useMemo(() => scanTaskReminders(tasks, 7), [tasks, reminderTick]);
   const reminderByTaskId = useMemo(() => {
@@ -110,18 +157,7 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
       }
 
       return matchesSearch && matchesStatus && matchesPriority && matchesType && matchesDeadline;
-    }).sort((a, b) => {
-      let comparison = 0;
-      if (sortBy === 'dueDate') {
-        comparison = a.dueDate.localeCompare(b.dueDate);
-      } else if (sortBy === 'createdDate') {
-        comparison = a.createdDate.localeCompare(b.createdDate);
-      } else if (sortBy === 'priority') {
-        const priorityOrder: Record<TaskPriority, number> = { 'Khẩn cấp': 4, 'Cao': 3, 'Trung bình': 2, 'Thấp': 1 };
-        comparison = priorityOrder[b.priority] - priorityOrder[a.priority];
-      }
-      return sortOrder === 'asc' ? comparison : -comparison;
-    });
+    }).sort((a, b) => compareTasksIncompleteFirst(a, b, sortBy, sortOrder));
   }, [tasks, searchQuery, selectedStatus, selectedPriority, selectedType, deadlineFilter, sortBy, sortOrder]);
 
   // Paginated data
@@ -149,9 +185,17 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
   // Quick Complete Toggle
   const handleToggleComplete = (task: TaskItem) => {
     const newStatus: TaskStatus = task.status === 'Đã hoàn thành' ? 'Chờ xử lý' : 'Đã hoàn thành';
-    storageService.saveTask({ ...task, status: newStatus });
+    const { nextCycleTask } = storageService.saveTaskWithRecurrence({ ...task, status: newStatus });
     onTasksUpdated();
-    onShowToast('Cập nhật trạng thái', `Công việc ${task.id} đã chuyển sang "${newStatus}"`, 'success');
+    if (nextCycleTask) {
+      onShowToast(
+        'Hoàn thành & Chuyển chu kỳ tiếp theo',
+        `Công việc "${task.title}" đã hoàn thành. Hệ thống tự động tạo chu kỳ mới (${nextCycleTask.id}) hạn ${formatDateVN(nextCycleTask.dueDate)}.`,
+        'success'
+      );
+    } else {
+      onShowToast('Cập nhật trạng thái', `Công việc ${task.id} đã chuyển sang "${newStatus}"`, 'success');
+    }
   };
 
   // Bulk Complete
@@ -226,6 +270,15 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
       return;
     }
 
+    const recurrenceValue = (formData.recurrence as TaskRecurrence) || 'Không';
+    const recurrenceInterval =
+      recurrenceValue === 'Không'
+        ? 0
+        : normalizeRecurrenceInterval(recurrenceValue, recurrenceIntervalInput || formData.recurrenceInterval);
+    const advanceNoticeDays = normalizeAdvanceNoticeDays(
+      advanceNoticeInput === '' ? formData.advanceNoticeDays : advanceNoticeInput
+    );
+
     const taskToSave: TaskItem = {
       id: editingTask ? editingTask.id : '',
       title: formData.title || '',
@@ -241,17 +294,26 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
       priority: (formData.priority as TaskPriority) || 'Trung bình',
       status: (formData.status as TaskStatus) || 'Chờ xử lý',
       level: formData.level || 'Chung',
-      recurrence: (formData.recurrence as TaskRecurrence) || 'Không',
-      recurrenceCount: formData.recurrenceCount || 0,
+      recurrence: recurrenceValue,
+      recurrenceCount: recurrenceValue === 'Không' ? 0 : formData.recurrenceCount || 0,
+      recurrenceInterval,
+      advanceNoticeDays,
       notes: formData.notes || '',
       attachments: editingTask ? editingTask.attachments : []
     };
 
-    storageService.saveTask(taskToSave);
+    const { nextCycleTask } = storageService.saveTaskWithRecurrence(taskToSave);
     onTasksUpdated();
-    onShowToast('Thành công', editingTask ? 'Đã cập nhật công việc' : 'Đã tạo công việc mới', 'success');
-    setEditingTask(null);
-    onCloseCreateModal();
+    if (nextCycleTask) {
+      onShowToast(
+        'Cập nhật & Chuyển chu kỳ tiếp theo',
+        `Đã lưu "${taskToSave.title}" và tự động tạo chu kỳ mới (${nextCycleTask.id}) hạn ${formatDateVN(nextCycleTask.dueDate)}.`,
+        'success'
+      );
+    } else {
+      onShowToast('Thành công', editingTask ? 'Đã cập nhật công việc' : 'Đã tạo công việc mới', 'success');
+    }
+    closeTaskModal();
   };
 
   // Export to Excel (.xlsx)
@@ -262,13 +324,14 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
         'Tiêu đề': t.title,
         'Mô tả': t.description,
         'Ngày hạn': t.dueDate,
+        'Báo trước (ngày)': normalizeAdvanceNoticeDays(t.advanceNoticeDays),
         'Người phụ trách': t.assignee,
         'Email': t.assigneeEmail,
         'Loại': t.taskType,
         'Độ ưu tiên': t.priority,
         'Trạng thái': t.status,
         'Bộ phận': t.level,
-        'Lặp': t.recurrence,
+        'Lặp': formatTaskRecurrenceBadge(t.recurrence, t.recurrenceInterval) || 'Không',
         'Ghi chú': t.notes
       }));
 
@@ -506,7 +569,7 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
         </div>
 
         {/* Filter Dropdowns */}
-        <div className="flex items-center space-x-2.5 overflow-x-auto pb-0.5 text-xs">
+        <div className="grid grid-cols-1 sm:flex sm:flex-wrap sm:items-center gap-2 text-xs">
           <span className="font-semibold text-[#718096] shrink-0 flex items-center">
             <Filter className="w-3.5 h-3.5 mr-1" /> Lọc:
           </span>
@@ -514,7 +577,7 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
           <select
             value={selectedStatus}
             onChange={(e) => setSelectedStatus(e.target.value)}
-            className="px-2.5 py-1.5 bg-[#F4F7FB] dark:bg-slate-800 border border-[#DFE7F0] dark:border-slate-700 rounded-lg text-[#263445] dark:text-slate-200 focus:outline-none focus:border-[#1976D2]"
+            className="w-full sm:w-auto min-h-[40px] md:min-h-0 px-2.5 py-1.5 bg-[#F4F7FB] dark:bg-slate-800 border border-[#DFE7F0] dark:border-slate-700 rounded-lg text-[#263445] dark:text-slate-200 focus:outline-none focus:border-[#1976D2]"
           >
             <option value="ALL">Tất cả Trạng thái</option>
             <option value="Chờ xử lý">Chờ xử lý</option>
@@ -526,7 +589,7 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
           <select
             value={selectedPriority}
             onChange={(e) => setSelectedPriority(e.target.value)}
-            className="px-2.5 py-1.5 bg-[#F4F7FB] dark:bg-slate-800 border border-[#DFE7F0] dark:border-slate-700 rounded-lg text-[#263445] dark:text-slate-200 focus:outline-none focus:border-[#1976D2]"
+            className="w-full sm:w-auto min-h-[40px] md:min-h-0 px-2.5 py-1.5 bg-[#F4F7FB] dark:bg-slate-800 border border-[#DFE7F0] dark:border-slate-700 rounded-lg text-[#263445] dark:text-slate-200 focus:outline-none focus:border-[#1976D2]"
           >
             <option value="ALL">Tất cả Độ ưu tiên</option>
             <option value="Khẩn cấp">Khẩn cấp</option>
@@ -538,7 +601,7 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
           <select
             value={selectedType}
             onChange={(e) => setSelectedType(e.target.value)}
-            className="px-2.5 py-1.5 bg-[#F4F7FB] dark:bg-slate-800 border border-[#DFE7F0] dark:border-slate-700 rounded-lg text-[#263445] dark:text-slate-200 focus:outline-none focus:border-[#1976D2]"
+            className="w-full sm:w-auto min-h-[40px] md:min-h-0 px-2.5 py-1.5 bg-[#F4F7FB] dark:bg-slate-800 border border-[#DFE7F0] dark:border-slate-700 rounded-lg text-[#263445] dark:text-slate-200 focus:outline-none focus:border-[#1976D2]"
           >
             <option value="ALL">Tất cả Loại công việc</option>
             <option value="Xét nghiệm khẩn">Xét nghiệm khẩn</option>
@@ -555,22 +618,22 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
 
       {/* Bulk Operations Toolbar */}
       {selectedTaskIds.length > 0 && (
-        <div className="bg-[#EAF4FF] dark:bg-blue-950/50 border border-[#1976D2]/30 dark:border-blue-800 rounded-xl p-3 flex items-center justify-between animate-in slide-in-from-top-2">
+        <div className="bg-[#EAF4FF] dark:bg-blue-950/50 border border-[#1976D2]/30 dark:border-blue-800 rounded-xl p-3 flex flex-wrap items-center justify-between gap-2.5 animate-in slide-in-from-top-2">
           <div className="flex items-center space-x-2 text-xs text-[#155A9C] dark:text-blue-200 font-semibold">
-            <CheckCircle2 className="w-4 h-4 text-[#1976D2]" />
+            <CheckCircle2 className="w-4 h-4 text-[#1976D2] shrink-0" />
             <span>Đã chọn {selectedTaskIds.length} công việc</span>
           </div>
 
-          <div className="flex items-center space-x-2">
+          <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
             <button
               onClick={handleBulkComplete}
-              className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-semibold transition-colors"
+              className="flex-1 sm:flex-none min-h-[40px] md:min-h-0 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-semibold transition-colors cursor-pointer"
             >
               Hoàn thành hàng loạt
             </button>
             <button
               onClick={handleBulkDelete}
-              className="px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-xs font-semibold transition-colors"
+              className="flex-1 sm:flex-none min-h-[40px] md:min-h-0 px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-xs font-semibold transition-colors cursor-pointer"
             >
               Xóa hàng loạt
             </button>
@@ -578,10 +641,182 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
         </div>
       )}
 
-      {/* VIEW 1: TABLE VIEW */}
+      {/* VIEW 1: TABLE VIEW (Mobile Cards + Desktop Table) */}
       {viewMode === 'table' && (
         <div className="bg-white dark:bg-slate-900 rounded-xl border border-[#DFE7F0] dark:border-slate-800 shadow-2xs overflow-hidden">
-          <div className="overflow-x-auto">
+          {/* Mobile Task Cards (<768px) */}
+          <div className="md:hidden divide-y divide-[#DFE7F0] dark:divide-slate-800">
+            {paginatedTasks.length === 0 ? (
+              <div className="text-center py-12 px-4 text-xs text-[#718096]">
+                <AlertCircle className="w-8 h-8 mx-auto mb-2 text-slate-300" />
+                Không tìm thấy công việc nào phù hợp.
+              </div>
+            ) : (
+              paginatedTasks.map((task) => {
+                const isSelected = selectedTaskIds.includes(task.id);
+                const isDone = task.status === 'Đã hoàn thành' || task.status === 'Hủy';
+                const days = getDaysDiffFromTodayVN(task.dueDate);
+                const advanceDays = normalizeAdvanceNoticeDays(task.advanceNoticeDays);
+                const rInfo = reminderByTaskId.get(task.id);
+                const showCountdown = !isDone && days !== null && (days <= 7 || days <= advanceDays);
+
+                return (
+                  <div
+                    key={task.id}
+                    className={`p-3.5 space-y-2.5 transition-colors ${
+                      isSelected
+                        ? 'bg-[#EAF4FF]/70 dark:bg-blue-950/25'
+                        : isDone
+                        ? 'bg-slate-50/70 dark:bg-slate-900/40 opacity-80'
+                        : ''
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                        <input
+                          type="checkbox"
+                          checked={isSelected}
+                          onChange={() => handleSelectOne(task.id)}
+                          aria-label={`Chọn công việc ${task.title}`}
+                          className="mt-1 w-4 h-4 rounded border-[#DFE7F0] shrink-0"
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-1.5 mb-1">
+                            <span className="font-mono text-[10px] text-[#718096] bg-[#F4F7FB] border border-[#DFE7F0] dark:border-slate-700 dark:bg-slate-800 px-1.5 py-0.5 rounded">
+                              {task.id}
+                            </span>
+                            {task.recurrence !== 'Không' && (
+                              <span className="text-[10px] bg-[#EAF4FF] text-[#155A9C] dark:bg-blue-950/60 dark:text-blue-300 px-1.5 py-0.5 rounded font-semibold">
+                                {formatTaskRecurrenceBadge(task.recurrence, task.recurrenceInterval)}
+                              </span>
+                            )}
+                            <span className={`px-1.5 py-0.5 text-[10px] font-bold rounded ${getPriorityBadge(task.priority)}`}>
+                              {task.priority}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setDetailTask(task)}
+                            className="text-left text-sm font-bold text-[#263445] dark:text-slate-100 hover:text-[#1976D2] dark:hover:text-blue-400 leading-snug break-words"
+                          >
+                            {task.title}
+                          </button>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleToggleComplete(task)}
+                        className={`px-2.5 py-1 min-h-[34px] text-[11px] font-semibold rounded-lg shrink-0 transition-transform active:scale-95 ${getStatusBadge(task.status)}`}
+                      >
+                        {task.status}
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2 text-xs bg-[#F4F7FB] dark:bg-slate-800/60 rounded-lg p-2.5 border border-[#DFE7F0]/70 dark:border-slate-700/70">
+                      <div className="min-w-0">
+                        <div className="text-[10px] text-[#718096] dark:text-slate-400">Phụ trách · Loại</div>
+                        <div className="font-semibold text-[#263445] dark:text-slate-100 truncate">{task.assignee}</div>
+                        <div className="text-[11px] text-[#718096] truncate">{task.taskType}</div>
+                      </div>
+                      <div className="min-w-0 text-right tabular-nums">
+                        <div className="text-[10px] text-[#718096] dark:text-slate-400">Ngày hạn</div>
+                        <div className={`font-bold ${!isDone && days !== null && days < 0 ? 'text-rose-600 dark:text-rose-400' : 'text-[#263445] dark:text-slate-100'}`}>
+                          {formatDateVN(task.dueDate)}
+                        </div>
+                        {showCountdown && (
+                          <div className={`text-[10px] font-bold ${
+                            days < 0 ? 'text-rose-600 dark:text-rose-400' :
+                            days === 0 ? 'text-amber-600 dark:text-amber-400' :
+                            'text-[#1976D2] dark:text-blue-400'
+                          }`}>
+                            {formatDaysRemainingLabel(days)}
+                          </div>
+                        )}
+                        {!isDone && advanceDays > 0 && (
+                          <div className="text-[10px] text-[#718096] dark:text-slate-400">
+                            Báo trước {advanceDays} ngày{rInfo?.lastRemindedAt ? ` · Đã nhắc (${rInfo.reminderCount})` : ''}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-end gap-1.5 pt-0.5">
+                      {!isDone && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => handleToggleComplete(task)}
+                            className="inline-flex items-center gap-1 min-h-[38px] px-2.5 py-1.5 rounded-lg bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:bg-emerald-950/50 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 text-xs font-semibold cursor-pointer"
+                          >
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            <span>Hoàn thành</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleSendSingleReminder(task)}
+                            className="inline-flex items-center justify-center min-w-[38px] min-h-[38px] rounded-lg bg-[#EAF4FF] text-[#155A9C] hover:bg-blue-100 dark:bg-blue-950/50 dark:text-blue-300 border border-[#1976D2]/20"
+                            title="Gửi nhắc việc qua Telegram / In-App"
+                            aria-label="Gửi nhắc việc qua Telegram / In-App"
+                          >
+                            <BellRing className="w-4 h-4" />
+                          </button>
+                        </>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setDetailTask(task)}
+                        className="inline-flex items-center justify-center min-w-[38px] min-h-[38px] rounded-lg bg-[#F4F7FB] text-[#263445] hover:bg-[#EAF4FF] dark:bg-slate-800 dark:text-slate-200 border border-[#DFE7F0] dark:border-slate-700"
+                        title="Xem chi tiết"
+                        aria-label="Xem chi tiết"
+                      >
+                        <Eye className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => openEditTaskModal(task)}
+                        className="inline-flex items-center justify-center min-w-[38px] min-h-[38px] rounded-lg bg-amber-50 text-amber-700 hover:bg-amber-100 dark:bg-amber-950/40 dark:text-amber-300 border border-amber-200 dark:border-amber-800/60"
+                        title="Sửa nhanh"
+                        aria-label="Sửa nhanh"
+                      >
+                        <Edit2 className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDuplicate(task)}
+                        className="inline-flex items-center justify-center min-w-[38px] min-h-[38px] rounded-lg bg-[#F4F7FB] text-[#155A9C] hover:bg-[#EAF4FF] dark:bg-slate-800 dark:text-sky-300 border border-[#DFE7F0] dark:border-slate-700"
+                        title="Nhân bản"
+                        aria-label="Nhân bản"
+                      >
+                        <Copy className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onConfirmAction(
+                            'Xóa công việc',
+                            `Bạn có chắc chắn muốn xóa "${task.title}"?`,
+                            () => {
+                              storageService.deleteTask(task.id);
+                              onTasksUpdated();
+                              onShowToast('Đã xóa', 'Công việc đã được xóa', 'warning');
+                            },
+                            true
+                          );
+                        }}
+                        className="inline-flex items-center justify-center min-w-[38px] min-h-[38px] rounded-lg bg-rose-50 text-rose-600 hover:bg-rose-100 dark:bg-rose-950/40 dark:text-rose-400 border border-rose-200 dark:border-rose-900/60"
+                        title="Xóa"
+                        aria-label="Xóa"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+
+          <div className="hidden md:block overflow-x-auto">
             <table className="w-full text-left text-xs text-[#263445] dark:text-slate-200">
               <thead className="bg-[#F4F7FB] dark:bg-slate-800/80 text-[#263445] dark:text-slate-300 uppercase font-bold text-[11px] border-b border-[#DFE7F0] dark:border-slate-800">
                 <tr>
@@ -614,10 +849,17 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
                 ) : (
                   paginatedTasks.map((task) => {
                     const isSelected = selectedTaskIds.includes(task.id);
+                    const isDone = task.status === 'Đã hoàn thành' || task.status === 'Hủy';
                     return (
                       <tr 
                         key={task.id} 
-                        className={`hover:bg-[#EAF4FF]/70 dark:hover:bg-slate-800/50 transition-colors ${isSelected ? 'bg-[#EAF4FF] dark:bg-blue-950/20' : ''}`}
+                        className={`hover:bg-[#EAF4FF]/70 dark:hover:bg-slate-800/50 transition-colors ${
+                          isSelected
+                            ? 'bg-[#EAF4FF] dark:bg-blue-950/20'
+                            : isDone
+                            ? 'bg-slate-50/70 dark:bg-slate-900/40 opacity-75'
+                            : ''
+                        }`}
                       >
                         <td className="py-2.5 px-3">
                           <input
@@ -634,7 +876,7 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
                             </span>
                             {task.recurrence !== 'Không' && (
                               <span className="text-[10px] bg-[#EAF4FF] text-[#155A9C] dark:bg-blue-950/60 dark:text-blue-300 px-1.5 py-0.5 rounded font-semibold">
-                                {task.recurrence}
+                                {formatTaskRecurrenceBadge(task.recurrence, task.recurrenceInterval)}
                               </span>
                             )}
                           </div>
@@ -657,19 +899,26 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
                           {(() => {
                             const isDone = task.status === 'Đã hoàn thành' || task.status === 'Hủy';
                             const days = getDaysDiffFromTodayVN(task.dueDate);
+                            const advanceDays = normalizeAdvanceNoticeDays(task.advanceNoticeDays);
                             const rInfo = reminderByTaskId.get(task.id);
+                            const showCountdown = !isDone && days !== null && (days <= 7 || days <= advanceDays);
                             return (
                               <div className="space-y-0.5">
                                 <span className={!isDone && days !== null && days < 0 ? 'text-rose-600 dark:text-rose-400 font-bold' : 'text-[#263445] dark:text-slate-200'}>
                                   {formatDateVN(task.dueDate)}
                                 </span>
-                                {!isDone && days !== null && days <= 7 && (
+                                {showCountdown && (
                                   <div className={`text-[10px] font-bold ${
                                     days < 0 ? 'text-rose-600 dark:text-rose-400' :
                                     days === 0 ? 'text-amber-600 dark:text-amber-400' :
                                     'text-[#1976D2] dark:text-blue-400'
                                   }`}>
                                     {formatDaysRemainingLabel(days)}
+                                  </div>
+                                )}
+                                {!isDone && advanceDays > 0 && (
+                                  <div className="text-[10px] text-[#718096] dark:text-slate-400">
+                                    Báo trước {advanceDays} ngày
                                   </div>
                                 )}
                                 {rInfo?.lastRemindedAt && (
@@ -699,13 +948,22 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
 
                         <td className="py-2.5 px-3 text-right space-x-1 whitespace-nowrap">
                           {task.status !== 'Đã hoàn thành' && task.status !== 'Hủy' && (
-                            <button
-                              onClick={() => handleSendSingleReminder(task)}
-                              className="p-1.5 text-[#718096] hover:text-[#1976D2] hover:bg-[#EAF4FF] dark:hover:bg-slate-800 rounded-md transition-colors cursor-pointer"
-                              title="Gửi nhắc việc qua Telegram / In-App"
-                            >
-                              <BellRing className="w-4 h-4" />
-                            </button>
+                            <>
+                              <button
+                                onClick={() => handleToggleComplete(task)}
+                                className="p-1.5 text-emerald-600 hover:text-emerald-700 hover:bg-emerald-50 dark:text-emerald-400 dark:hover:bg-emerald-950/40 rounded-md transition-colors cursor-pointer"
+                                title="Đánh dấu hoàn thành"
+                              >
+                                <CheckCircle2 className="w-4 h-4" />
+                              </button>
+                              <button
+                                onClick={() => handleSendSingleReminder(task)}
+                                className="p-1.5 text-[#718096] hover:text-[#1976D2] hover:bg-[#EAF4FF] dark:hover:bg-slate-800 rounded-md transition-colors cursor-pointer"
+                                title="Gửi nhắc việc qua Telegram / In-App"
+                              >
+                                <BellRing className="w-4 h-4" />
+                              </button>
+                            </>
                           )}
                           <button
                             onClick={() => setDetailTask(task)}
@@ -715,10 +973,7 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
                             <Eye className="w-4 h-4" />
                           </button>
                           <button
-                            onClick={() => {
-                              setEditingTask(task);
-                              setFormData(task);
-                            }}
+                            onClick={() => openEditTaskModal(task)}
                             className="p-1.5 text-[#718096] hover:text-amber-600 hover:bg-amber-50 dark:hover:bg-slate-800 rounded-md transition-colors"
                             title="Sửa nhanh"
                           >
@@ -759,24 +1014,26 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
           </div>
 
           {/* Pagination Footer */}
-          <div className="py-2.5 px-3.5 bg-[#F4F7FB] dark:bg-slate-800/60 border-t border-[#DFE7F0] dark:border-slate-800 flex items-center justify-between text-xs text-[#718096]">
-            <span>Hiển thị {paginatedTasks.length} trên tổng số {filteredTasks.length} công việc</span>
+          <div className="py-2.5 px-3.5 bg-[#F4F7FB] dark:bg-slate-800/60 border-t border-[#DFE7F0] dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs text-[#718096]">
+            <span>Hiển thị {paginatedTasks.length} / {filteredTasks.length} công việc</span>
 
             <div className="flex items-center space-x-2">
               <button
                 disabled={currentPage === 1}
                 onClick={() => setCurrentPage(prev => Math.max(prev - 1, 1))}
-                className="p-1.5 rounded-md border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-900 disabled:opacity-40 hover:bg-[#EAF4FF] dark:hover:bg-slate-700"
+                className="min-w-[40px] min-h-[40px] md:min-w-0 md:min-h-0 flex items-center justify-center p-1.5 rounded-md border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-900 disabled:opacity-40 hover:bg-[#EAF4FF] dark:hover:bg-slate-700 cursor-pointer"
+                aria-label="Trang trước"
               >
                 <ChevronLeft className="w-4 h-4" />
               </button>
-              <span className="font-semibold text-[#263445] dark:text-slate-300">
+              <span className="font-semibold text-[#263445] dark:text-slate-300 tabular-nums">
                 Trang {currentPage} / {totalPages}
               </span>
               <button
                 disabled={currentPage === totalPages}
                 onClick={() => setCurrentPage(prev => Math.min(prev + 1, totalPages))}
-                className="p-1.5 rounded-md border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-900 disabled:opacity-40 hover:bg-[#EAF4FF] dark:hover:bg-slate-700"
+                className="min-w-[40px] min-h-[40px] md:min-w-0 md:min-h-0 flex items-center justify-center p-1.5 rounded-md border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-900 disabled:opacity-40 hover:bg-[#EAF4FF] dark:hover:bg-slate-700 cursor-pointer"
+                aria-label="Trang sau"
               >
                 <ChevronRight className="w-4 h-4" />
               </button>
@@ -810,9 +1067,16 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
                       className="bg-white dark:bg-slate-900 rounded-xl p-3.5 border border-[#DFE7F0] dark:border-slate-800 shadow-2xs hover:border-[#1976D2]/60 transition-all space-y-2 cursor-pointer"
                       onClick={() => setDetailTask(task)}
                     >
-                      <div className="flex items-center justify-between">
-                        <span className="text-[10px] font-mono text-[#718096]">{task.id}</span>
-                        <span className={`px-2 py-0.5 text-[10px] font-bold rounded ${getPriorityBadge(task.priority)}`}>
+                      <div className="flex items-center justify-between gap-1.5">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="text-[10px] font-mono text-[#718096]">{task.id}</span>
+                          {task.recurrence !== 'Không' && (
+                            <span className="text-[10px] bg-[#EAF4FF] text-[#155A9C] dark:bg-blue-950/60 dark:text-blue-300 px-1.5 py-0.5 rounded font-semibold truncate">
+                              {formatTaskRecurrenceBadge(task.recurrence, task.recurrenceInterval)}
+                            </span>
+                          )}
+                        </div>
+                        <span className={`px-2 py-0.5 text-[10px] font-bold rounded shrink-0 ${getPriorityBadge(task.priority)}`}>
                           {task.priority}
                         </span>
                       </div>
@@ -823,9 +1087,14 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
 
                       <p className="text-[11px] text-[#718096] line-clamp-2">{task.description}</p>
 
-                      <div className="pt-2 border-t border-[#DFE7F0]/70 dark:border-slate-800 flex items-center justify-between text-[11px] text-[#718096]">
-                        <span className="font-medium text-[#263445] dark:text-slate-300">{task.assignee}</span>
-                        <span>{task.dueDate}</span>
+                      <div className="pt-2 border-t border-[#DFE7F0]/70 dark:border-slate-800 flex items-center justify-between text-[11px] text-[#718096] gap-2">
+                        <span className="font-medium text-[#263445] dark:text-slate-300 truncate">{task.assignee}</span>
+                        <span className="tabular-nums shrink-0">
+                          {formatDateVN(task.dueDate)}
+                          {task.status !== 'Đã hoàn thành' && task.status !== 'Hủy' && normalizeAdvanceNoticeDays(task.advanceNoticeDays) > 0
+                            ? ` · Báo trước ${normalizeAdvanceNoticeDays(task.advanceNoticeDays)}d`
+                            : ''}
+                        </span>
                       </div>
                     </div>
                   ))}
@@ -838,163 +1107,404 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
 
       {/* CREATE / EDIT TASK MODAL */}
       {(isCreateOpen || editingTask) && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50 backdrop-blur-xs animate-in fade-in duration-150">
-          <div className="bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-[#DFE7F0] dark:border-slate-800 max-w-2xl w-full p-5 space-y-4 max-h-[90vh] overflow-y-auto">
-            <div className="flex items-center justify-between border-b border-[#DFE7F0] dark:border-slate-800 pb-3">
+        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4 bg-slate-900/50 backdrop-blur-xs animate-in fade-in duration-150">
+          <div className="bg-white dark:bg-slate-900 rounded-t-2xl sm:rounded-xl shadow-2xl border border-[#DFE7F0] dark:border-slate-800 max-w-2xl w-full flex flex-col max-h-[92dvh] overflow-hidden pb-safe sm:pb-0">
+            <div className="flex items-center justify-between border-b border-[#DFE7F0] dark:border-slate-800 px-4 sm:px-5 py-3.5 shrink-0">
               <h3 className="text-base font-bold text-[#263445] dark:text-slate-100">
                 {editingTask ? 'Chỉnh sửa công việc' : 'Tạo công việc mới'}
               </h3>
               <button 
-                onClick={() => {
-                  setEditingTask(null);
-                  onCloseCreateModal();
-                }}
-                className="text-[#718096] hover:text-[#263445] p-1 rounded-md hover:bg-[#F4F7FB]"
+                type="button"
+                onClick={closeTaskModal}
+                aria-label="Đóng"
+                className="min-w-[40px] min-h-[40px] sm:min-w-0 sm:min-h-0 flex items-center justify-center text-[#718096] hover:text-[#263445] dark:hover:text-slate-200 p-1.5 rounded-lg hover:bg-[#F4F7FB] dark:hover:bg-slate-800 cursor-pointer"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
-            <form onSubmit={handleSubmitForm} className="space-y-3.5 text-xs">
-              <div>
-                <label className="block font-semibold text-[#263445] dark:text-slate-200 mb-1">
-                  Tiêu đề công việc <span className="text-rose-500">*</span>
-                </label>
-                <input
-                  type="text"
-                  required
-                  placeholder="Ví dụ: Hội chẩn ca bệnh tim bẩm sinh Khoa Cấp Cứu..."
-                  value={formData.title || ''}
-                  onChange={(e) => setFormData({ ...formData, title: e.target.value })}
-                  className="w-full px-3 py-2 bg-[#F4F7FB] dark:bg-slate-800 border border-[#DFE7F0] dark:border-slate-700 rounded-lg text-[#263445] dark:text-slate-100 focus:outline-none focus:border-[#1976D2]"
-                />
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                <div>
-                  <label className="block font-semibold text-[#263445] dark:text-slate-200 mb-1">Loại công việc</label>
-                  <select
-                    value={formData.taskType}
-                    onChange={(e) => setFormData({ ...formData, taskType: e.target.value as TaskType })}
-                    className="w-full px-3 py-2 bg-[#F4F7FB] dark:bg-slate-800 border border-[#DFE7F0] dark:border-slate-700 rounded-lg text-[#263445] dark:text-slate-100 focus:outline-none focus:border-[#1976D2]"
-                  >
-                    <option value="Xét nghiệm khẩn">Xét nghiệm khẩn</option>
-                    <option value="Chẩn đoán hình ảnh">Chẩn đoán hình ảnh</option>
-                    <option value="Bảo trì thiết bị">Bảo trì thiết bị</option>
-                    <option value="Kiểm chuẩn ISO">Kiểm chuẩn ISO</option>
-                    <option value="Hội chẩn">Hội chẩn</option>
-                    <option value="Đào tạo">Đào tạo</option>
-                    <option value="Hành chính">Hành chính</option>
-                    <option value="Khác">Khác</option>
-                  </select>
-                </div>
-
+            <form onSubmit={handleSubmitForm} className="flex flex-col flex-1 min-h-0 text-xs">
+              <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-3.5">
                 <div>
                   <label className="block font-semibold text-[#263445] dark:text-slate-200 mb-1">
-                    Ngày hết hạn <span className="text-rose-500">*</span>
+                    Tiêu đề công việc <span className="text-rose-500">*</span>
                   </label>
                   <input
-                    type="date"
+                    type="text"
                     required
-                    value={formData.dueDate || ''}
-                    onChange={(e) => setFormData({ ...formData, dueDate: e.target.value })}
+                    placeholder="Ví dụ: Hội chẩn ca bệnh tim bẩm sinh Khoa Cấp Cứu..."
+                    value={formData.title || ''}
+                    onChange={(e) => setFormData({ ...formData, title: e.target.value })}
                     className="w-full px-3 py-2 bg-[#F4F7FB] dark:bg-slate-800 border border-[#DFE7F0] dark:border-slate-700 rounded-lg text-[#263445] dark:text-slate-100 focus:outline-none focus:border-[#1976D2]"
                   />
                 </div>
-              </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                <div>
-                  <label className="block font-semibold text-[#263445] dark:text-slate-200 mb-1">Người phụ trách</label>
-                  <select
-                    value={formData.assignee}
-                    onChange={(e) => {
-                      const selectedUser = users.find(u => u.name === e.target.value);
-                      setFormData({
-                        ...formData,
-                        assignee: e.target.value,
-                        assigneeEmail: selectedUser?.email || '',
-                        telegramChatId: selectedUser?.telegramChatId || ''
-                      });
-                    }}
-                    className="w-full px-3 py-2 bg-[#F4F7FB] dark:bg-slate-800 border border-[#DFE7F0] dark:border-slate-700 rounded-lg text-[#263445] dark:text-slate-100 focus:outline-none focus:border-[#1976D2]"
-                  >
-                    {users.map(u => (
-                      <option key={u.id} value={u.name}>{u.name} ({u.role})</option>
-                    ))}
-                  </select>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                  <div>
+                    <label className="block font-semibold text-[#263445] dark:text-slate-200 mb-1">Loại công việc</label>
+                    <select
+                      value={formData.taskType}
+                      onChange={(e) => setFormData({ ...formData, taskType: e.target.value as TaskType })}
+                      className="w-full px-3 py-2 bg-[#F4F7FB] dark:bg-slate-800 border border-[#DFE7F0] dark:border-slate-700 rounded-lg text-[#263445] dark:text-slate-100 focus:outline-none focus:border-[#1976D2]"
+                    >
+                      <option value="Xét nghiệm khẩn">Xét nghiệm khẩn</option>
+                      <option value="Chẩn đoán hình ảnh">Chẩn đoán hình ảnh</option>
+                      <option value="Bảo trì thiết bị">Bảo trì thiết bị</option>
+                      <option value="Kiểm chuẩn ISO">Kiểm chuẩn ISO</option>
+                      <option value="Hội chẩn">Hội chẩn</option>
+                      <option value="Đào tạo">Đào tạo</option>
+                      <option value="Hành chính">Hành chính</option>
+                      <option value="Khác">Khác</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block font-semibold text-[#263445] dark:text-slate-200 mb-1">
+                      Ngày hết hạn <span className="text-rose-500">*</span>
+                    </label>
+                    <input
+                      type="date"
+                      required
+                      value={formData.dueDate || ''}
+                      onChange={(e) => setFormData({ ...formData, dueDate: e.target.value })}
+                      className="w-full px-3 py-2 bg-[#F4F7FB] dark:bg-slate-800 border border-[#DFE7F0] dark:border-slate-700 rounded-lg text-[#263445] dark:text-slate-100 focus:outline-none focus:border-[#1976D2]"
+                    />
+                  </div>
                 </div>
 
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                  <div>
+                    <label className="block font-semibold text-[#263445] dark:text-slate-200 mb-1">Người phụ trách</label>
+                    <select
+                      value={formData.assignee}
+                      onChange={(e) => {
+                        const selectedUser = users.find(u => u.name === e.target.value);
+                        setFormData({
+                          ...formData,
+                          assignee: e.target.value,
+                          assigneeEmail: selectedUser?.email || '',
+                          telegramChatId: selectedUser?.telegramChatId || ''
+                        });
+                      }}
+                      className="w-full px-3 py-2 bg-[#F4F7FB] dark:bg-slate-800 border border-[#DFE7F0] dark:border-slate-700 rounded-lg text-[#263445] dark:text-slate-100 focus:outline-none focus:border-[#1976D2]"
+                    >
+                      {users.map(u => (
+                        <option key={u.id} value={u.name}>{u.name} ({u.role})</option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block font-semibold text-[#263445] dark:text-slate-200 mb-1">Mức độ ưu tiên</label>
+                    <select
+                      value={formData.priority}
+                      onChange={(e) => setFormData({ ...formData, priority: e.target.value as TaskPriority })}
+                      className="w-full px-3 py-2 bg-[#F4F7FB] dark:bg-slate-800 border border-[#DFE7F0] dark:border-slate-700 rounded-lg text-[#263445] dark:text-slate-100 focus:outline-none focus:border-[#1976D2]"
+                    >
+                      <option value="Khẩn cấp">Khẩn cấp</option>
+                      <option value="Cao">Cao</option>
+                      <option value="Trung bình">Trung bình</option>
+                      <option value="Thấp">Thấp</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                  <div>
+                    <label className="block font-semibold text-[#263445] dark:text-slate-200 mb-1">Trạng thái</label>
+                    <select
+                      value={formData.status}
+                      onChange={(e) => setFormData({ ...formData, status: e.target.value as TaskStatus })}
+                      className="w-full px-3 py-2 bg-[#F4F7FB] dark:bg-slate-800 border border-[#DFE7F0] dark:border-slate-700 rounded-lg text-[#263445] dark:text-slate-100 focus:outline-none focus:border-[#1976D2]"
+                    >
+                      <option value="Chờ xử lý">Chờ xử lý</option>
+                      <option value="Đang thực hiện">Đang thực hiện</option>
+                      <option value="Đã hoàn thành">Đã hoàn thành</option>
+                      <option value="Hủy">Hủy</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block font-semibold text-[#263445] dark:text-slate-200 mb-1">Lặp lại định kỳ</label>
+                    <select
+                      value={formData.recurrence}
+                      onChange={(e) => {
+                        const nextRecurrence = e.target.value as TaskRecurrence;
+                        const nextInterval =
+                          nextRecurrence === 'Không'
+                            ? 1
+                            : normalizeRecurrenceInterval(
+                                nextRecurrence,
+                                recurrenceIntervalInput || formData.recurrenceInterval || 1
+                              );
+                        setFormData({
+                          ...formData,
+                          recurrence: nextRecurrence,
+                          recurrenceInterval: nextInterval
+                        });
+                        setRecurrenceIntervalInput(String(nextInterval));
+                      }}
+                      className="w-full px-3 py-2 bg-[#F4F7FB] dark:bg-slate-800 border border-[#DFE7F0] dark:border-slate-700 rounded-lg text-[#263445] dark:text-slate-100 focus:outline-none focus:border-[#1976D2]"
+                    >
+                      <option value="Không">Không lặp lại</option>
+                      <option value="Hàng ngày">Theo ngày (Hàng ngày)</option>
+                      <option value="Hàng tuần">Theo tuần (Hàng tuần)</option>
+                      <option value="Hàng tháng">Theo tháng (Hàng tháng)</option>
+                    </select>
+                  </div>
+                </div>
+
+                {formData.recurrence && formData.recurrence !== 'Không' && (() => {
+                  const effectiveInterval = normalizeRecurrenceInterval(
+                    formData.recurrence,
+                    recurrenceIntervalInput === '' ? 1 : recurrenceIntervalInput
+                  );
+                  const unitLabel = getRecurrenceUnitLabel(formData.recurrence);
+                  const nextDueISO = computeNextRecurrenceDueDate(
+                    formData.dueDate,
+                    formData.recurrence,
+                    effectiveInterval
+                  );
+                  const scheduleLabel = formatTaskRecurrenceBadge(formData.recurrence, effectiveInterval);
+                  const quickIntervals =
+                    formData.recurrence === 'Hàng ngày'
+                      ? [1, 2, 3, 7]
+                      : formData.recurrence === 'Hàng tuần'
+                      ? [1, 2, 4]
+                      : [1, 3, 6, 12];
+
+                  const updateInterval = (val: number) => {
+                    const clamped = normalizeRecurrenceInterval(formData.recurrence, val);
+                    setRecurrenceIntervalInput(String(clamped));
+                    setFormData({ ...formData, recurrenceInterval: clamped });
+                  };
+
+                  return (
+                    <div className="p-3 rounded-lg bg-[#EAF4FF]/60 dark:bg-sky-950/30 border border-[#1976D2]/25 dark:border-sky-800/60 space-y-2.5 animate-in fade-in duration-150">
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="inline-flex items-center gap-1.5 font-semibold text-[#155A9C] dark:text-sky-300">
+                            <Repeat className="w-3.5 h-3.5 shrink-0" />
+                            <span>Chu kỳ lặp:</span>
+                          </span>
+                          <span className="text-[#263445] dark:text-slate-200 font-medium">Mỗi</span>
+                          <div className="inline-flex items-center rounded-lg border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-900 overflow-hidden shadow-2xs">
+                            <button
+                              type="button"
+                              onClick={() => updateInterval(effectiveInterval - 1)}
+                              disabled={effectiveInterval <= 1}
+                              className="px-2 py-1.5 text-[#263445] dark:text-slate-200 hover:bg-[#EAF4FF] dark:hover:bg-slate-800 disabled:opacity-40 transition-colors cursor-pointer"
+                              aria-label={`Giảm số ${unitLabel}`}
+                            >
+                              <Minus className="w-3.5 h-3.5" />
+                            </button>
+                            <input
+                              type="number"
+                              min={1}
+                              max={365}
+                              step={1}
+                              inputMode="numeric"
+                              aria-label={`Số ${unitLabel} lặp lại`}
+                              value={recurrenceIntervalInput}
+                              onChange={(e) => {
+                                const raw = e.target.value;
+                                setRecurrenceIntervalInput(raw);
+                                const num = Number(raw);
+                                if (raw !== '' && Number.isFinite(num) && num >= 1) {
+                                  setFormData({
+                                    ...formData,
+                                    recurrenceInterval: normalizeRecurrenceInterval(formData.recurrence, num)
+                                  });
+                                }
+                              }}
+                              onBlur={() => updateInterval(Number(recurrenceIntervalInput) || 1)}
+                              className="w-14 px-1.5 py-1.5 text-center font-bold tabular-nums text-[#0F355B] dark:text-sky-200 bg-transparent border-x border-[#DFE7F0] dark:border-slate-700 focus:outline-none"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => updateInterval(effectiveInterval + 1)}
+                              disabled={effectiveInterval >= 365}
+                              className="px-2 py-1.5 text-[#263445] dark:text-slate-200 hover:bg-[#EAF4FF] dark:hover:bg-slate-800 disabled:opacity-40 transition-colors cursor-pointer"
+                              aria-label={`Tăng số ${unitLabel}`}
+                            >
+                              <Plus className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                          <span className="font-semibold text-[#263445] dark:text-slate-100">{unitLabel}</span>
+                        </div>
+
+                        <div className="flex items-center gap-1 flex-wrap">
+                          {quickIntervals.map((preset) => {
+                            const active = effectiveInterval === preset;
+                            return (
+                              <button
+                                key={preset}
+                                type="button"
+                                onClick={() => updateInterval(preset)}
+                                className={`px-2 py-1 rounded-md text-[11px] font-semibold border transition-colors cursor-pointer tabular-nums whitespace-nowrap shrink-0 ${
+                                  active
+                                    ? 'bg-[#1976D2] text-white border-[#1976D2]'
+                                    : 'bg-white dark:bg-slate-800 text-[#263445] dark:text-slate-300 border-[#DFE7F0] dark:border-slate-700 hover:border-[#1976D2]'
+                                }`}
+                              >
+                                {preset} {unitLabel}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#1976D2]/15 dark:border-sky-800/50 text-[11px]">
+                        <span className="text-[#4A5568] dark:text-slate-300">
+                          Thiết lập: <strong className="text-[#155A9C] dark:text-sky-300">{scheduleLabel}</strong> (tự chuyển kỳ mới khi hoàn thành)
+                        </span>
+                        {nextDueISO && (
+                          <span className="text-[#4A5568] dark:text-slate-300 tabular-nums">
+                            Kỳ tiếp theo dự kiến: <strong className="text-[#155A9C] dark:text-sky-300">{formatDateVN(nextDueISO)}</strong>
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                {/* Advance Notice Window Configuration */}
+                {(() => {
+                  const effectiveAdvanceDays = normalizeAdvanceNoticeDays(
+                    advanceNoticeInput === '' ? 0 : advanceNoticeInput
+                  );
+                  const noticeStartISO = computeAdvanceNoticeStartDate(formData.dueDate, effectiveAdvanceDays);
+                  const updateAdvanceNotice = (val: number) => {
+                    const clamped = normalizeAdvanceNoticeDays(val);
+                    setAdvanceNoticeInput(String(clamped));
+                    setFormData({ ...formData, advanceNoticeDays: clamped });
+                  };
+                  const noticePresets = [0, 1, 3, 7, 14];
+
+                  return (
+                    <div className="p-3 rounded-lg bg-[#F4F7FB] dark:bg-slate-800/50 border border-[#DFE7F0] dark:border-slate-700 space-y-2.5">
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="inline-flex items-center gap-1.5 font-semibold text-[#263445] dark:text-slate-100">
+                            <BellRing className="w-3.5 h-3.5 shrink-0 text-[#1976D2] dark:text-sky-400" />
+                            <span>Thời hạn báo trước:</span>
+                          </span>
+                          <div className="inline-flex items-center rounded-lg border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-900 overflow-hidden shadow-2xs">
+                            <button
+                              type="button"
+                              onClick={() => updateAdvanceNotice(effectiveAdvanceDays - 1)}
+                              disabled={effectiveAdvanceDays <= 0}
+                              className="px-2 py-1.5 text-[#263445] dark:text-slate-200 hover:bg-[#EAF4FF] dark:hover:bg-slate-800 disabled:opacity-40 transition-colors cursor-pointer"
+                              aria-label="Giảm số ngày báo trước"
+                            >
+                              <Minus className="w-3.5 h-3.5" />
+                            </button>
+                            <input
+                              type="number"
+                              min={0}
+                              max={365}
+                              step={1}
+                              inputMode="numeric"
+                              aria-label="Số ngày báo trước trên Telegram"
+                              value={advanceNoticeInput}
+                              onChange={(e) => {
+                                const raw = e.target.value;
+                                setAdvanceNoticeInput(raw);
+                                if (raw === '') {
+                                  setFormData({ ...formData, advanceNoticeDays: 0 });
+                                  return;
+                                }
+                                const num = Number(raw);
+                                if (Number.isFinite(num) && num >= 0) {
+                                  setFormData({
+                                    ...formData,
+                                    advanceNoticeDays: normalizeAdvanceNoticeDays(num)
+                                  });
+                                }
+                              }}
+                              onBlur={() => updateAdvanceNotice(Number(advanceNoticeInput) || 0)}
+                              className="w-14 px-1.5 py-1.5 text-center font-bold tabular-nums text-[#0F355B] dark:text-sky-200 bg-transparent border-x border-[#DFE7F0] dark:border-slate-700 focus:outline-none"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => updateAdvanceNotice(effectiveAdvanceDays + 1)}
+                              disabled={effectiveAdvanceDays >= 365}
+                              className="px-2 py-1.5 text-[#263445] dark:text-slate-200 hover:bg-[#EAF4FF] dark:hover:bg-slate-800 disabled:opacity-40 transition-colors cursor-pointer"
+                              aria-label="Tăng số ngày báo trước"
+                            >
+                              <Plus className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                          <span className="font-medium text-[#263445] dark:text-slate-200">ngày trước hạn</span>
+                        </div>
+
+                        <div className="flex items-center gap-1 flex-wrap">
+                          {noticePresets.map((preset) => {
+                            const active = effectiveAdvanceDays === preset;
+                            return (
+                              <button
+                                key={preset}
+                                type="button"
+                                onClick={() => updateAdvanceNotice(preset)}
+                                className={`px-2 py-1 rounded-md text-[11px] font-semibold border transition-colors cursor-pointer tabular-nums whitespace-nowrap shrink-0 ${
+                                  active
+                                    ? 'bg-[#1976D2] text-white border-[#1976D2]'
+                                    : 'bg-white dark:bg-slate-800 text-[#263445] dark:text-slate-300 border-[#DFE7F0] dark:border-slate-700 hover:border-[#1976D2]'
+                                }`}
+                              >
+                                {preset === 0 ? 'Đúng hạn' : `${preset} ngày`}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      <div className="pt-2 border-t border-[#DFE7F0] dark:border-slate-700 text-[11px] text-[#4A5568] dark:text-slate-300 tabular-nums">
+                        {effectiveAdvanceDays > 0 && noticeStartISO ? (
+                          <span>
+                            Bắt đầu cảnh báo Telegram (đầu ngày &amp; cuối ngày) từ{' '}
+                            <strong className="text-[#155A9C] dark:text-sky-300">{formatDateVN(noticeStartISO)}</strong>{' '}
+                            cho đến khi chọn Hoàn thành.
+                          </span>
+                        ) : (
+                          <span>
+                            Cảnh báo Telegram (đầu ngày &amp; cuối ngày) từ đúng ngày hết hạn{' '}
+                            {formData.dueDate ? (
+                              <strong className="text-[#155A9C] dark:text-sky-300">{formatDateVN(formData.dueDate)}</strong>
+                            ) : (
+                              'đã chọn'
+                            )}{' '}
+                            cho đến khi chọn Hoàn thành.
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })()}
+
                 <div>
-                  <label className="block font-semibold text-[#263445] dark:text-slate-200 mb-1">Mức độ ưu tiên</label>
-                  <select
-                    value={formData.priority}
-                    onChange={(e) => setFormData({ ...formData, priority: e.target.value as TaskPriority })}
+                  <label className="block font-semibold text-[#263445] dark:text-slate-200 mb-1">Mô tả công việc</label>
+                  <textarea
+                    rows={3}
+                    placeholder="Nhập thông tin chi tiết ca bệnh, yêu cầu chuẩn bị..."
+                    value={formData.description || ''}
+                    onChange={(e) => setFormData({ ...formData, description: e.target.value })}
                     className="w-full px-3 py-2 bg-[#F4F7FB] dark:bg-slate-800 border border-[#DFE7F0] dark:border-slate-700 rounded-lg text-[#263445] dark:text-slate-100 focus:outline-none focus:border-[#1976D2]"
-                  >
-                    <option value="Khẩn cấp">Khẩn cấp</option>
-                    <option value="Cao">Cao</option>
-                    <option value="Trung bình">Trung bình</option>
-                    <option value="Thấp">Thấp</option>
-                  </select>
+                  ></textarea>
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                <div>
-                  <label className="block font-semibold text-[#263445] dark:text-slate-200 mb-1">Trạng thái</label>
-                  <select
-                    value={formData.status}
-                    onChange={(e) => setFormData({ ...formData, status: e.target.value as TaskStatus })}
-                    className="w-full px-3 py-2 bg-[#F4F7FB] dark:bg-slate-800 border border-[#DFE7F0] dark:border-slate-700 rounded-lg text-[#263445] dark:text-slate-100 focus:outline-none focus:border-[#1976D2]"
-                  >
-                    <option value="Chờ xử lý">Chờ xử lý</option>
-                    <option value="Đang thực hiện">Đang thực hiện</option>
-                    <option value="Đã hoàn thành">Đã hoàn thành</option>
-                    <option value="Hủy">Hủy</option>
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block font-semibold text-[#263445] dark:text-slate-200 mb-1">Lặp lại định kỳ</label>
-                  <select
-                    value={formData.recurrence}
-                    onChange={(e) => setFormData({ ...formData, recurrence: e.target.value as TaskRecurrence })}
-                    className="w-full px-3 py-2 bg-[#F4F7FB] dark:bg-slate-800 border border-[#DFE7F0] dark:border-slate-700 rounded-lg text-[#263445] dark:text-slate-100 focus:outline-none focus:border-[#1976D2]"
-                  >
-                    <option value="Không">Không lặp lại</option>
-                    <option value="Hàng ngày">Hàng ngày</option>
-                    <option value="Hàng tuần">Hàng tuần</option>
-                    <option value="Hàng tháng">Hàng tháng</option>
-                  </select>
-                </div>
-              </div>
-
-              <div>
-                <label className="block font-semibold text-[#263445] dark:text-slate-200 mb-1">Mô tả công việc</label>
-                <textarea
-                  rows={3}
-                  placeholder="Nhập thông tin chi tiết ca bệnh, yêu cầu chuẩn bị..."
-                  value={formData.description || ''}
-                  onChange={(e) => setFormData({ ...formData, description: e.target.value })}
-                  className="w-full px-3 py-2 bg-[#F4F7FB] dark:bg-slate-800 border border-[#DFE7F0] dark:border-slate-700 rounded-lg text-[#263445] dark:text-slate-100 focus:outline-none focus:border-[#1976D2]"
-                ></textarea>
-              </div>
-
-              <div className="flex items-center justify-end space-x-2.5 pt-3 border-t border-[#DFE7F0] dark:border-slate-800">
+              <div className="flex items-center justify-end space-x-2.5 px-4 sm:px-5 py-3.5 border-t border-[#DFE7F0] dark:border-slate-800 bg-[#F4F7FB]/60 dark:bg-slate-900 shrink-0">
                 <button
                   type="button"
-                  onClick={() => {
-                    setEditingTask(null);
-                    onCloseCreateModal();
-                  }}
-                  className="px-4 py-2 text-[#263445] dark:text-slate-300 font-medium hover:bg-[#F4F7FB] border border-[#DFE7F0] dark:border-slate-700 dark:hover:bg-slate-800 rounded-lg"
+                  onClick={closeTaskModal}
+                  className="min-h-[42px] md:min-h-0 px-4 py-2 text-[#263445] dark:text-slate-300 font-medium hover:bg-white border border-[#DFE7F0] dark:border-slate-700 dark:hover:bg-slate-800 rounded-lg cursor-pointer whitespace-nowrap shrink-0"
                 >
                   Hủy bỏ
                 </button>
                 <button
                   type="submit"
-                  className="px-5 py-2 bg-[#1976D2] hover:bg-[#155A9C] text-white font-semibold rounded-lg shadow-2xs transition-colors"
+                  className="min-h-[42px] md:min-h-0 px-5 py-2 bg-[#1976D2] hover:bg-[#155A9C] text-white font-semibold rounded-lg shadow-2xs transition-colors cursor-pointer whitespace-nowrap shrink-0"
                 >
                   {editingTask ? 'Cập nhật' : 'Tạo mới'}
                 </button>
@@ -1006,14 +1516,22 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
 
       {/* TASK DETAIL DRAWER MODAL */}
       {detailTask && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50 backdrop-blur-xs animate-in fade-in duration-150">
-          <div className="bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-[#DFE7F0] dark:border-slate-800 max-w-xl w-full p-5 space-y-4">
-            <div className="flex items-start justify-between border-b border-[#DFE7F0] dark:border-slate-800 pb-3">
-              <div>
-                <span className="text-xs font-mono text-[#718096]">{detailTask.id}</span>
-                <h3 className="text-base font-bold text-[#263445] dark:text-slate-100 mt-0.5">{detailTask.title}</h3>
+        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4 bg-slate-900/50 backdrop-blur-xs animate-in fade-in duration-150">
+          <div className="bg-white dark:bg-slate-900 rounded-t-2xl sm:rounded-xl shadow-2xl border border-[#DFE7F0] dark:border-slate-800 max-w-xl w-full max-h-[92dvh] overflow-y-auto p-4 sm:p-5 space-y-4 pb-safe sm:pb-5">
+            <div className="flex items-start justify-between gap-3 border-b border-[#DFE7F0] dark:border-slate-800 pb-3">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-mono text-[#718096]">{detailTask.id}</span>
+                  <span className={`px-2 py-0.5 text-[10px] font-bold rounded ${getStatusBadge(detailTask.status)}`}>
+                    {detailTask.status}
+                  </span>
+                  <span className={`px-2 py-0.5 text-[10px] font-bold rounded ${getPriorityBadge(detailTask.priority)}`}>
+                    {detailTask.priority}
+                  </span>
+                </div>
+                <h3 className="text-base font-bold text-[#263445] dark:text-slate-100 mt-1">{detailTask.title}</h3>
               </div>
-              <button onClick={() => setDetailTask(null)} className="text-[#718096] hover:text-[#263445] p-1 rounded-md hover:bg-[#F4F7FB]">
+              <button onClick={() => setDetailTask(null)} aria-label="Đóng" className="min-w-[40px] min-h-[40px] sm:min-w-0 sm:min-h-0 flex items-center justify-center text-[#718096] hover:text-[#263445] p-1.5 rounded-lg hover:bg-[#F4F7FB] shrink-0 cursor-pointer">
                 <X className="w-5 h-5" />
               </button>
             </div>
@@ -1021,11 +1539,60 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
             <div className="p-3.5 bg-[#F4F7FB] dark:bg-slate-800/60 border border-[#DFE7F0] dark:border-slate-700 rounded-lg space-y-2 text-xs text-[#263445] dark:text-slate-200">
               <p><span className="font-semibold">Mô tả:</span> {detailTask.description || 'Không có mô tả'}</p>
               <p><span className="font-semibold">Người phụ trách:</span> {detailTask.assignee} ({detailTask.assigneeEmail})</p>
-              <p><span className="font-semibold">Ngày hạn:</span> {detailTask.dueDate}</p>
+              <p><span className="font-semibold">Ngày hạn:</span> {formatDateVN(detailTask.dueDate)}</p>
+              {(() => {
+                const advanceDays = normalizeAdvanceNoticeDays(detailTask.advanceNoticeDays);
+                const startNoticeISO = computeAdvanceNoticeStartDate(detailTask.dueDate, advanceDays);
+                return (
+                  <p>
+                    <span className="font-semibold">Thời hạn báo trước Telegram:</span>{' '}
+                    {advanceDays > 0 && startNoticeISO
+                      ? `${advanceDays} ngày trước hạn (cảnh báo đầu & cuối ngày từ ${formatDateVN(startNoticeISO)} đến khi hoàn thành)`
+                      : 'Cảnh báo từ đúng ngày hết hạn đến khi hoàn thành'}
+                  </p>
+                );
+              })()}
+              {detailTask.recurrence !== 'Không' && (() => {
+                const nextDue = computeNextRecurrenceDueDate(
+                  detailTask.dueDate,
+                  detailTask.recurrence,
+                  detailTask.recurrenceInterval
+                );
+                return (
+                  <p>
+                    <span className="font-semibold">Lặp lại định kỳ:</span>{' '}
+                    {formatTaskRecurrenceBadge(detailTask.recurrence, detailTask.recurrenceInterval)}
+                    {nextDue ? ` (Khi hoàn thành tự chuyển kỳ tiếp theo: ${formatDateVN(nextDue)})` : ''}
+                  </p>
+                );
+              })()}
               <p><span className="font-semibold">Ghi chú:</span> {detailTask.notes || 'Không có'}</p>
             </div>
 
-            <div className="flex items-center justify-end space-x-2 pt-2 border-t border-[#DFE7F0] dark:border-slate-800">
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-[#DFE7F0] dark:border-slate-800">
+              {detailTask.status !== 'Đã hoàn thành' ? (
+                <button
+                  onClick={() => {
+                    handleToggleComplete(detailTask);
+                    setDetailTask(null);
+                  }}
+                  className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold rounded-lg text-xs flex items-center gap-1.5 cursor-pointer"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  <span>Hoàn thành</span>
+                </button>
+              ) : (
+                <button
+                  onClick={() => {
+                    handleToggleComplete(detailTask);
+                    setDetailTask(null);
+                  }}
+                  className="px-4 py-2 bg-slate-600 hover:bg-slate-700 text-white font-semibold rounded-lg text-xs flex items-center gap-1.5 cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>Mở lại</span>
+                </button>
+              )}
               {detailTask.status !== 'Đã hoàn thành' && detailTask.status !== 'Hủy' && (
                 <button
                   onClick={() => handleSendSingleReminder(detailTask)}
@@ -1037,17 +1604,16 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
               )}
               <button
                 onClick={() => {
-                  setEditingTask(detailTask);
-                  setFormData(detailTask);
+                  openEditTaskModal(detailTask);
                   setDetailTask(null);
                 }}
-                className="px-4 py-2 bg-amber-500 text-white font-semibold rounded-lg text-xs hover:bg-amber-600"
+                className="px-4 py-2 bg-amber-500 text-white font-semibold rounded-lg text-xs hover:bg-amber-600 cursor-pointer"
               >
                 Chỉnh sửa
               </button>
               <button
                 onClick={() => setDetailTask(null)}
-                className="px-4 py-2 bg-[#F4F7FB] hover:bg-[#EAF4FF] border border-[#DFE7F0] dark:border-slate-700 dark:bg-slate-800 text-[#263445] dark:text-slate-200 font-semibold rounded-lg text-xs"
+                className="px-4 py-2 bg-[#F4F7FB] hover:bg-[#EAF4FF] border border-[#DFE7F0] dark:border-slate-700 dark:bg-slate-800 text-[#263445] dark:text-slate-200 font-semibold rounded-lg text-xs cursor-pointer"
               >
                 Đóng
               </button>

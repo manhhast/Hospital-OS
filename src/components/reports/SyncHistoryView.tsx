@@ -628,7 +628,7 @@ export const SyncHistoryView: React.FC<SyncHistoryViewProps> = ({
                       onClick={(e) => handleDeleteSingleEntry(e, entry)}
                       title="Xóa bản ghi này"
                       aria-label="Xóa bản ghi này"
-                      className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition-colors cursor-pointer"
+                      className="min-w-[40px] min-h-[40px] md:min-w-0 md:min-h-0 flex items-center justify-center p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition-colors cursor-pointer"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
                     </button>
@@ -797,7 +797,7 @@ export const SyncHistoryView: React.FC<SyncHistoryViewProps> = ({
                                                 'updated_from_sheet'
                                               )
                                             }
-                                            className="px-2 py-1 rounded-lg bg-amber-500 hover:bg-amber-600 disabled:opacity-50 text-white font-bold text-[10px] inline-flex items-center gap-1 cursor-pointer"
+                                            className="min-h-[38px] md:min-h-0 px-2.5 md:px-2 py-1 rounded-lg bg-amber-500 hover:bg-amber-600 disabled:opacity-50 text-white font-bold text-[10px] inline-flex items-center gap-1 cursor-pointer"
                                             title="Ghi đè giá trị Google Sheet vào Hệ thống"
                                           >
                                             <RotateCcw className="w-3 h-3" />
@@ -813,7 +813,7 @@ export const SyncHistoryView: React.FC<SyncHistoryViewProps> = ({
                                                 'kept_system'
                                               )
                                             }
-                                            className="px-2 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-600 font-bold text-[10px] inline-flex items-center gap-1 cursor-pointer"
+                                            className="min-h-[38px] md:min-h-0 px-2.5 md:px-2 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-600 font-bold text-[10px] inline-flex items-center gap-1 cursor-pointer"
                                             title="Giữ nguyên số liệu đang có trên Hệ thống"
                                           >
                                             <Check className="w-3 h-3" />

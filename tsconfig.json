@@ -21,6 +21,10 @@
         "./*"
       ]
     },
+    "types": [
+      "node",
+      "vite-plugin-pwa/client"
+    ],
     "allowImportingTsExtensions": true,
     "noEmit": true
   }

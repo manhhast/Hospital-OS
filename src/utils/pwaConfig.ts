@@ -45,3 +45,37 @@ export const PWA_MANIFEST: Partial<ManifestOptions> = {
 };
 
 export const PWA_API_DENYLIST_REGEX = /^\/api\//;
+
+export function getStaticAssetCacheHeaders(filePath: string): Record<string, string> {
+  const normalized = filePath.replace(/\\/g, '/').toLowerCase();
+  const baseName = normalized.slice(normalized.lastIndexOf('/') + 1);
+
+  if (
+    baseName === 'sw.js' ||
+    baseName === 'registersw.js' ||
+    /^workbox-[^/]+\.js$/.test(baseName) ||
+    baseName === 'index.html'
+  ) {
+    return {
+      'Cache-Control': 'no-cache, no-store, must-revalidate',
+    };
+  }
+
+  if (baseName === 'manifest.webmanifest') {
+    return {
+      'Content-Type': 'application/manifest+json; charset=utf-8',
+      'Cache-Control': 'public, max-age=0, must-revalidate',
+    };
+  }
+
+  if (normalized.includes('/assets/')) {
+    return {
+      'Cache-Control': 'public, max-age=31536000, immutable',
+    };
+  }
+
+  return {
+    'Cache-Control': 'public, max-age=86400',
+  };
+}
+

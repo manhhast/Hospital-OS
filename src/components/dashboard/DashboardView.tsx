@@ -37,6 +37,7 @@ import {
   createTaskFromEquipmentAlert,
   EquipmentExpirationAlert
 } from '../../utils/operationalAlerts';
+import { compareTasksIncompleteFirst } from '../../utils/taskRecurrence';
 
 interface DashboardViewProps {
   tasks: TaskItem[];
@@ -165,12 +166,14 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const taskReminders = useMemo(() => scanTaskReminders(tasks, 7), [tasks]);
   const urgentTaskCount = taskReminders.overdueCount + taskReminders.dueTodayCount + taskReminders.dueSoon3DaysCount;
 
-  // 1. Today's Tasks (due today or created today and still relevant)
-  const todayTasks = tasks.filter(
-    (t) =>
-      (t.dueDate === todayStr || t.createdDate?.startsWith(todayStr)) &&
-      t.status !== 'Hủy'
-  );
+  // 1. Today's Tasks (due today or created today and still relevant), incomplete first
+  const todayTasks = tasks
+    .filter(
+      (t) =>
+        (t.dueDate === todayStr || t.createdDate?.startsWith(todayStr)) &&
+        t.status !== 'Hủy'
+    )
+    .sort((a, b) => compareTasksIncompleteFirst(a, b, 'dueDate', 'asc'));
 
   // Today's Work Assignments
   const todayWorkAssignments = shifts.filter(
@@ -244,9 +247,17 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
   // Quick action handlers
   const handleQuickCompleteTask = (task: TaskItem) => {
-    storageService.saveTask({ ...task, status: 'Đã hoàn thành' });
+    const { nextCycleTask } = storageService.saveTaskWithRecurrence({ ...task, status: 'Đã hoàn thành' });
     loadAllData();
-    onShowToast?.('Hoàn thành công việc', `Đã đánh dấu hoàn tất "${task.title}"`, 'success');
+    if (nextCycleTask) {
+      onShowToast?.(
+        'Hoàn thành & Chuyển chu kỳ mới',
+        `Đã hoàn tất "${task.title}" và tự động tạo chu kỳ tiếp theo (${nextCycleTask.id}) hạn ${formatDateVN(nextCycleTask.dueDate)}.`,
+        'success'
+      );
+    } else {
+      onShowToast?.('Hoàn thành công việc', `Đã đánh dấu hoàn tất "${task.title}"`, 'success');
+    }
   };
 
   const handleQuickRemindTask = (task: TaskItem, daysRemaining: number) => {

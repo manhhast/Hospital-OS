@@ -18,6 +18,7 @@ import {
   DEFAULT_SHARED_REPORT_SPREADSHEET_ID,
   DEFAULT_SHARED_REPORT_SPREADSHEET_URL,
 } from '../utils/leaveGoogleSheetFormatter';
+import { buildNextRecurrenceTask } from '../utils/taskRecurrence';
 import {
   broadcastAuthSyncEvent,
   clearLocalUnlockGuard,
@@ -31,6 +32,7 @@ import {
   writeLocalUnlockGuard,
   writePersistedScreenLock
 } from '../utils/screenLockSync';
+import { clearProtectedRuntimeCaches } from '../utils/pwaUtils';
 
 const PRODUCTION_MODE_KEY = 'cls_workhub_prod_clean_state_v2';
 
@@ -1789,15 +1791,17 @@ class HospitalStorageService {
     }
   }
 
-  public saveTask(task: TaskItem): TaskItem {
+  public saveTaskWithRecurrence(task: TaskItem): { savedTask: TaskItem; nextCycleTask: TaskItem | null } {
     const tasks = this.getTasks();
     const fk = this.getFkEnricher();
     const existingIndex = tasks.findIndex(t => t.id === task.id);
     const now = new Date().toLocaleString('sv-SE').replace('T', ' ').slice(0, 16);
 
     let updatedTask: TaskItem;
+    let transitionedToCompleted = false;
     if (existingIndex >= 0) {
       const oldTask = tasks[existingIndex];
+      transitionedToCompleted = oldTask.status !== 'Đã hoàn thành' && task.status === 'Đã hoàn thành';
       updatedTask = fk.enrichTask({ ...task, updatedDate: now });
       tasks[existingIndex] = updatedTask;
       this.logAudit('UPDATE_TASK', 'Task', oldTask, updatedTask);
@@ -1814,9 +1818,23 @@ class HospitalStorageService {
       this.logAudit('CREATE_TASK', 'Task', undefined, updatedTask);
     }
 
+    let nextCycleTask: TaskItem | null = null;
+    if (transitionedToCompleted && updatedTask.recurrence && updatedTask.recurrence !== 'Không') {
+      const draftNext = buildNextRecurrenceTask(updatedTask, tasks, now);
+      if (draftNext) {
+        nextCycleTask = fk.enrichTask(draftNext);
+        tasks.unshift(nextCycleTask);
+        this.logAudit('AUTO_NEXT_RECURRENCE_TASK', 'Task', updatedTask, nextCycleTask);
+      }
+    }
+
     this.writeBucketRaw(STORAGE_KEYS.TASKS, JSON.stringify(tasks));
     this.notify();
-    return updatedTask;
+    return { savedTask: updatedTask, nextCycleTask };
+  }
+
+  public saveTask(task: TaskItem): TaskItem {
+    return this.saveTaskWithRecurrence(task).savedTask;
   }
 
   public deleteTask(taskId: string): boolean {
@@ -1844,17 +1862,34 @@ class HospitalStorageService {
 
   public bulkCompleteTasks(taskIds: string[]): number {
     const tasks = this.getTasks();
+    const fk = this.getFkEnricher();
+    const now = new Date().toLocaleString('sv-SE').replace('T', ' ').slice(0, 16);
     let count = 0;
+    const newlyScheduled: TaskItem[] = [];
+
     const updated = tasks.map(t => {
       if (taskIds.includes(t.id) && t.status !== 'Đã hoàn thành') {
         count++;
-        return { ...t, status: 'Đã hoàn thành' as const, updatedDate: new Date().toLocaleString('sv-SE').replace('T', ' ').slice(0, 16) };
+        const completed = { ...t, status: 'Đã hoàn thành' as const, updatedDate: now };
+        if (completed.recurrence && completed.recurrence !== 'Không') {
+          const draftNext = buildNextRecurrenceTask(completed, [...newlyScheduled, ...tasks], now);
+          if (draftNext) {
+            const enrichedNext = fk.enrichTask(draftNext);
+            newlyScheduled.push(enrichedNext);
+            this.logAudit('AUTO_NEXT_RECURRENCE_TASK', 'Task', completed, enrichedNext);
+          }
+        }
+        return completed;
       }
       return t;
     });
 
-    this.writeBucketRaw(STORAGE_KEYS.TASKS, JSON.stringify(updated));
-    this.logAudit(`BULK_COMPLETE_TASKS (${count})`, 'Task', undefined, { completedIds: taskIds });
+    const finalTasks = newlyScheduled.length > 0 ? [...newlyScheduled, ...updated] : updated;
+    this.writeBucketRaw(STORAGE_KEYS.TASKS, JSON.stringify(finalTasks));
+    this.logAudit(`BULK_COMPLETE_TASKS (${count})`, 'Task', undefined, {
+      completedIds: taskIds,
+      autoScheduledNextIds: newlyScheduled.map(t => t.id)
+    });
     this.notify();
     return count;
   }
@@ -2386,6 +2421,7 @@ class HospitalStorageService {
     clearLocalUnlockGuard();
     clearPendingActiveModule();
     clearTabSessionUnlocked();
+    void clearProtectedRuntimeCaches();
     this.setAuthenticated(false);
   }
 

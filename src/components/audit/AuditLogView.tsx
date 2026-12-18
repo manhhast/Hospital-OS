@@ -193,7 +193,45 @@ export const AuditLogView: React.FC = () => {
       {/* TAB 1: SYSTEM AUDIT LOGS */}
       {activeTab === 'system' && (
         <div className="bg-white dark:bg-slate-900 rounded-xl border border-[#DFE7F0] dark:border-slate-800 shadow-xs overflow-hidden">
-          <div className="overflow-x-auto">
+          {/* Mobile System Audit Cards (<768px) */}
+          <div className="md:hidden divide-y divide-[#DFE7F0] dark:divide-slate-800">
+            {filteredSystemLogs.length === 0 ? (
+              <div className="p-8 text-center text-xs text-[#718096]">
+                Chưa có bản ghi nhật ký nào khớp điều kiện lọc.
+              </div>
+            ) : (
+              filteredSystemLogs.map((log, idx) => (
+                <div key={`msys-${log.id}-${idx}`} className="p-3.5 space-y-2">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="font-bold text-sm text-[#263445] dark:text-slate-100">{log.userName}</div>
+                      <div className="text-[11px] text-[#718096] truncate">
+                        {log.userEmail} ({log.userRole})
+                      </div>
+                    </div>
+                    <span className="px-2 py-0.5 bg-[#EAF4FF] dark:bg-slate-800 text-[#155A9C] dark:text-slate-300 font-bold text-[10px] rounded-md border border-[#1976D2]/20 dark:border-slate-700 shrink-0">
+                      {log.module}
+                    </span>
+                  </div>
+                  <div className="text-xs font-semibold text-[#1976D2] dark:text-blue-400">{log.action}</div>
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#718096] pt-1">
+                    <div>
+                      <span className="font-mono">{log.timestamp}</span> · <span>{log.ipAddress}</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setInspectLog(log)}
+                      className="min-h-[38px] px-3 py-1.5 bg-[#F4F7FB] hover:bg-[#EAF4FF] dark:bg-slate-800 text-[#155A9C] dark:text-slate-200 border border-[#DFE7F0] dark:border-slate-700 rounded-lg text-xs font-semibold cursor-pointer"
+                    >
+                      So sánh Data
+                    </button>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+
+          <div className="hidden md:block overflow-x-auto">
             <table className="w-full text-left text-xs text-[#263445] dark:text-slate-200">
               <thead className="bg-[#F4F7FB] dark:bg-slate-800 text-[#718096] font-bold uppercase text-[10px] border-b border-[#DFE7F0] dark:border-slate-800">
                 <tr>
@@ -263,7 +301,48 @@ export const AuditLogView: React.FC = () => {
               Đang tải nhật ký Chấm công &amp; Phép năm...
             </div>
           ) : (
-            <div className="overflow-x-auto">
+            <>
+            {/* Mobile Attendance Audit Cards (<768px) */}
+            <div className="md:hidden divide-y divide-[#DFE7F0] dark:divide-slate-800">
+              {filteredAttendanceLogs.length === 0 ? (
+                <div className="p-8 text-center text-xs text-[#718096]">
+                  Chưa có bản ghi nhật ký chấm công nào khớp điều kiện lọc.
+                </div>
+              ) : (
+                filteredAttendanceLogs.map((log, idx) => (
+                  <div key={`matt-${log.id}-${idx}`} className="p-3.5 space-y-2">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <div className="font-bold text-sm text-[#263445] dark:text-slate-100">{log.actorName}</div>
+                        <div className="text-[11px] font-mono text-[#718096]">{log.createdAt}</div>
+                      </div>
+                      <span className="px-2 py-0.5 bg-[#EAF4FF] dark:bg-slate-800 text-[#155A9C] dark:text-sky-300 font-bold text-[10px] rounded border border-[#1976D2]/20 dark:border-slate-700 shrink-0">
+                        {log.actionType}
+                      </span>
+                    </div>
+                    <div className="text-xs text-[#263445] dark:text-slate-200">
+                      <span className="text-[#718096]">Nhân sự: </span>
+                      <strong>{log.targetUserName || '—'}</strong>
+                      {log.targetDate && <span className="ml-1.5 font-mono text-[11px] text-[#718096]">({log.targetDate})</span>}
+                    </div>
+                    {(log.previousValue || log.newValue) && (
+                      <div className="font-mono text-[11px] bg-[#F4F7FB] dark:bg-slate-800/60 px-2.5 py-1.5 rounded-lg border border-[#DFE7F0]/70 dark:border-slate-700">
+                        <span className="text-rose-500">{log.previousValue || '∅'}</span>
+                        {' → '}
+                        <span className="text-emerald-600 dark:text-emerald-400 font-bold">
+                          {log.newValue || '∅'}
+                        </span>
+                      </div>
+                    )}
+                    {log.detail && (
+                      <p className="text-[11px] text-[#718096] leading-relaxed">{log.detail}</p>
+                    )}
+                  </div>
+                ))
+              )}
+            </div>
+
+            <div className="hidden md:block overflow-x-auto">
               <table className="w-full text-left text-xs text-[#263445] dark:text-slate-200">
                 <thead className="bg-[#F4F7FB] dark:bg-slate-800 text-[#718096] font-bold uppercase text-[10px] border-b border-[#DFE7F0] dark:border-slate-800">
                   <tr>
@@ -320,17 +399,18 @@ export const AuditLogView: React.FC = () => {
                 </tbody>
               </table>
             </div>
+            </>
           )}
         </div>
       )}
 
       {/* JSON DIFF INSPECTOR MODAL */}
       {inspectLog && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs animate-in fade-in duration-150">
-          <div className="bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-[#DFE7F0] dark:border-slate-800 max-w-2xl w-full p-5 space-y-4">
+        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4 bg-slate-900/60 backdrop-blur-xs animate-in fade-in duration-150">
+          <div className="bg-white dark:bg-slate-900 rounded-t-2xl sm:rounded-xl shadow-2xl border border-[#DFE7F0] dark:border-slate-800 max-w-2xl w-full max-h-[92dvh] overflow-y-auto p-4 sm:p-5 space-y-4 pb-safe sm:pb-5">
             <div className="flex items-center justify-between border-b border-[#DFE7F0] dark:border-slate-800 pb-3">
               <h3 className="text-base font-bold text-[#263445] dark:text-slate-100">Chi tiết Audit Diff: {inspectLog.action}</h3>
-              <button type="button" onClick={() => setInspectLog(null)} className="text-[#718096] hover:text-[#263445] p-1 rounded-lg hover:bg-[#F4F7FB]">
+              <button type="button" onClick={() => setInspectLog(null)} aria-label="Đóng" className="min-w-[40px] min-h-[40px] sm:min-w-0 sm:min-h-0 flex items-center justify-center text-[#718096] hover:text-[#263445] p-1.5 rounded-lg hover:bg-[#F4F7FB]">
                 <X className="w-5 h-5" />
               </button>
             </div>

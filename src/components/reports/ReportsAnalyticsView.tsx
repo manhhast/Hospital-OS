@@ -5526,12 +5526,12 @@ export const ReportsAnalyticsView: React.FC<ReportsAnalyticsViewProps> = ({
             </div>
 
             {/* Band 3: Service Department Filter, Pinning & Search */}
-            <div className="px-4 py-3 bg-slate-100/80 dark:bg-slate-800/45 flex flex-wrap items-center justify-between gap-2.5">
-              <div className="flex flex-wrap items-center gap-2">
-                <div className="flex items-center gap-2">
+            <div className="px-3 sm:px-4 py-3 bg-slate-100/80 dark:bg-slate-800/45 flex flex-wrap items-center justify-between gap-2.5">
+              <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+                <div className="flex items-center gap-2 w-full sm:w-auto">
                   <label
                     htmlFor="cls-report-category-select"
-                    className="text-xs font-bold text-slate-600 dark:text-slate-300 inline-flex items-center gap-1 whitespace-nowrap"
+                    className="text-xs font-bold text-slate-600 dark:text-slate-300 inline-flex items-center gap-1 whitespace-nowrap shrink-0"
                   >
                     <Filter className="w-3.5 h-3.5 shrink-0" />
                     <span>Bộ phận:</span>
@@ -5540,7 +5540,7 @@ export const ReportsAnalyticsView: React.FC<ReportsAnalyticsViewProps> = ({
                     id="cls-report-category-select"
                     value={selectedCategory}
                     onChange={(e) => setSelectedCategory(e.target.value)}
-                    className="px-3 py-1.5 text-xs font-bold bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-xl outline-none text-slate-800 dark:text-slate-100 focus:ring-2 focus:ring-indigo-500 cursor-pointer min-w-[165px]"
+                    className="flex-1 sm:flex-none min-h-[40px] md:min-h-0 px-3 py-1.5 text-xs font-bold bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-xl outline-none text-slate-800 dark:text-slate-100 focus:ring-2 focus:ring-indigo-500 cursor-pointer sm:min-w-[165px]"
                   >
                     {categories.map((cat) => (
                       <option key={cat} value={cat}>
@@ -5637,7 +5637,7 @@ export const ReportsAnalyticsView: React.FC<ReportsAnalyticsViewProps> = ({
                 <thead>
                   {/* Header Row 1: Day Numbers (1 to 28 / 31) */}
                   <tr className="bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-100 select-none">
-                    <th colSpan={2} className="px-2.5 md:px-4 py-2.5 font-extrabold text-slate-900 dark:text-slate-100 border-b border-r-[1.5px] border-slate-400 dark:border-slate-600 sticky top-0 left-0 z-30 bg-slate-100 dark:bg-slate-800 w-[197px] min-w-[197px] md:w-[308px] md:min-w-[308px] h-[38px]">
+                    <th colSpan={2} className="px-2 sm:px-2.5 md:px-4 py-2.5 font-extrabold text-slate-900 dark:text-slate-100 border-b border-r-[1.5px] border-slate-400 dark:border-slate-600 sticky top-0 left-0 z-30 bg-slate-100 dark:bg-slate-800 w-[158px] min-w-[158px] sm:w-[197px] sm:min-w-[197px] md:w-[308px] md:min-w-[308px] h-[38px]">
                       Ngày trong tháng →
                     </th>
                     {daysList.map(day => {
@@ -5667,10 +5667,10 @@ export const ReportsAnalyticsView: React.FC<ReportsAnalyticsViewProps> = ({
 
                   {/* Header Row 2: BH / ND / Tất cả / TB(ngày) Sub-columns */}
                   <tr className="bg-slate-50 dark:bg-slate-800/95 text-slate-700 dark:text-slate-200 text-xs font-extrabold select-none">
-                    <th className="px-2.5 md:px-4 py-2 sticky top-[38px] left-0 z-30 bg-slate-50 dark:bg-slate-800 border-b-2 border-r border-slate-400 dark:border-slate-600 w-[155px] min-w-[155px] max-w-[155px] md:w-[256px] md:min-w-[256px] md:max-w-[256px] h-[34px]">
-                      Danh Mục Kỹ Thuật / Dịch Vụ
+                    <th className="px-2 sm:px-2.5 md:px-4 py-2 sticky top-[38px] left-0 z-30 bg-slate-50 dark:bg-slate-800 border-b-2 border-r border-slate-400 dark:border-slate-600 w-[120px] min-w-[120px] max-w-[120px] sm:w-[155px] sm:min-w-[155px] sm:max-w-[155px] md:w-[256px] md:min-w-[256px] md:max-w-[256px] h-[34px]">
+                      Danh Mục KT / DV
                     </th>
-                    <th className="text-center border-b-2 border-r-[1.5px] border-slate-400 dark:border-slate-600 sticky top-[38px] left-[155px] md:left-[256px] z-30 bg-slate-50 dark:bg-slate-800 w-[42px] min-w-[42px] max-w-[42px] md:w-[52px] md:min-w-[52px] md:max-w-[52px] h-[34px]">
+                    <th className="text-center border-b-2 border-r-[1.5px] border-slate-400 dark:border-slate-600 sticky top-[38px] left-[120px] sm:left-[155px] md:left-[256px] z-30 bg-slate-50 dark:bg-slate-800 w-[38px] min-w-[38px] max-w-[38px] sm:w-[42px] sm:min-w-[42px] sm:max-w-[42px] md:w-[52px] md:min-w-[52px] md:max-w-[52px] h-[34px]">
                       Loại
                     </th>
                     {daysList.map(day => {
@@ -5711,14 +5711,14 @@ export const ReportsAnalyticsView: React.FC<ReportsAnalyticsViewProps> = ({
                   {pinnedMatrixItems.length > 0 && !showPinnedOnly && (
                     <React.Fragment>
                       <tr className="bg-amber-100/90 dark:bg-amber-950/80 font-extrabold text-amber-950 dark:text-amber-200">
-                        <td colSpan={2} className="px-2.5 md:px-4 py-2.5 text-xs font-black uppercase tracking-wider text-amber-900 dark:text-amber-300 sticky left-0 z-10 bg-amber-100 dark:bg-amber-950 border-b border-r border-amber-300 dark:border-amber-800 w-[197px] min-w-[197px] md:w-[308px] md:min-w-[308px]">
-                          ⭐ CHỈ SỐ KỸ THUẬT TRỌNG ĐIỂM ĐÃ GHIM ({pinnedMatrixItems.length})
+                        <td colSpan={2} className="px-2 sm:px-2.5 md:px-4 py-2.5 text-xs font-black uppercase tracking-wider text-amber-900 dark:text-amber-300 sticky left-0 z-10 bg-amber-100 dark:bg-amber-950 border-b border-r border-amber-300 dark:border-amber-800 w-[158px] min-w-[158px] sm:w-[197px] sm:min-w-[197px] md:w-[308px] md:min-w-[308px]">
+                          ⭐ CHỈ SỐ TRỌNG ĐIỂM ({pinnedMatrixItems.length})
                         </td>
                         <td colSpan={daysList.length * 2 + 4} className="bg-amber-100/60 dark:bg-amber-950/40 border-b border-amber-300 dark:border-amber-800"></td>
                       </tr>
                       {pinnedMatrixItems.map((item, itemIdx) => (
                         <tr key={`pinned-top-${item.id}-${itemIdx}`} className="bg-amber-50/40 dark:bg-amber-950/20 hover:bg-amber-100/60 dark:hover:bg-amber-900/40 transition-colors">
-                          <td className="px-2 md:px-3 py-2.5 font-medium text-slate-900 dark:text-slate-100 sticky left-0 z-10 bg-amber-50/95 dark:bg-slate-900 border-b border-r border-amber-300/70 dark:border-slate-700 w-[155px] min-w-[155px] max-w-[155px] md:w-[256px] md:min-w-[256px] md:max-w-[256px]" title={item.name}>
+                          <td className="px-1.5 sm:px-2 md:px-3 py-2.5 font-medium text-slate-900 dark:text-slate-100 sticky left-0 z-10 bg-amber-50/95 dark:bg-slate-900 border-b border-r border-amber-300/70 dark:border-slate-700 w-[120px] min-w-[120px] max-w-[120px] sm:w-[155px] sm:min-w-[155px] sm:max-w-[155px] md:w-[256px] md:min-w-[256px] md:max-w-[256px]" title={item.name}>
                             <div className="flex items-center gap-1.5 min-w-0">
                               <button
                                 type="button"
@@ -5731,7 +5731,7 @@ export const ReportsAnalyticsView: React.FC<ReportsAnalyticsViewProps> = ({
                               <span className="truncate text-xs md:text-[13px] font-bold text-amber-950 dark:text-amber-200">{item.name}</span>
                             </div>
                           </td>
-                          <td className="text-center font-semibold text-amber-700 dark:text-amber-400 sticky left-[155px] md:left-[256px] z-10 bg-amber-50/95 dark:bg-slate-900 border-b border-r border-amber-300/70 dark:border-slate-700 text-[11px] w-[42px] min-w-[42px] max-w-[42px] md:w-[52px] md:min-w-[52px] md:max-w-[52px]">
+                          <td className="text-center font-semibold text-amber-700 dark:text-amber-400 sticky left-[120px] sm:left-[155px] md:left-[256px] z-10 bg-amber-50/95 dark:bg-slate-900 border-b border-r border-amber-300/70 dark:border-slate-700 text-[11px] w-[38px] min-w-[38px] max-w-[38px] sm:w-[42px] sm:min-w-[42px] sm:max-w-[42px] md:w-[52px] md:min-w-[52px] md:max-w-[52px]">
                             Ca
                           </td>
                           {daysList.map(day => {
@@ -5770,7 +5770,7 @@ export const ReportsAnalyticsView: React.FC<ReportsAnalyticsViewProps> = ({
                     <React.Fragment key={group.categoryName}>
                       {/* Category Parent Row Header */}
                       <tr className="bg-indigo-50/90 dark:bg-slate-800 font-extrabold text-slate-900 dark:text-slate-100">
-                        <td colSpan={2} className="px-2.5 md:px-4 py-2.5 text-xs md:text-[13px] font-black uppercase tracking-wider text-indigo-950 dark:text-indigo-200 sticky left-0 z-10 bg-indigo-50 dark:bg-slate-800 border-b border-r-[1.5px] border-slate-400 dark:border-slate-600 w-[197px] min-w-[197px] md:w-[308px] md:min-w-[308px]">
+                        <td colSpan={2} className="px-2 sm:px-2.5 md:px-4 py-2.5 text-xs md:text-[13px] font-black uppercase tracking-wider text-indigo-950 dark:text-indigo-200 sticky left-0 z-10 bg-indigo-50 dark:bg-slate-800 border-b border-r-[1.5px] border-slate-400 dark:border-slate-600 w-[158px] min-w-[158px] sm:w-[197px] sm:min-w-[197px] md:w-[308px] md:min-w-[308px]">
                           📌 {group.categoryName}
                         </td>
                         <td colSpan={daysList.length * 2 + 4} className="bg-indigo-50/70 dark:bg-slate-800/70 border-b border-slate-400/80 dark:border-slate-600"></td>
@@ -5785,7 +5785,7 @@ export const ReportsAnalyticsView: React.FC<ReportsAnalyticsViewProps> = ({
                             className="odd:bg-white even:bg-slate-50/60 dark:odd:bg-slate-900 dark:even:bg-slate-800/30 hover:bg-blue-50/60 dark:hover:bg-slate-800/80 transition-colors"
                           >
                             {/* Service Name (Sticky Left with Pin Button) */}
-                            <td className="px-2 md:px-3 py-2.5 font-medium text-slate-900 dark:text-slate-100 sticky left-0 z-10 bg-white dark:bg-slate-900 border-b border-r border-slate-300 dark:border-slate-700 w-[155px] min-w-[155px] max-w-[155px] md:w-[256px] md:min-w-[256px] md:max-w-[256px]" title={item.name}>
+                            <td className="px-1.5 sm:px-2 md:px-3 py-2.5 font-medium text-slate-900 dark:text-slate-100 sticky left-0 z-10 bg-white dark:bg-slate-900 border-b border-r border-slate-300 dark:border-slate-700 w-[120px] min-w-[120px] max-w-[120px] sm:w-[155px] sm:min-w-[155px] sm:max-w-[155px] md:w-[256px] md:min-w-[256px] md:max-w-[256px]" title={item.name}>
                               <div className="flex items-center gap-1.5 min-w-0">
                                 <button
                                   type="button"
@@ -5804,7 +5804,7 @@ export const ReportsAnalyticsView: React.FC<ReportsAnalyticsViewProps> = ({
                                 </span>
                               </div>
                             </td>
-                            <td className="text-center font-semibold text-slate-500 sticky left-[155px] md:left-[256px] z-10 bg-white dark:bg-slate-900 border-b border-r-[1.5px] border-slate-400/80 dark:border-slate-600 text-[11px] w-[42px] min-w-[42px] max-w-[42px] md:w-[52px] md:min-w-[52px] md:max-w-[52px]">
+                            <td className="text-center font-semibold text-slate-500 sticky left-[120px] sm:left-[155px] md:left-[256px] z-10 bg-white dark:bg-slate-900 border-b border-r-[1.5px] border-slate-400/80 dark:border-slate-600 text-[11px] w-[38px] min-w-[38px] max-w-[38px] sm:w-[42px] sm:min-w-[42px] sm:max-w-[42px] md:w-[52px] md:min-w-[52px] md:max-w-[52px]">
                               Ca
                             </td>
 
@@ -5909,10 +5909,10 @@ export const ReportsAnalyticsView: React.FC<ReportsAnalyticsViewProps> = ({
 
                       {/* Category Subtotal Row (Blue Highlighted Row matching Screenshots!) */}
                       <tr className="bg-sky-100 dark:bg-sky-950 font-extrabold text-slate-900 dark:text-slate-100">
-                        <td className="px-2.5 md:px-4 py-2.5 text-xs md:text-[13px] font-black text-blue-950 dark:text-blue-100 sticky left-0 z-10 bg-sky-100 dark:bg-sky-950 border-b border-r border-sky-300 dark:border-sky-800 w-[155px] min-w-[155px] max-w-[155px] md:w-[256px] md:min-w-[256px] md:max-w-[256px]">
+                        <td className="px-2 sm:px-2.5 md:px-4 py-2.5 text-xs md:text-[13px] font-black text-blue-950 dark:text-blue-100 sticky left-0 z-10 bg-sky-100 dark:bg-sky-950 border-b border-r border-sky-300 dark:border-sky-800 w-[120px] min-w-[120px] max-w-[120px] sm:w-[155px] sm:min-w-[155px] sm:max-w-[155px] md:w-[256px] md:min-w-[256px] md:max-w-[256px]">
                           Tổng số {group.categoryName}
                         </td>
-                        <td className="text-center text-[11px] text-blue-900 dark:text-blue-200 sticky left-[155px] md:left-[256px] z-10 bg-sky-100 dark:bg-sky-950 border-b border-r border-sky-300 dark:border-sky-800 w-[42px] min-w-[42px] max-w-[42px] md:w-[52px] md:min-w-[52px] md:max-w-[52px]">
+                        <td className="text-center text-[11px] text-blue-900 dark:text-blue-200 sticky left-[120px] sm:left-[155px] md:left-[256px] z-10 bg-sky-100 dark:bg-sky-950 border-b border-r border-sky-300 dark:border-sky-800 w-[38px] min-w-[38px] max-w-[38px] sm:w-[42px] sm:min-w-[42px] sm:max-w-[42px] md:w-[52px] md:min-w-[52px] md:max-w-[52px]">
                           Tổng
                         </td>
                         {daysList.map(day => {
@@ -6303,39 +6303,40 @@ export const ReportsAnalyticsView: React.FC<ReportsAnalyticsViewProps> = ({
         const manualConflictCount = auditDiscrepancies.filter((d) => d.isManualLocked).length;
 
         return (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs animate-in fade-in duration-150">
+          <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4 bg-slate-900/60 backdrop-blur-xs animate-in fade-in duration-150">
             <div
-              className={`bg-white dark:bg-slate-900 rounded-2xl shadow-2xl border border-slate-200 dark:border-slate-800 w-full overflow-hidden transition-all ${
+              className={`bg-white dark:bg-slate-900 rounded-t-2xl sm:rounded-2xl shadow-2xl border border-slate-200 dark:border-slate-800 w-full max-h-[92dvh] flex flex-col overflow-hidden pb-safe sm:pb-0 transition-all ${
                 auditStep === 'result' && auditDiscrepancies.length > 0 ? 'max-w-3xl' : 'max-w-lg'
               }`}
             >
               {/* Header */}
-              <div className="px-5 py-4 bg-amber-50/70 dark:bg-slate-800/90 border-b border-slate-200 dark:border-slate-700 flex items-center justify-between">
-                <div className="flex items-center gap-2.5">
+              <div className="px-4 sm:px-5 py-3.5 sm:py-4 bg-amber-50/70 dark:bg-slate-800/90 border-b border-slate-200 dark:border-slate-700 flex items-center justify-between gap-2 shrink-0">
+                <div className="flex items-center gap-2.5 min-w-0">
                   <div className="w-8 h-8 rounded-xl bg-amber-500 text-white flex items-center justify-center shrink-0">
                     <Search className="w-4 h-4" />
                   </div>
-                  <div>
-                    <h3 className="text-sm font-extrabold text-slate-900 dark:text-white">
+                  <div className="min-w-0">
+                    <h3 className="text-sm font-extrabold text-slate-900 dark:text-white truncate">
                       Rà Soát &amp; Đối Chiếu Số Liệu Google Sheet
                     </h3>
-                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
                       Kiểm tra sai lệch theo khoảng thời gian tùy chọn · Chỉ cập nhật khi bạn xác nhận
                     </p>
                   </div>
                 </div>
                 <button
                   type="button"
+                  aria-label="Đóng cửa sổ"
                   onClick={() => setIsResyncModalOpen(false)}
                   disabled={auditStep === 'checking' || isApplyingAudit}
-                  className="p-1.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 rounded-lg cursor-pointer disabled:opacity-40"
+                  className="min-w-[40px] min-h-[40px] md:min-w-0 md:min-h-0 flex items-center justify-center p-1.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 rounded-lg cursor-pointer disabled:opacity-40 shrink-0"
                 >
                   <X className="w-4 h-4" />
                 </button>
               </div>
 
               {/* Body */}
-              <div className="p-5 space-y-4 text-xs">
+              <div className="p-4 sm:p-5 space-y-4 text-xs overflow-y-auto custom-scrollbar flex-1">
                 {auditError && (
                   <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-200 flex items-start gap-2">
                     <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-rose-600" />
