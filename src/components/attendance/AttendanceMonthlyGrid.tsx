@@ -74,6 +74,17 @@ import {
   reorderStaffOrderIds,
   sortStaffIdsByPreset,
 } from '../../utils/attendanceStaffOrder';
+import {
+  buildBoundsFromCoords,
+  buildBulkFillBatch,
+  collectSelectedRowAndDaySets,
+  computeEffectiveSelectedKeys,
+  getSelectionBoundingBox,
+  isSelectionContiguousRect,
+  makeAttendanceCellKey,
+  sortSelectedCoords,
+  type ActiveRangeMode,
+} from '../../utils/attendanceSelection';
 import { AttendanceUnknownSymbolModal } from './AttendanceUnknownSymbolModal';
 import { AttendancePasteModal } from './AttendancePasteModal';
 import { AttendanceCopyRangeModal } from './AttendanceCopyRangeModal';
@@ -166,12 +177,17 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
   const [conflictMessage, setConflictMessage] = useState<string>('');
   const [isExporting, setIsExporting] = useState(false);
 
-  // Selection & Inline Editing State
+  // Selection & Inline Editing State (supports drag, Shift+Click, Ctrl+Click non-contiguous, row/col headers)
   const [anchorCell, setAnchorCell] = useState<CellCoord | null>(null);
   const [focusCell, setFocusCell] = useState<CellCoord | null>(null);
+  const [pinnedSelectedKeys, setPinnedSelectedKeys] = useState<Set<string>>(() => new Set());
+  const [activeRangeMode, setActiveRangeMode] = useState<ActiveRangeMode>('add');
   const [isDraggingSelection, setIsDraggingSelection] = useState(false);
   const [editingCell, setEditingCell] = useState<CellCoord | null>(null);
   const [editingText, setEditingText] = useState('');
+  const [editingAppliesToSelection, setEditingAppliesToSelection] = useState(false);
+  const [bulkFillEmptyOnly, setBulkFillEmptyOnly] = useState(false);
+  const [bulkCustomSymbol, setBulkCustomSymbol] = useState('');
   const [hoveredSummaryUserId, setHoveredSummaryUserId] = useState<string | null>(null);
 
   // Employee Row Reorder & List Edit Mode (strictly locked unless Edit Mode is active)
@@ -214,7 +230,12 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
   const autoSaveTimerRef = useRef<number | null>(null);
   const gridContainerRef = useRef<HTMLDivElement | null>(null);
   const skipRankBlurRef = useRef<boolean>(false);
+  const skipInlineBlurRef = useRef<boolean>(false);
   const dragStartPointRef = useRef<{ x: number; y: number } | null>(null);
+  const latestSelectionRef = useRef<{
+    selectedKeys: Set<string>;
+    activeRangeMode: ActiveRangeMode;
+  }>({ selectedKeys: new Set(), activeRangeMode: 'add' });
 
   const daysInMonth = useMemo(() => getDaysInMonth(year, month), [year, month]);
 
@@ -225,7 +246,11 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
     setRedoStack([]);
     setAnchorCell(null);
     setFocusCell(null);
+    setPinnedSelectedKeys(new Set());
+    setActiveRangeMode('add');
     setEditingCell(null);
+    setEditingAppliesToSelection(false);
+    setBulkCustomSymbol('');
     setSaveState('idle');
     setConflictMessage('');
     setIsReorderingStaff(false);
@@ -237,10 +262,27 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
     setEditingRankInput(null);
   }, [year, month, daysInMonth]);
 
+  // Clear selection whenever visible row indices change via search/filter to avoid editing the wrong staff
+  useEffect(() => {
+    setAnchorCell(null);
+    setFocusCell(null);
+    setPinnedSelectedKeys(new Set());
+    setActiveRangeMode('add');
+    setEditingCell(null);
+    setEditingAppliesToSelection(false);
+  }, [searchQuery, departmentFilter]);
+
   useEffect(() => {
     const stopDrag = () => {
       setIsDraggingSelection(false);
       dragStartPointRef.current = null;
+      if (latestSelectionRef.current.activeRangeMode === 'remove') {
+        const snapshot = new Set(latestSelectionRef.current.selectedKeys);
+        setPinnedSelectedKeys(snapshot);
+        setActiveRangeMode('add');
+        setAnchorCell(null);
+        setFocusCell(null);
+      }
     };
     window.addEventListener('mouseup', stopDrag);
     window.addEventListener('blur', stopDrag);
@@ -429,7 +471,10 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
     if (!canReorderStaff) return;
     setAnchorCell(null);
     setFocusCell(null);
+    setPinnedSelectedKeys(new Set());
+    setActiveRangeMode('add');
     setEditingCell(null);
+    setEditingAppliesToSelection(false);
     setIsDraggingSelection(false);
     setDraftStaffOrderIds(filteredStaff.map((s) => s.userId));
     setDraftExcludedStaffIds([...(excludedStaffIds || [])]);
@@ -581,26 +626,137 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
     }
   };
 
-  const selectedBounds = useMemo(() => {
+  const activeRangeBounds = useMemo(() => {
     if (!anchorCell) return null;
-    const end = focusCell || anchorCell;
-    return {
-      minRow: Math.min(anchorCell.rowIdx, end.rowIdx),
-      maxRow: Math.max(anchorCell.rowIdx, end.rowIdx),
-      minDay: Math.min(anchorCell.day, end.day),
-      maxDay: Math.max(anchorCell.day, end.day),
-    };
+    return buildBoundsFromCoords(anchorCell, focusCell || anchorCell);
   }, [anchorCell, focusCell]);
 
-  const isCellSelected = (rowIdx: number, day: number) => {
-    if (!selectedBounds) return false;
-    return (
-      rowIdx >= selectedBounds.minRow &&
-      rowIdx <= selectedBounds.maxRow &&
-      day >= selectedBounds.minDay &&
-      day <= selectedBounds.maxDay
-    );
-  };
+  const selectedKeys = useMemo(
+    () =>
+      computeEffectiveSelectedKeys({
+        pinnedKeys: pinnedSelectedKeys,
+        activeRange: activeRangeBounds,
+        activeRangeMode,
+        rowCount: filteredStaff.length,
+        daysInMonth,
+      }),
+    [pinnedSelectedKeys, activeRangeBounds, activeRangeMode, filteredStaff.length, daysInMonth]
+  );
+
+  const selectedCellCount = selectedKeys.size;
+  useEffect(() => {
+    latestSelectionRef.current = { selectedKeys, activeRangeMode };
+  }, [selectedKeys, activeRangeMode]);
+  const selectedBounds = useMemo(() => getSelectionBoundingBox(selectedKeys), [selectedKeys]);
+  const isContiguousSelection = useMemo(
+    () => isSelectionContiguousRect(selectedKeys),
+    [selectedKeys]
+  );
+  const { rows: selectedRowsSet, days: selectedDaysSet } = useMemo(
+    () => collectSelectedRowAndDaySets(selectedKeys),
+    [selectedKeys]
+  );
+
+  const isCellSelected = useCallback(
+    (rowIdx: number, day: number) => selectedKeys.has(makeAttendanceCellKey(rowIdx, day)),
+    [selectedKeys]
+  );
+
+  const clearAllSelection = useCallback(() => {
+    setPinnedSelectedKeys(new Set());
+    setAnchorCell(null);
+    setFocusCell(null);
+    setActiveRangeMode('add');
+    setEditingCell(null);
+    setEditingAppliesToSelection(false);
+  }, []);
+
+  const selectAllVisibleCells = useCallback(() => {
+    if (isReorderingStaff || filteredStaff.length === 0 || daysInMonth <= 0) return;
+    const total = filteredStaff.length * daysInMonth;
+    if (selectedKeys.size === total) {
+      clearAllSelection();
+      return;
+    }
+    setPinnedSelectedKeys(new Set());
+    setActiveRangeMode('add');
+    setAnchorCell({ rowIdx: 0, day: 1 });
+    setFocusCell({ rowIdx: filteredStaff.length - 1, day: daysInMonth });
+    gridContainerRef.current?.focus({ preventScroll: true });
+  }, [isReorderingStaff, filteredStaff.length, daysInMonth, selectedKeys.size, clearAllSelection]);
+
+  const handleSelectDayColumn = useCallback(
+    (day: number, e: React.MouseEvent) => {
+      if (isReorderingStaff || filteredStaff.length === 0) return;
+      const lastRow = filteredStaff.length - 1;
+      if (e.ctrlKey || e.metaKey) {
+        const nextPinned = new Set(selectedKeys);
+        let allSelected = true;
+        for (let r = 0; r <= lastRow; r++) {
+          if (!nextPinned.has(makeAttendanceCellKey(r, day))) {
+            allSelected = false;
+            break;
+          }
+        }
+        for (let r = 0; r <= lastRow; r++) {
+          const k = makeAttendanceCellKey(r, day);
+          if (allSelected) nextPinned.delete(k);
+          else nextPinned.add(k);
+        }
+        setPinnedSelectedKeys(nextPinned);
+        setActiveRangeMode('add');
+        setAnchorCell(null);
+        setFocusCell(null);
+      } else if (e.shiftKey && anchorCell) {
+        setActiveRangeMode('add');
+        setAnchorCell({ rowIdx: 0, day: anchorCell.day });
+        setFocusCell({ rowIdx: lastRow, day });
+      } else {
+        setPinnedSelectedKeys(new Set());
+        setActiveRangeMode('add');
+        setAnchorCell({ rowIdx: 0, day });
+        setFocusCell({ rowIdx: lastRow, day });
+      }
+      gridContainerRef.current?.focus({ preventScroll: true });
+    },
+    [isReorderingStaff, filteredStaff.length, selectedKeys, anchorCell]
+  );
+
+  const handleSelectStaffRow = useCallback(
+    (rowIdx: number, e: React.MouseEvent) => {
+      if (isReorderingStaff || daysInMonth <= 0) return;
+      if (e.ctrlKey || e.metaKey) {
+        const nextPinned = new Set(selectedKeys);
+        let allSelected = true;
+        for (let d = 1; d <= daysInMonth; d++) {
+          if (!nextPinned.has(makeAttendanceCellKey(rowIdx, d))) {
+            allSelected = false;
+            break;
+          }
+        }
+        for (let d = 1; d <= daysInMonth; d++) {
+          const k = makeAttendanceCellKey(rowIdx, d);
+          if (allSelected) nextPinned.delete(k);
+          else nextPinned.add(k);
+        }
+        setPinnedSelectedKeys(nextPinned);
+        setActiveRangeMode('add');
+        setAnchorCell(null);
+        setFocusCell(null);
+      } else if (e.shiftKey && anchorCell) {
+        setActiveRangeMode('add');
+        setAnchorCell({ rowIdx: anchorCell.rowIdx, day: 1 });
+        setFocusCell({ rowIdx, day: daysInMonth });
+      } else {
+        setPinnedSelectedKeys(new Set());
+        setActiveRangeMode('add');
+        setAnchorCell({ rowIdx, day: 1 });
+        setFocusCell({ rowIdx, day: daysInMonth });
+      }
+      gridContainerRef.current?.focus({ preventScroll: true });
+    },
+    [isReorderingStaff, daysInMonth, selectedKeys, anchorCell]
+  );
 
   // Persist pending draft changes
   const flushSaveDrafts = useCallback(
@@ -761,10 +917,147 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
     });
   }, [canEdit, redoStack, serverCellMap]);
 
+  const openUnknownSymbolModalForCoords = useCallback(
+    (targetCoords: CellCoord[], rawValue: string, norm: string) => {
+      const changes: ClipboardPasteCellChange[] = [];
+      const occurrences: ClipboardPasteValidationResult['unknownGroups'][number]['occurrences'] = [];
+
+      targetCoords.forEach((coord, idx) => {
+        const emp = filteredStaff[coord.rowIdx];
+        if (!emp) return;
+        const prevCell = mergedCellMap.get(`${emp.userId}:${coord.day}`);
+        const dateLabel = formatMonthDayLabel(year, month, coord.day);
+        changes.push({
+          userId: emp.userId,
+          employeeName: emp.fullName,
+          department: emp.room || emp.departmentSection,
+          dayOfMonth: coord.day,
+          dateLabel,
+          previousSymbol: prevCell?.symbolCode || '',
+          newSymbol: norm,
+          rawSymbol: rawValue.trim(),
+          rule: null,
+          action: 'skip',
+        });
+        occurrences.push({
+          occurrenceId: `${emp.userId}:${coord.day}:manual:${idx}`,
+          rowOffset: coord.rowIdx,
+          colOffset: coord.day - 1,
+          userId: emp.userId,
+          employeeName: emp.fullName,
+          department: emp.room || emp.departmentSection,
+          dayOfMonth: coord.day,
+          dateLabel,
+          rawSymbol: rawValue.trim(),
+          normalizedSymbol: norm,
+        });
+      });
+
+      if (changes.length === 0) return;
+
+      setUnknownModalData({
+        mode: 'bulk_paste',
+        validation: {
+          totalParsedRows: changes.length,
+          totalParsedCols: 1,
+          changes,
+          unknownGroups: [
+            {
+              normalizedSymbol: norm,
+              rawExamples: [rawValue.trim()],
+              occurrences,
+            },
+          ],
+          outOfBoundsCount: 0,
+          hasUnknowns: true,
+        },
+      });
+    },
+    [filteredStaff, mergedCellMap, year, month]
+  );
+
+  const applySymbolToSelectedCells = useCallback(
+    (rawValue: string, options?: { fillEmptyOnly?: boolean; showFeedbackToast?: boolean }) => {
+      if (!canEdit || selectedKeys.size === 0) return;
+      const fillEmptyOnly = options?.fillEmptyOnly ?? false;
+      const norm = normalizeAttendanceSymbolKey(rawValue);
+
+      if (!norm) {
+        const { batch } = buildBulkFillBatch({
+          selectedKeys,
+          staffList: filteredStaff,
+          nextSymbol: '',
+        });
+        stageCellChanges(batch);
+        if (options?.showFeedbackToast && batch.length > 1) {
+          onShowToast('Đã xóa vùng chọn', `Đã xóa ký hiệu tại ${batch.length} ô chấm công.`, 'info');
+        }
+        return;
+      }
+
+      const matched = resolveAttendanceSymbol(norm, activeRulesMap);
+      if (!matched) {
+        openUnknownSymbolModalForCoords(sortSelectedCoords(selectedKeys), rawValue, norm);
+        return;
+      }
+
+      const { batch, skippedOccupiedCount } = buildBulkFillBatch({
+        selectedKeys,
+        staffList: filteredStaff,
+        nextSymbol: matched.code,
+        rawSymbol: formatAttendanceSymbolTwoLine(matched.code),
+        fillEmptyOnly,
+        getCurrentSymbol: (uid, d) => mergedCellMap.get(`${uid}:${d}`)?.symbolCode || '',
+      });
+
+      if (batch.length === 0 && skippedOccupiedCount > 0) {
+        onShowToast(
+          'Không có ô trống',
+          `Tất cả ${skippedOccupiedCount} ô đang chọn đã có ký hiệu (bỏ chọn "Chỉ ô trống" nếu muốn ghi đè).`,
+          'info'
+        );
+        return;
+      }
+
+      stageCellChanges(batch);
+      if ((options?.showFeedbackToast ?? true) && (batch.length > 1 || skippedOccupiedCount > 0)) {
+        onShowToast(
+          `Đã điền "${matched.code}" hàng loạt`,
+          `Áp dụng cho ${batch.length} ô chấm công${
+            skippedOccupiedCount > 0 ? ` (giữ nguyên ${skippedOccupiedCount} ô đã có dữ liệu)` : ''
+          }. Nhấn Ctrl+Z để hoàn tác nếu cần.`,
+          'success'
+        );
+      }
+    },
+    [
+      canEdit,
+      selectedKeys,
+      filteredStaff,
+      activeRulesMap,
+      mergedCellMap,
+      stageCellChanges,
+      openUnknownSymbolModalForCoords,
+      onShowToast,
+    ]
+  );
+
   const commitInlineEdit = useCallback(
-    (coord: CellCoord, rawValue: string) => {
-      const emp = filteredStaff[coord.rowIdx];
+    (coord: CellCoord, rawValue: string, forceApplyToSelection = false) => {
+      const applyToAllSelected =
+        (forceApplyToSelection || editingAppliesToSelection) && selectedKeys.size > 1;
       setEditingCell(null);
+      setEditingAppliesToSelection(false);
+
+      if (applyToAllSelected) {
+        applySymbolToSelectedCells(rawValue, {
+          fillEmptyOnly: bulkFillEmptyOnly,
+          showFeedbackToast: true,
+        });
+        return;
+      }
+
+      const emp = filteredStaff[coord.rowIdx];
       if (!emp) return;
 
       const norm = normalizeAttendanceSymbolKey(rawValue);
@@ -794,59 +1087,23 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
         return;
       }
 
-      // Trigger strict Unknown Symbol dialog for single invalid symbol typed manually!
-      const prevCell = mergedCellMap.get(`${emp.userId}:${coord.day}`);
-      const dateLabel = formatMonthDayLabel(year, month, coord.day);
-      setUnknownModalData({
-        mode: 'bulk_paste',
-        validation: {
-          totalParsedRows: 1,
-          totalParsedCols: 1,
-          changes: [
-            {
-              userId: emp.userId,
-              employeeName: emp.fullName,
-              department: emp.room || emp.departmentSection,
-              dayOfMonth: coord.day,
-              dateLabel,
-              previousSymbol: prevCell?.symbolCode || '',
-              newSymbol: norm,
-              rawSymbol: rawValue.trim(),
-              rule: null,
-              action: 'skip',
-            },
-          ],
-          unknownGroups: [
-            {
-              normalizedSymbol: norm,
-              rawExamples: [rawValue.trim()],
-              occurrences: [
-                {
-                  occurrenceId: `${emp.userId}:${coord.day}:manual`,
-                  rowOffset: 0,
-                  colOffset: 0,
-                  userId: emp.userId,
-                  employeeName: emp.fullName,
-                  department: emp.room || emp.departmentSection,
-                  dayOfMonth: coord.day,
-                  dateLabel,
-                  rawSymbol: rawValue.trim(),
-                  normalizedSymbol: norm,
-                },
-              ],
-            },
-          ],
-          outOfBoundsCount: 0,
-          hasUnknowns: true,
-        },
-      });
+      openUnknownSymbolModalForCoords([coord], rawValue, norm);
     },
-    [filteredStaff, activeRulesMap, stageCellChanges, mergedCellMap, year, month]
+    [
+      editingAppliesToSelection,
+      selectedKeys.size,
+      applySymbolToSelectedCells,
+      bulkFillEmptyOnly,
+      filteredStaff,
+      activeRulesMap,
+      stageCellChanges,
+      openUnknownSymbolModalForCoords,
+    ]
   );
 
   // Copy selected cells to system clipboard in Excel TSV format
   const handleCopySelection = useCallback(async () => {
-    if (!selectedBounds) {
+    if (!selectedBounds || selectedKeys.size === 0) {
       onShowToast('Chưa chọn vùng ô', 'Hãy chọn một hoặc nhiều ô công trước khi sao chép.', 'info');
       return;
     }
@@ -856,6 +1113,10 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
       if (!emp) continue;
       const rowArr: string[] = [];
       for (let d = selectedBounds.minDay; d <= selectedBounds.maxDay; d++) {
+        if (!selectedKeys.has(makeAttendanceCellKey(r, d))) {
+          rowArr.push('');
+          continue;
+        }
         const cell = mergedCellMap.get(`${emp.userId}:${d}`);
         rowArr.push(formatAttendanceSymbolTwoLine(cell?.rawSymbol || cell?.symbolCode || ''));
       }
@@ -866,13 +1127,15 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
       await navigator.clipboard.writeText(tsv);
       onShowToast(
         'Đã sao chép vùng chấm công',
-        `Đã chép ${matrix.length} hàng × ${matrix[0]?.length || 0} cột (tương thích Excel).`,
+        isContiguousSelection
+          ? `Đã chép ${matrix.length} hàng × ${matrix[0]?.length || 0} cột (tương thích Excel).`
+          : `Đã chép ${selectedKeys.size} ô rời rạc (tương thích Excel).`,
         'success'
       );
     } catch {
       onShowToast('Không thể truy cập clipboard', 'Trình duyệt chặn ghi clipboard.', 'warning');
     }
-  }, [selectedBounds, filteredStaff, mergedCellMap, onShowToast]);
+  }, [selectedBounds, selectedKeys, isContiguousSelection, filteredStaff, mergedCellMap, onShowToast]);
 
   // Process raw TSV text from Excel Ctrl+V or Fallback Modal
   const processExcelTsvPaste = useCallback(
@@ -992,37 +1255,35 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
   };
 
   const handleClearSelectedCells = useCallback(() => {
-    if (!canEdit || !selectedBounds) return;
-    const batch: Array<{ userId: string; employeeName: string; dayOfMonth: number; nextSymbol: string }> = [];
-    for (let r = selectedBounds.minRow; r <= selectedBounds.maxRow; r++) {
-      const emp = filteredStaff[r];
-      if (!emp) continue;
-      for (let d = selectedBounds.minDay; d <= selectedBounds.maxDay; d++) {
-        batch.push({
-          userId: emp.userId,
-          employeeName: emp.fullName,
-          dayOfMonth: d,
-          nextSymbol: '',
-        });
-      }
-    }
+    if (!canEdit || selectedKeys.size === 0) return;
+    const { batch } = buildBulkFillBatch({
+      selectedKeys,
+      staffList: filteredStaff,
+      nextSymbol: '',
+    });
     stageCellChanges(batch);
-  }, [canEdit, selectedBounds, filteredStaff, stageCellChanges]);
+    if (batch.length > 1) {
+      onShowToast('Đã xóa vùng chọn', `Đã xóa ký hiệu tại ${batch.length} ô chấm công.`, 'info');
+    }
+  }, [canEdit, selectedKeys, filteredStaff, stageCellChanges, onShowToast]);
 
   // Keyboard navigation across the spreadsheet grid
   const handleGridKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    if (!anchorCell || editingCell) return;
+    if (editingCell) return;
     const targetTag = (e.target as HTMLElement)?.tagName;
     if (targetTag === 'INPUT' || targetTag === 'SELECT' || targetTag === 'TEXTAREA') return;
 
-    const current = focusCell || anchorCell;
-    const maxRow = Math.max(0, filteredStaff.length - 1);
-
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c') {
-      e.preventDefault();
-      void handleCopySelection();
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
+      if (!isReorderingStaff && filteredStaff.length > 0) {
+        e.preventDefault();
+        setPinnedSelectedKeys(new Set());
+        setActiveRangeMode('add');
+        setAnchorCell({ rowIdx: 0, day: 1 });
+        setFocusCell({ rowIdx: filteredStaff.length - 1, day: daysInMonth });
+      }
       return;
     }
+
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
       e.preventDefault();
       if (e.shiftKey) handleRedo();
@@ -1035,11 +1296,46 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
       return;
     }
 
+    if (selectedKeys.size === 0 && !anchorCell) return;
+
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c') {
+      e.preventDefault();
+      void handleCopySelection();
+      return;
+    }
+
+    if (e.key === 'Escape') {
+      if (selectedKeys.size > 1 || pinnedSelectedKeys.size > 0) {
+        e.preventDefault();
+        clearAllSelection();
+      }
+      return;
+    }
+
+    if (e.key === 'Delete' || e.key === 'Backspace') {
+      e.preventDefault();
+      handleClearSelectedCells();
+      return;
+    }
+
+    const activeCoord = anchorCell || sortSelectedCoords(selectedKeys)[0];
+    if (!activeCoord) return;
+
+    const current = focusCell || activeCoord;
+    const maxRow = Math.max(0, filteredStaff.length - 1);
+
     const moveFocus = (nextRow: number, nextDay: number, keepAnchor = false) => {
       const clampedRow = Math.max(0, Math.min(maxRow, nextRow));
       const clampedDay = Math.max(1, Math.min(daysInMonth, nextDay));
       const nextCoord = { rowIdx: clampedRow, day: clampedDay };
-      if (!keepAnchor) setAnchorCell(nextCoord);
+      if (!keepAnchor) {
+        setPinnedSelectedKeys(new Set());
+        setActiveRangeMode('add');
+        setAnchorCell(nextCoord);
+      } else {
+        setActiveRangeMode('add');
+        if (!anchorCell) setAnchorCell(activeCoord);
+      }
       setFocusCell(nextCoord);
     };
 
@@ -1073,16 +1369,13 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
       case 'Enter':
         e.preventDefault();
         if (canEdit) {
-          const emp = filteredStaff[anchorCell.rowIdx];
-          const val = emp ? mergedCellMap.get(`${emp.userId}:${anchorCell.day}`)?.symbolCode || '' : '';
-          setEditingCell(anchorCell);
-          setEditingText(val);
+          const emp = filteredStaff[activeCoord.rowIdx];
+          const val = emp ? mergedCellMap.get(`${emp.userId}:${activeCoord.day}`)?.symbolCode || '' : '';
+          setAnchorCell(activeCoord);
+          setEditingAppliesToSelection(selectedKeys.size > 1);
+          setEditingCell(activeCoord);
+          setEditingText(selectedKeys.size > 1 ? '' : val);
         }
-        return;
-      case 'Delete':
-      case 'Backspace':
-        e.preventDefault();
-        handleClearSelectedCells();
         return;
       default:
         if (
@@ -1093,7 +1386,9 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
           !e.altKey
         ) {
           e.preventDefault();
-          setEditingCell(anchorCell);
+          setAnchorCell(activeCoord);
+          setEditingAppliesToSelection(selectedKeys.size > 1);
+          setEditingCell(activeCoord);
           setEditingText(e.key);
         }
     }
@@ -1776,12 +2071,13 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
                 </button>
                 <button
                   type="button"
-                  disabled={!selectedBounds}
+                  disabled={selectedCellCount === 0}
                   onClick={handleClearSelectedCells}
                   className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-medium text-rose-700 dark:text-rose-300 disabled:opacity-35 hover:bg-rose-50 dark:hover:bg-rose-950/30 cursor-pointer"
+                  title="Xóa ký hiệu các ô đang chọn (Delete)"
                 >
                   <Eraser className="w-3.5 h-3.5" />
-                  <span>Xóa ô</span>
+                  <span>{selectedCellCount > 1 ? `Xóa ${selectedCellCount} ô` : 'Xóa ô'}</span>
                 </button>
               </>
             )}
@@ -1957,67 +2253,137 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
           </div>
         )}
 
-        {/* Formula Bar / Active Cell Helper (always rendered when not reordering to prevent layout shift on click) */}
+        {/* Formula Bar / Active Cell & Bulk Fill Helper */}
         {!isReorderingStaff && (
-          <div className="hidden md:flex items-center justify-between gap-3 pt-2 border-t border-[#DFE7F0] dark:border-slate-700/60 text-[11px]">
-            <div className="flex items-center gap-2 min-w-0">
+          <div className="hidden md:flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#DFE7F0] dark:border-slate-700/60 text-[11px]">
+            <div className="flex flex-wrap items-center gap-2 min-w-0">
               <span className="font-semibold text-[#155A9C] dark:text-sky-300 shrink-0">
-                Ô đang chọn:
+                {selectedCellCount > 1 ? 'Vùng chọn:' : 'Ô đang chọn:'}
               </span>
-              {anchorCell ? (
+              {selectedCellCount > 1 ? (
                 <>
-                  <span className="font-medium text-slate-800 dark:text-slate-200 truncate">
-                    {selectedCoordLabel}
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#EAF4FF] dark:bg-sky-950/70 border border-[#1976D2]/30 text-[#155A9C] dark:text-sky-200 font-bold tabular-nums shrink-0">
+                    {selectedCellCount} ô
                   </span>
-                  {selectedBounds &&
-                    (selectedBounds.maxRow > selectedBounds.minRow ||
-                      selectedBounds.maxDay > selectedBounds.minDay) && (
-                      <span className="font-mono text-slate-500 tabular-nums">
-                        ({selectedBounds.maxRow - selectedBounds.minRow + 1} hàng ×{' '}
-                        {selectedBounds.maxDay - selectedBounds.minDay + 1} cột)
-                      </span>
-                    )}
+                  {selectedBounds && isContiguousSelection ? (
+                    <span className="font-mono text-slate-600 dark:text-slate-300 tabular-nums shrink-0">
+                      ({selectedBounds.maxRow - selectedBounds.minRow + 1} hàng ×{' '}
+                      {selectedBounds.maxDay - selectedBounds.minDay + 1} cột)
+                    </span>
+                  ) : (
+                    <span className="text-slate-600 dark:text-slate-300 shrink-0">
+                      ({selectedRowsSet.size} NV · {selectedDaysSet.size} ngày rời rạc)
+                    </span>
+                  )}
+                  {editingCell && editingAppliesToSelection ? (
+                    <span className="text-emerald-700 dark:text-emerald-300 font-medium truncate">
+                      Nhấn <strong>Enter</strong> để điền &ldquo;{editingText || 'trống'}&rdquo; vào {selectedCellCount} ô (Esc hủy)
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={clearAllSelection}
+                      className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer shrink-0"
+                      title="Bỏ chọn vùng (Esc)"
+                    >
+                      <X className="w-3 h-3" />
+                      <span>Bỏ chọn</span>
+                    </button>
+                  )}
                 </>
+              ) : anchorCell ? (
+                <span className="font-medium text-slate-800 dark:text-slate-200 truncate">
+                  {selectedCoordLabel}
+                </span>
               ) : (
                 <span className="text-[#718096] dark:text-slate-400 truncate">
-                  Nhấp chọn một ô ngày trên bảng để xem chi tiết hoặc ghi nhanh ký hiệu...
+                  Kéo chuột, Shift+Click, Ctrl+Click hoặc bấm tiêu đề ngày/STT để chọn nhiều ô...
                 </span>
               )}
             </div>
-            <div className="flex items-center gap-1 flex-wrap">
-              <span className="text-[#718096] dark:text-slate-400 mr-1">Ghi nhanh:</span>
+
+            <div className="flex items-center gap-1.5 flex-wrap">
+              {selectedCellCount > 1 && canEdit && (
+                <label
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-50 dark:bg-slate-800 border border-[#DFE7F0] dark:border-slate-700 text-slate-700 dark:text-slate-200 cursor-pointer select-none mr-0.5"
+                  title="Khi bật, ký hiệu mới chỉ điền vào các ô trống và giữ nguyên các ô đã có ký hiệu (P, CT, ...)"
+                >
+                  <input
+                    type="checkbox"
+                    checked={bulkFillEmptyOnly}
+                    onChange={(e) => setBulkFillEmptyOnly(e.target.checked)}
+                    className="w-3 h-3 rounded border-slate-300 text-[#1976D2] cursor-pointer"
+                  />
+                  <span>Chỉ ô trống</span>
+                </label>
+              )}
+              <span className="text-[#718096] dark:text-slate-400">
+                {selectedCellCount > 1 ? 'Điền nhanh:' : 'Ghi nhanh:'}
+              </span>
               {['X', 'X/2', 'P', '1/2P', 'O', 'NB', 'LT', 'CT', 'Ô'].map((code) => (
                 <button
                   key={code}
                   type="button"
-                  disabled={!canEdit || !anchorCell}
-                  onClick={() => {
-                    if (!selectedBounds) return;
-                    const batch: Array<{
-                      userId: string;
-                      employeeName: string;
-                      dayOfMonth: number;
-                      nextSymbol: string;
-                    }> = [];
-                    for (let r = selectedBounds.minRow; r <= selectedBounds.maxRow; r++) {
-                      const emp = filteredStaff[r];
-                      if (!emp) continue;
-                      for (let d = selectedBounds.minDay; d <= selectedBounds.maxDay; d++) {
-                        batch.push({
-                          userId: emp.userId,
-                          employeeName: emp.fullName,
-                          dayOfMonth: d,
-                          nextSymbol: code,
-                        });
-                      }
+                  disabled={!canEdit || selectedCellCount === 0}
+                  onMouseDown={(e) => {
+                    // Prevent inline input blur from firing before button click handles bulk fill
+                    if (editingCell) {
+                      e.preventDefault();
                     }
-                    stageCellChanges(batch);
+                  }}
+                  onClick={() => {
+                    if (editingCell) {
+                      skipInlineBlurRef.current = true;
+                      setEditingCell(null);
+                      setEditingAppliesToSelection(false);
+                    }
+                    applySymbolToSelectedCells(code, {
+                      fillEmptyOnly: selectedCellCount > 1 ? bulkFillEmptyOnly : false,
+                      showFeedbackToast: true,
+                    });
+                    gridContainerRef.current?.focus({ preventScroll: true });
                   }}
                   className="px-1.5 py-0.5 rounded border border-[#DFE7F0] dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-[#1976D2] hover:text-white hover:border-[#1976D2] font-mono font-semibold text-[11px] disabled:opacity-40 disabled:pointer-events-none cursor-pointer transition-colors"
+                  title={
+                    selectedCellCount > 1
+                      ? `Điền "${code}" vào ${selectedCellCount} ô đang chọn`
+                      : `Ghi "${code}" vào ô đang chọn`
+                  }
                 >
                   {code}
                 </button>
               ))}
+              {canEdit && selectedCellCount > 0 && (
+                <select
+                  aria-label="Chọn ký hiệu chấm công khác để điền hàng loạt"
+                  value={bulkCustomSymbol}
+                  onMouseDown={() => {
+                    if (editingCell) {
+                      skipInlineBlurRef.current = true;
+                      setEditingCell(null);
+                      setEditingAppliesToSelection(false);
+                    }
+                  }}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setBulkCustomSymbol('');
+                    if (!val) return;
+                    applySymbolToSelectedCells(val, {
+                      fillEmptyOnly: selectedCellCount > 1 ? bulkFillEmptyOnly : false,
+                      showFeedbackToast: true,
+                    });
+                    gridContainerRef.current?.focus({ preventScroll: true });
+                  }}
+                  className="h-[22px] max-w-[138px] px-1.5 rounded border border-[#1976D2]/40 dark:border-sky-700 bg-white dark:bg-slate-800 text-[11px] font-medium text-[#0F355B] dark:text-sky-200 focus:outline-none focus:ring-1 focus:ring-[#1976D2] cursor-pointer"
+                >
+                  <option value="">Ký hiệu khác…</option>
+                  {activeSymbolsSorted.map((s) => (
+                    <option key={s.id} value={s.code}>
+                      {s.code} — {s.description}
+                    </option>
+                  ))}
+                </select>
+              )}
             </div>
           </div>
         )}
@@ -2037,7 +2403,7 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
             </h2>
           </div>
           <div className="text-[11px] text-[#718096] dark:text-slate-400 text-right print:hidden">
-            Phím mũi tên / Tab / Enter · Ctrl+C / Ctrl+V từ Excel
+            Kéo / Shift+Click / Ctrl+Click chọn nhiều ô · Gõ ký hiệu + Enter điền hàng loạt
           </div>
         </div>
 
@@ -2049,9 +2415,15 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
               <tr>
                 <th
                   rowSpan={2}
+                  onClick={selectAllVisibleCells}
+                  title={
+                    isReorderingStaff
+                      ? 'STT'
+                      : 'Nhấn để chọn toàn bộ bảng (Ctrl+A)'
+                  }
                   className={`sticky left-0 z-40 ${
-                    isReorderingStaff ? 'w-[68px] min-w-[68px]' : 'w-[40px] min-w-[40px]'
-                  } border-t border-r border-b border-[#94A3B8] border-b-[#64748B] dark:border-slate-600 dark:border-b-slate-500 bg-[#F1F5F9] dark:bg-slate-900 px-1 py-1.5 font-bold text-center`}
+                    isReorderingStaff ? 'w-[68px] min-w-[68px]' : 'w-[40px] min-w-[40px] cursor-pointer hover:bg-sky-100/80 dark:hover:bg-slate-800'
+                  } border-t border-r border-b border-[#94A3B8] border-b-[#64748B] dark:border-slate-600 dark:border-b-slate-500 bg-[#F1F5F9] dark:bg-slate-900 px-1 py-1.5 font-bold text-center transition-colors`}
                 >
                   STT
                 </th>
@@ -2093,26 +2465,34 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
                   const wk = isWeekendDay(year, month, day);
                   const hol = matchPublicHoliday(year, month, day, settings.publicHolidays);
                   const isLastDay = day === daysInMonth;
+                  const isDaySelected = selectedDaysSet.has(day);
                   return (
                     <th
                       key={`hdr-d-${day}`}
+                      onClick={(e) => handleSelectDayColumn(day, e)}
                       title={
-                        hol
-                          ? `Ngày lễ: ${hol.name}`
-                          : wk.isWeekend
-                            ? `${WEEKDAY_SHORT_VI[wk.weekdayIndex]} (Cuối tuần)`
-                            : `${WEEKDAY_SHORT_VI[wk.weekdayIndex]} ${formatMonthDayLabel(year, month, day)}`
+                        `${
+                          hol
+                            ? `Ngày lễ: ${hol.name}`
+                            : wk.isWeekend
+                              ? `${WEEKDAY_SHORT_VI[wk.weekdayIndex]} (Cuối tuần)`
+                              : `${WEEKDAY_SHORT_VI[wk.weekdayIndex]} ${formatMonthDayLabel(year, month, day)}`
+                        }${isReorderingStaff ? '' : ' — Nhấn chọn cả cột (Ctrl/Shift để chọn thêm)'}`
                       }
                       className={`w-[38px] min-w-[38px] ${
                         isLastDay
                           ? 'border-r-2 border-r-[#64748B] dark:border-r-slate-500'
                           : 'border-r border-r-[#94A3B8] dark:border-r-slate-600'
-                      } border-b border-b-[#64748B] dark:border-b-slate-500 py-1 text-center tabular-nums ${
-                        hol
-                          ? 'bg-rose-100/90 dark:bg-rose-950/50 text-rose-800 dark:text-rose-200'
-                          : wk.isWeekend
-                            ? 'bg-amber-100/80 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200'
-                            : 'bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200'
+                      } border-b border-b-[#64748B] dark:border-b-slate-500 py-1 text-center tabular-nums transition-colors ${
+                        isReorderingStaff ? '' : 'cursor-pointer hover:brightness-95'
+                      } ${
+                        isDaySelected && selectedCellCount > 1
+                          ? 'bg-[#DBEAFE] dark:bg-sky-900/65 text-[#0F355B] dark:text-sky-100 shadow-[inset_0_-2px_0_#1976D2]'
+                          : hol
+                            ? 'bg-rose-100/90 dark:bg-rose-950/50 text-rose-800 dark:text-rose-200'
+                            : wk.isWeekend
+                              ? 'bg-amber-100/80 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200'
+                              : 'bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200'
                       }`}
                     >
                       <div className="font-bold leading-none">{day}</div>
@@ -2196,11 +2576,23 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
                     }`}
                   >
                     <td
+                      onClick={(e) => {
+                        if (!isReorderingStaff) handleSelectStaffRow(rowIdx, e);
+                      }}
+                      title={
+                        isReorderingStaff
+                          ? undefined
+                          : `Nhấn để chọn cả tháng của ${emp.fullName} (Ctrl/Shift để chọn nhiều hàng)`
+                      }
                       className={`sticky left-0 z-20 ${
-                        isReorderingStaff ? 'w-[68px] min-w-[68px]' : 'w-[40px] min-w-[40px]'
+                        isReorderingStaff ? 'w-[68px] min-w-[68px]' : 'w-[40px] min-w-[40px] cursor-pointer hover:bg-sky-100/70 dark:hover:bg-slate-800'
                       } border-r border-b border-[#94A3B8] dark:border-slate-600 ${
-                        isDropTarget ? 'bg-sky-100 dark:bg-sky-900/70' : 'bg-white dark:bg-[#162033]'
-                      } px-1 py-1 text-center tabular-nums text-slate-500`}
+                        isDropTarget
+                          ? 'bg-sky-100 dark:bg-sky-900/70'
+                          : selectedRowsSet.has(rowIdx) && selectedCellCount > 1
+                            ? 'bg-[#DBEAFE] dark:bg-sky-900/60 text-[#0F355B] dark:text-sky-100 font-bold shadow-[inset_-2px_0_0_#1976D2]'
+                            : 'bg-white dark:bg-[#162033] text-slate-500'
+                      } px-1 py-1 text-center tabular-nums transition-colors`}
                     >
                       {isReorderingStaff ? (
                         <div className="inline-flex items-center justify-center gap-0.5">
@@ -2354,11 +2746,23 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
                           key={coordKey}
                           onMouseDown={(e) => {
                             if (e.button !== 0 || isReorderingStaff || isEditing) return;
-                            if (e.shiftKey && anchorCell) {
+                            const clickedKey = makeAttendanceCellKey(rowIdx, day);
+                            if (e.ctrlKey || e.metaKey) {
+                              const alreadySelected = selectedKeys.has(clickedKey);
+                              setPinnedSelectedKeys(new Set(selectedKeys));
+                              setActiveRangeMode(alreadySelected ? 'remove' : 'add');
+                              setAnchorCell({ rowIdx, day });
+                              setFocusCell({ rowIdx, day });
+                              dragStartPointRef.current = { x: e.clientX, y: e.clientY };
+                              setIsDraggingSelection(true);
+                            } else if (e.shiftKey && anchorCell) {
+                              setActiveRangeMode('add');
                               setFocusCell({ rowIdx, day });
                               dragStartPointRef.current = null;
                               setIsDraggingSelection(false);
                             } else {
+                              setPinnedSelectedKeys(new Set());
+                              setActiveRangeMode('add');
                               dragStartPointRef.current = { x: e.clientX, y: e.clientY };
                               setAnchorCell({ rowIdx, day });
                               setFocusCell({ rowIdx, day });
@@ -2384,6 +2788,7 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
                           }}
                           onDoubleClick={() => {
                             if (isReorderingStaff || !canEdit) return;
+                            setEditingAppliesToSelection(false);
                             setEditingCell({ rowIdx, day });
                             setEditingText(cell?.symbolCode || '');
                           }}
@@ -2400,7 +2805,9 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
                               : 'border-r border-r-[#94A3B8] dark:border-r-slate-600'
                           } border-b border-b-[#94A3B8] dark:border-b-slate-600 p-0 text-center align-middle h-8 ${bgClass} ${
                             selected
-                              ? 'bg-sky-100/90 dark:bg-sky-900/45 ring-1 ring-inset ring-[#1976D2]'
+                              ? wk.isWeekend || hol
+                                ? 'bg-sky-100/80 dark:bg-sky-900/50 ring-1 ring-inset ring-[#1976D2]/75'
+                                : 'bg-sky-100/90 dark:bg-sky-900/45 ring-1 ring-inset ring-[#1976D2]/75'
                               : ''
                           } ${isAnchor ? 'ring-2 ring-inset ring-[#155A9C] dark:ring-sky-400' : ''} ${
                             isDraft ? 'underline decoration-amber-500 decoration-2' : ''
@@ -2408,33 +2815,72 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
                         >
                           {isEditing ? (
                             <div className="relative w-full h-full">
+                              {editingAppliesToSelection && selectedCellCount > 1 && (
+                                <span
+                                  className="pointer-events-none absolute -top-3.5 -right-1 z-30 px-1 py-0 rounded bg-[#155A9C] text-white text-[9px] font-bold leading-tight tabular-nums shadow-xs whitespace-nowrap"
+                                >
+                                  ×{selectedCellCount}
+                                </span>
+                              )}
                               <input
                                 autoFocus
                                 list="cls-attendance-symbols-datalist"
+                                aria-label={
+                                  editingAppliesToSelection && selectedCellCount > 1
+                                    ? `Nhập ký hiệu cho ${selectedCellCount} ô đang chọn`
+                                    : `Nhập ký hiệu ngày ${day} cho ${emp.fullName}`
+                                }
                                 value={editingText}
+                                onFocus={() => {
+                                  skipInlineBlurRef.current = false;
+                                }}
                                 onChange={(e) => setEditingText(e.target.value)}
-                                onBlur={() => commitInlineEdit({ rowIdx, day }, editingText)}
+                                onBlur={() => {
+                                  if (skipInlineBlurRef.current) {
+                                    skipInlineBlurRef.current = false;
+                                    return;
+                                  }
+                                  commitInlineEdit({ rowIdx, day }, editingText);
+                                }}
                                 onKeyDown={(e) => {
                                   if (e.key === 'Enter') {
                                     e.preventDefault();
                                     e.stopPropagation();
-                                    commitInlineEdit({ rowIdx, day }, editingText);
-                                    const nextR = Math.min(filteredStaff.length - 1, rowIdx + 1);
-                                    setAnchorCell({ rowIdx: nextR, day });
-                                    setFocusCell({ rowIdx: nextR, day });
+                                    skipInlineBlurRef.current = true;
+                                    const fillAll =
+                                      e.ctrlKey ||
+                                      e.metaKey ||
+                                      (editingAppliesToSelection && selectedCellCount > 1);
+                                    commitInlineEdit({ rowIdx, day }, editingText, fillAll);
+                                    if (!fillAll) {
+                                      const nextR = Math.min(filteredStaff.length - 1, rowIdx + 1);
+                                      setPinnedSelectedKeys(new Set());
+                                      setActiveRangeMode('add');
+                                      setAnchorCell({ rowIdx: nextR, day });
+                                      setFocusCell({ rowIdx: nextR, day });
+                                    }
                                     gridContainerRef.current?.focus({ preventScroll: true });
                                   } else if (e.key === 'Tab') {
                                     e.preventDefault();
                                     e.stopPropagation();
-                                    commitInlineEdit({ rowIdx, day }, editingText);
-                                    const nextD = Math.min(daysInMonth, day + 1);
-                                    setAnchorCell({ rowIdx, day: nextD });
-                                    setFocusCell({ rowIdx, day: nextD });
+                                    skipInlineBlurRef.current = true;
+                                    const fillAll =
+                                      editingAppliesToSelection && selectedCellCount > 1;
+                                    commitInlineEdit({ rowIdx, day }, editingText, fillAll);
+                                    if (!fillAll) {
+                                      const nextD = Math.min(daysInMonth, day + 1);
+                                      setPinnedSelectedKeys(new Set());
+                                      setActiveRangeMode('add');
+                                      setAnchorCell({ rowIdx, day: nextD });
+                                      setFocusCell({ rowIdx, day: nextD });
+                                    }
                                     gridContainerRef.current?.focus({ preventScroll: true });
                                   } else if (e.key === 'Escape') {
                                     e.preventDefault();
                                     e.stopPropagation();
+                                    skipInlineBlurRef.current = true;
                                     setEditingCell(null);
+                                    setEditingAppliesToSelection(false);
                                     gridContainerRef.current?.focus({ preventScroll: true });
                                   }
                                 }}

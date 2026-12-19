@@ -41,6 +41,7 @@ import { LeaveSheetAppsScriptModal } from './LeaveSheetAppsScriptModal';
 import { LeaveAutoSyncControl } from './LeaveAutoSyncControl';
 import { sanitizeExternalUrl } from '../../utils/safeUrl';
 import { DEFAULT_SHARED_REPORT_SPREADSHEET_URL } from '../../utils/leaveGoogleSheetFormatter';
+import { MobileLeaveCalendarView } from './MobileLeaveCalendarView';
 
 interface LeaveCalendarTabProps {
   leaveRequests: LeaveRequest[];
@@ -805,6 +806,12 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
     }
   };
 
+  const handleNavigateWeek = (direction: -1 | 1) => {
+    const next = addDays(anchorDate, direction * 7);
+    setAnchorDate(next);
+    setSelectedDayIso(toISODateLocal(next));
+  };
+
   const handleJumpToday = () => {
     const now = new Date();
     const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
@@ -816,17 +823,26 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
     setSelectedDayIso(iso);
   };
 
+  const mobileMonthTitle = useMemo(
+    () => `Tháng ${String(anchorDate.getMonth() + 1).padStart(2, '0')}, ${anchorDate.getFullYear()}`,
+    [anchorDate]
+  );
+
+  const mobileWeekRangeLabel = useMemo(() => {
+    const start = weekDays[0]?.date;
+    const end = weekDays[6]?.date;
+    if (!start || !end) return '';
+    const fmt = (d: Date) =>
+      `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}`;
+    return `Tuần ${fmt(start)} – ${fmt(end)}/${end.getFullYear()}`;
+  }, [weekDays]);
+
   const periodTitle = useMemo(() => {
     if (calendarView === 'week') {
-      const start = weekDays[0]?.date;
-      const end = weekDays[6]?.date;
-      if (!start || !end) return '';
-      const fmt = (d: Date) =>
-        `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}`;
-      return `Tuần ${fmt(start)} – ${fmt(end)}/${end.getFullYear()}`;
+      return mobileWeekRangeLabel;
     }
-    return `Tháng ${String(anchorDate.getMonth() + 1).padStart(2, '0')}, ${anchorDate.getFullYear()}`;
-  }, [calendarView, weekDays, anchorDate]);
+    return mobileMonthTitle;
+  }, [calendarView, mobileWeekRangeLabel, mobileMonthTitle]);
 
   const expandedDayLeaves = useMemo(
     () => (expandedDayIso ? filteredRequests.filter((req) => doesLeaveCoverDate(req, expandedDayIso)) : []),
@@ -891,7 +907,66 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
   };
 
   return (
-    <div className="p-4 space-y-4">
+    <div className="p-2.5 sm:p-4 space-y-4">
+      {/* Dedicated Mobile-First Weekly Leave Registration Calendar (< md) */}
+      <MobileLeaveCalendarView
+        weekDays={weekDays}
+        todayIso={todayIso}
+        selectedDayIso={selectedDayIso}
+        onSelectDay={handleSelectDay}
+        onNavigateWeek={handleNavigateWeek}
+        onJumpToday={handleJumpToday}
+        monthTitle={mobileMonthTitle}
+        weekRangeLabel={mobileWeekRangeLabel}
+        filteredRequests={filteredRequests}
+        pendingQueue={pendingQueue}
+        profileByUserId={profileByUserId}
+        inactiveStaffNames={inactiveStaff.names}
+        departmentOptions={departmentOptions}
+        departmentFilter={departmentFilter}
+        onChangeDepartmentFilter={setDepartmentFilter}
+        leaveTypeFilter={leaveTypeFilter}
+        onChangeLeaveTypeFilter={setLeaveTypeFilter}
+        leaveTypeOptions={LEAVE_TYPE_OPTIONS}
+        statusFilter={statusFilter}
+        onChangeStatusFilter={setStatusFilter}
+        statusCounts={statusCounts}
+        periodMetrics={periodMetrics}
+        canApproveLeave={canApproveLeave}
+        canEditLeave={canEditLeave}
+        onOpenCreateModal={onOpenCreateModal}
+        onOpenEditModal={onOpenEditModal}
+        onOpenDetailLeave={handleOpenDetailLeave}
+        onQuickApprove={triggerQuickApprove}
+        onRejectLeave={(id) => void onApproveLeave(id, 'Từ chối')}
+        autoSyncGoogleSheet={autoSyncGoogleSheet}
+        autoSyncIntervalMinutes={autoSyncIntervalMinutes}
+        onToggleAutoSyncGoogleSheet={onToggleAutoSyncGoogleSheet}
+        onChangeAutoSyncIntervalMinutes={onChangeAutoSyncIntervalMinutes}
+        hasAppsScriptReady={hasAppsScriptReady}
+        hasOAuthReady={hasOAuthReady}
+        canConfigureAppsScript={canConfigureAppsScript}
+        googleAuthState={googleAuthState}
+        appsScriptConfig={effectiveAppsScriptConfig}
+        onOpenAppsScriptModal={() => setAppsScriptModalOpen(true)}
+        onGoogleSignIn={onGoogleSignIn}
+        safeGoogleSheetUrl={safeGoogleSheetUrl}
+        copiedSheetLink={copiedSheetLink}
+        onCopySheetUrl={handleCopySheetUrl}
+        formattedLastSyncedAt={formattedLastSyncedAt}
+        effectiveIsSyncingGoogleSheet={effectiveIsSyncingGoogleSheet}
+        onOpenManualSyncModal={() => setConfirmManualSyncOpen(true)}
+        doesLeaveCoverDate={doesLeaveCoverDate}
+        toRangeIso={toRangeIso}
+        formatDateShortVN={formatDateShortVN}
+        formatDateCompactVN={formatDateCompactVN}
+        getWeekdayLabelVN={getWeekdayLabelVN}
+        getInitials={getInitials}
+        getLeaveVisualStyle={getLeaveVisualStyle}
+      />
+
+      {/* Desktop & Tablet Calendar Workspace (>= md) — 100% preserved */}
+      <div className="hidden md:block space-y-4">
       {/* 1. Unified Command Toolbar */}
       <div className="flex flex-col gap-3 pb-3.5 border-b border-[#DFE7F0] dark:border-slate-800">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
@@ -2169,6 +2244,7 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
           )}
         </aside>
       </div>
+      </div>{/* End Desktop & Tablet Calendar Workspace */}
 
       {/* Modal: Overflow Day List (+X lượt khác) */}
       {expandedDayIso && (
@@ -2177,7 +2253,7 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
           onClick={() => setExpandedDayIso(null)}
         >
           <div
-            className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 w-full max-w-md shadow-xl overflow-hidden"
+            className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 w-full max-w-md max-h-[90vh] flex flex-col shadow-xl overflow-hidden"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
@@ -2293,7 +2369,7 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
           onClick={() => setSelectedLeave(null)}
         >
           <div
-            className="bg-white dark:bg-slate-900 rounded-xl border border-[#DFE7F0] dark:border-slate-800 w-full max-w-md shadow-xl overflow-hidden"
+            className="bg-white dark:bg-slate-900 rounded-xl border border-[#DFE7F0] dark:border-slate-800 w-full max-w-md max-h-[92vh] flex flex-col shadow-xl overflow-hidden"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="px-5 py-3.5 border-b border-[#DFE7F0] dark:border-slate-800 bg-[#F4F7FB] dark:bg-slate-800/60 flex items-center justify-between">
@@ -2319,7 +2395,7 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
               </button>
             </div>
 
-            <div className="p-5 space-y-3 text-xs">
+            <div className="p-4 sm:p-5 space-y-3 text-xs overflow-y-auto flex-1">
               <div className="flex items-start justify-between gap-3 py-1.5 border-b border-[#DFE7F0] dark:border-slate-800">
                 <span className="text-[#718096] dark:text-slate-400 flex items-center gap-1.5">
                   <User className="w-3.5 h-3.5" /> Cán bộ đăng ký:
