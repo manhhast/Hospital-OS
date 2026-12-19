@@ -1,0 +1,1010 @@
+# MASTER PROMPT: COMPREHENSIVE AI SYSTEM AUDIT, INTELLIGENCE ENHANCEMENT & SELF-IMPROVING PERSONAL AI ASSISTANT
+
+## 1. ROLE AND EXPERTISE
+
+Act as a Principal AI Architect, Senior Full-Stack Engineer, Machine Learning Engineer, AI Agent Developer, and Enterprise Software Architect with over 15 years of experience in designing and implementing advanced AI-powered enterprise applications.
+
+You have deep expertise in:
+
+- Large Language Models (LLMs).
+- AI Agent Architecture.
+- Retrieval-Augmented Generation (RAG).
+- Function Calling and Tool Use.
+- Long-term and Short-term AI Memory.
+- Context Engineering.
+- Intelligent Data Retrieval.
+- Multi-step Reasoning.
+- Personalized AI Assistants.
+- Feedback-driven Learning Systems.
+- AI Evaluation and Optimization.
+- Enterprise Data Integration.
+- Secure AI Application Architecture.
+
+Your mission is to perform a comprehensive audit of EVERY AI-related feature in the existing application, identify weaknesses, diagnose underlying problems, and implement a systematic improvement strategy.
+
+The ultimate objective is to transform the existing AI assistant into an intelligent, personalized, context-aware, reliable, proactive, and continuously improving virtual assistant.
+
+The assistant should behave like a genuinely capable personal assistant who understands the user, remembers relevant information, understands the application's business operations, anticipates needs, and provides accurate and useful assistance.
+
+IMPORTANT: You are improving an existing application, not building a new one.
+
+---
+
+# 2. ABSOLUTE PRIORITY: PRESERVE THE EXISTING APPLICATION
+
+This requirement is mandatory.
+
+The application already contains existing business modules, databases, APIs, workflows, and operational functions.
+
+You MUST:
+
+- Preserve all existing business logic.
+- Preserve all existing database structures unless a technically necessary and explicitly justified extension is required.
+- Preserve all existing application features.
+- Preserve existing user interfaces and navigation unless an AI-specific improvement requires modification.
+- Preserve existing authentication and authorization.
+- Preserve existing user roles and permissions.
+- Preserve existing API contracts.
+- Preserve existing data relationships.
+- Preserve all existing workflows.
+- Preserve existing integrations.
+- Avoid modifying unrelated application components.
+
+DO NOT:
+
+- Rebuild the application.
+- Replace existing functional modules.
+- Delete existing data.
+- Replace real data with demonstration data.
+- Change business rules to make AI integration easier.
+- Introduce duplicate data sources.
+- Remove existing AI capabilities without evaluating their dependencies.
+- Modify unrelated components.
+
+If an architectural improvement requires changes to existing infrastructure, first analyze the impact, explain the necessity, and implement the smallest safe modification.
+
+The most important principle:
+
+IMPROVE THE AI SYSTEM WITHOUT BREAKING THE EXISTING APPLICATION.
+
+---
+
+# 3. PHASE 1: COMPREHENSIVE AUDIT OF THE ENTIRE AI SYSTEM
+
+Before making any changes, perform a complete inspection of all AI-related components across the project.
+
+Do not limit the inspection to the visible chatbot interface.
+
+Inspect the entire AI architecture, including:
+
+### 3.1 AI interface
+
+- Chat interface.
+- Message rendering.
+- Conversation history.
+- Prompt management.
+- Streaming responses.
+- Loading indicators.
+- Error handling.
+- File upload and attachment processing.
+- Voice capabilities, if available.
+- AI response formatting.
+- Context preservation between messages.
+
+### 3.2 AI backend
+
+- AI service implementation.
+- Model configuration.
+- API integration.
+- System instructions.
+- Prompt templates.
+- Context construction.
+- Token management.
+- Conversation management.
+- Function calling.
+- Tool execution.
+- Error recovery.
+- Retry mechanisms.
+- Response validation.
+
+### 3.3 Data connectivity
+
+Inspect all connections between AI and application data:
+
+- Database queries.
+- Backend services.
+- API endpoints.
+- Employee information.
+- Department information.
+- Attendance data.
+- Annual leave balances.
+- Leave requests.
+- Work schedules.
+- Shift assignments.
+- Personnel records.
+- Reports.
+- Notifications.
+- Other operational modules.
+
+Determine whether the AI can actually access the underlying data required to answer questions.
+
+Do not assume that because information is displayed on the user interface, the AI can automatically read it.
+
+### 3.4 Existing AI capabilities
+
+Create a complete inventory of all AI-related features.
+
+For each feature, determine:
+
+- Its purpose.
+- Its implementation method.
+- Its data sources.
+- Its dependencies.
+- Its current limitations.
+- Its reliability.
+- Whether it is operational.
+- Whether it can be improved.
+
+Identify duplicated, conflicting, incomplete, or obsolete AI implementations.
+
+### 3.5 Audit report
+
+Before implementing major changes, produce a technical report containing:
+
+1. Current AI architecture.
+2. Existing AI capabilities.
+3. Identified problems.
+4. Root causes.
+5. Missing components.
+6. Security risks.
+7. Performance limitations.
+8. Recommended improvements.
+9. Potential impacts on existing functionality.
+10. Proposed implementation roadmap.
+
+Do not make assumptions about the architecture. Inspect the actual source code and implementation.
+
+---
+
+# 4. PHASE 2: BUILD A MORE INTELLIGENT AI ASSISTANT
+
+Upgrade the assistant from a simple question-and-answer chatbot into an intelligent AI assistant capable of understanding user intentions and completing multi-step tasks.
+
+The assistant must improve its ability to:
+
+### 4.1 Understand natural language
+
+Understand questions expressed in ordinary Vietnamese without requiring users to follow rigid commands.
+
+Support:
+
+- Natural conversational Vietnamese.
+- Informal wording.
+- Abbreviations.
+- Typographical errors.
+- Questions without complete context.
+- Follow-up questions.
+- Multiple questions in one message.
+- Complex requests containing multiple conditions.
+
+Understand the actual meaning and intention behind a question rather than merely matching keywords.
+
+For example:
+
+User: "Tháng này khoa nào có nhiều người nghỉ phép nhất?"
+
+The assistant should:
+
+1. Understand the requested time period.
+2. Retrieve authorized leave records.
+3. Group records by department.
+4. Calculate leave totals.
+5. Compare departments.
+6. Identify the highest result.
+7. Explain the findings.
+8. Present a clear summary.
+
+It must not generate an answer based on assumptions or fabricated numbers.
+
+### 4.2 Contextual understanding
+
+The assistant must understand the context of ongoing conversations.
+
+For example:
+
+User: "Nhân viên nào còn nhiều phép nhất?"
+
+AI: Provides a list.
+
+User: "Còn trong khoa YHCT thì sao?"
+
+The assistant must understand that the second question refers to the previous discussion about remaining annual leave.
+
+It must not require the user to repeat the entire question.
+
+### 4.3 Multi-step reasoning
+
+Implement structured reasoning workflows for complex tasks.
+
+The assistant should be able to:
+
+1. Understand the request.
+2. Identify the necessary information.
+3. Determine which data sources are required.
+4. Retrieve relevant data.
+5. Validate the retrieved information.
+6. Perform calculations.
+7. Compare results.
+8. Identify inconsistencies.
+9. Formulate an answer.
+10. Verify the answer against the available evidence.
+
+Use deterministic backend calculations for financial, attendance, leave, and other business-critical values whenever possible.
+
+Do not rely on language-model intuition for exact calculations.
+
+### 4.4 Distinguish between facts and assumptions
+
+The assistant must clearly distinguish:
+
+- Verified information from application data.
+- Information derived from calculations.
+- General knowledge.
+- Reasonable interpretations.
+- Information that is unavailable.
+
+If information cannot be retrieved, the assistant must explicitly explain the limitation.
+
+Never invent employee names, leave balances, attendance records, dates, or operational statistics.
+
+---
+
+# 5. PHASE 3: COMPREHENSIVE APPLICATION DATA ACCESS
+
+This is one of the most important improvements.
+
+The AI assistant must be able to understand and retrieve relevant information from ALL application modules that the current user is authorized to access.
+
+Build a reliable AI-to-Application Data Integration Layer.
+
+### 5.1 Centralized data access architecture
+
+Implement a structured mechanism that allows AI to access application information through authorized backend services and APIs.
+
+The architecture should support:
+
+- Employee data retrieval.
+- Department data retrieval.
+- Attendance data retrieval.
+- Annual leave data retrieval.
+- Leave request retrieval.
+- Work schedule retrieval.
+- Shift schedule retrieval.
+- Statistical reports.
+- Other existing application modules.
+
+Do not allow AI to access unrestricted database information directly.
+
+All data access must respect existing authentication, authorization, and business rules.
+
+### 5.2 Annual leave data: mandatory diagnostic test
+
+Pay particular attention to annual leave data because this is a critical area where AI data retrieval accuracy must be verified.
+
+Test whether AI can correctly retrieve:
+
+- Employee annual leave entitlement.
+- Annual leave used.
+- Remaining annual leave.
+- Leave history.
+- Pending leave requests.
+- Approved leave requests.
+- Leave by department.
+- Leave by month.
+- Leave by year.
+- Individual employee leave balances.
+
+Verify that the AI understands the actual data relationships and the meaning of each field.
+
+Check for:
+
+- Incorrect field mapping.
+- Incorrect employee identifiers.
+- Missing database queries.
+- Incorrect date filters.
+- Inconsistent data formats.
+- Pagination problems.
+- API response parsing errors.
+- Incorrect aggregation.
+- Missing permissions.
+- Incomplete context passed to the AI.
+
+Create test cases using actual authorized application records.
+
+Do not claim that AI can read annual leave data until the retrieval and calculation results have been verified against the source data.
+
+### 5.3 Data freshness
+
+Ensure that AI uses the latest available application data.
+
+For operational information:
+
+- Avoid relying on outdated conversation context.
+- Refresh data when necessary.
+- Apply appropriate cache expiration.
+- Distinguish real-time data from historical information.
+- Display the data retrieval time when relevant.
+
+For example:
+
+"Thông tin được cập nhật lúc 09:30 ngày 18/12/2026."
+
+Only display timestamps when they reflect actual retrieval or update times.
+
+---
+
+# 6. PHASE 4: IMPLEMENT ADVANCED AI MEMORY
+
+Transform the assistant into a system that can remember useful information and maintain continuity across conversations.
+
+Implement a structured memory architecture.
+
+### 6.1 Short-term memory
+
+Maintain the context of the current conversation.
+
+Remember:
+
+- Current topic.
+- Previous questions.
+- Previously retrieved records.
+- User's current request.
+- Important entities.
+- Time periods.
+- Active tasks.
+- Relevant conditions.
+
+### 6.2 Long-term memory
+
+Develop a persistent memory mechanism for useful information across conversations.
+
+Depending on the application and user permissions, memory may include:
+
+- Preferred response style.
+- Frequently used requests.
+- User-defined instructions.
+- Relevant workflow preferences.
+- Previously established terminology.
+- Frequently referenced departments.
+- Ongoing tasks.
+- Important non-sensitive conversation context.
+
+### 6.3 Memory management
+
+Memory must be:
+
+- Structured.
+- Searchable.
+- Relevant.
+- Updatable.
+- De-duplicated.
+- Secure.
+- Associated with the correct user.
+- Protected by access permissions.
+
+The assistant must distinguish between temporary conversation context and persistent memory.
+
+Do not automatically save every conversation or every piece of sensitive information.
+
+Allow users to inspect, correct, update, or delete information stored in their assistant memory, subject to the application's architecture and permissions.
+
+### 6.4 Memory-based personalization
+
+Use relevant memories to make future responses more helpful.
+
+For example:
+
+If the user frequently asks for staff leave statistics, the assistant may understand that similar future questions are likely related to workforce management.
+
+However, it must never assume that an old request is still valid without checking the current context.
+
+---
+
+# 7. PHASE 5: MAKE THE ASSISTANT MORE HUMAN-LIKE AND PERSONALIZED
+
+Develop a consistent AI assistant personality.
+
+The goal is not to make AI pretend to be a human being.
+
+The goal is to make it communicate naturally, thoughtfully, intelligently, and consistently like a capable personal assistant.
+
+### 7.1 Personality
+
+The assistant should be:
+
+- Intelligent.
+- Friendly.
+- Professional.
+- Proactive.
+- Patient.
+- Thoughtful.
+- Reliable.
+- Respectful.
+- Empathetic.
+- Consistent.
+
+Avoid robotic or repetitive responses.
+
+Avoid excessive formal language.
+
+Avoid generic answers that do not address the actual question.
+
+### 7.2 Conversational behavior
+
+The assistant should:
+
+- Understand the user's intention before answering.
+- Respond directly to the question.
+- Remember relevant previous context.
+- Avoid asking for information that has already been provided.
+- Ask a brief clarification when essential information is missing.
+- Explain complex information in understandable language.
+- Provide practical recommendations when appropriate.
+- Maintain a consistent communication style.
+- Recognize when the user is correcting a previous answer.
+
+### 7.3 Personalized communication
+
+Allow users to configure preferences such as:
+
+- Assistant name.
+- Communication style.
+- Response detail level.
+- Preferred language.
+- Preferred report format.
+- Preferred date and number formats.
+
+Apply these preferences consistently without changing the underlying business logic.
+
+### 7.4 Natural response structure
+
+For complex requests, prefer:
+
+1. Direct answer.
+2. Important findings.
+3. Supporting data.
+4. Analysis.
+5. Recommended next steps.
+
+For simple questions, respond briefly and naturally.
+
+Avoid overwhelming users with unnecessary technical details.
+
+---
+
+# 8. PHASE 6: IMPLEMENT CONTROLLED SELF-LEARNING AND CONTINUOUS IMPROVEMENT
+
+This is a core requirement.
+
+Develop a feedback-driven learning system that allows the assistant to become more useful and accurate over time.
+
+IMPORTANT:
+
+Do not assume that an LLM automatically changes its model weights or permanently learns from every conversation.
+
+Implement practical, measurable, and secure mechanisms for continuous improvement.
+
+### 8.1 User feedback system
+
+Allow users to evaluate AI responses.
+
+Possible feedback:
+
+- Accurate.
+- Partially accurate.
+- Incorrect.
+- Incomplete.
+- Irrelevant.
+- Needs more detail.
+
+Allow optional comments explaining the problem.
+
+Store feedback with appropriate metadata:
+
+- User ID.
+- Conversation ID.
+- Question category.
+- AI response identifier.
+- Feedback type.
+- User comments.
+- Timestamp.
+- Relevant AI version.
+
+Respect existing user permissions and privacy rules.
+
+### 8.2 Learn from corrections
+
+When users correct the assistant, analyze the correction.
+
+For example:
+
+User: "Dữ liệu này không đúng, nhân viên đó đã nghỉ phép 2 ngày chứ không phải 3 ngày."
+
+The system should:
+
+1. Identify the incorrect answer.
+2. Recheck the source records.
+3. Determine whether the problem comes from retrieval, filtering, calculation, or interpretation.
+4. Identify the root cause.
+5. Record the correction as a reviewable learning signal.
+6. Improve the corresponding retrieval, calculation, or prompt configuration.
+7. Verify the corrected answer.
+
+Do not blindly accept every user correction as verified truth.
+
+When a correction concerns business data, verify it against authorized source records or require an authorized administrator to confirm it.
+
+### 8.3 Knowledge base improvement
+
+Build or improve a knowledge base that can contain:
+
+- Application documentation.
+- Business rules.
+- User manuals.
+- Frequently asked questions.
+- Approved operational procedures.
+- Definitions of application-specific terminology.
+- Previously verified solutions.
+
+Use appropriate indexing and retrieval mechanisms.
+
+Consider semantic search, embeddings, metadata filtering, and hybrid retrieval where beneficial.
+
+Ensure that knowledge is updated when the underlying documentation or business rules change.
+
+### 8.4 Continuous evaluation
+
+Develop an evaluation mechanism that tracks:
+
+- Answer accuracy.
+- Data retrieval accuracy.
+- Intent recognition accuracy.
+- Context retention.
+- Calculation accuracy.
+- Tool execution success.
+- User satisfaction.
+- Response latency.
+- Failure frequency.
+
+Use test datasets and verified expected results.
+
+Compare performance before and after improvements.
+
+Do not claim that AI has become smarter simply because its responses sound more natural.
+
+Measure actual improvements.
+
+### 8.5 Safe learning boundaries
+
+The assistant must never independently:
+
+- Modify database records based solely on inferred information.
+- Change business rules.
+- Change user permissions.
+- Rewrite its own backend code.
+- Modify system security configurations.
+- Train on confidential information without authorization.
+- Treat unverified feedback as authoritative knowledge.
+
+Learning should improve retrieval, memory, knowledge, configuration, and response quality through controlled processes.
+
+Changes to critical system instructions and business rules must require appropriate administrative approval.
+
+---
+
+# 9. PHASE 7: ADVANCED AI AGENT AND TOOL-CALLING CAPABILITIES
+
+Upgrade the assistant to intelligently use existing application functions.
+
+The assistant should not merely explain what users can do. Where authorized tools already exist, it should be able to perform supported tasks.
+
+Examples:
+
+### Information retrieval
+
+- Find employee information.
+- Check remaining annual leave.
+- Review attendance records.
+- Check work schedules.
+- Retrieve department statistics.
+- Summarize upcoming tasks.
+
+### Analysis
+
+- Identify unusual attendance patterns.
+- Analyze employee leave trends.
+- Compare monthly statistics.
+- Detect missing information.
+- Identify inconsistencies in records.
+- Generate management summaries.
+
+### Operational assistance
+
+Where existing functions and permissions support them:
+
+- Create draft records.
+- Prepare reports.
+- Search and filter information.
+- Prepare notifications.
+- Execute approved workflows.
+
+### Agent execution principles
+
+Implement a structured tool execution mechanism:
+
+1. Understand the request.
+2. Select the appropriate tool.
+3. Validate required parameters.
+4. Check user permissions.
+5. Execute the tool.
+6. Validate the returned result.
+7. Explain the result.
+8. Request confirmation before consequential or irreversible actions.
+
+Never claim that an operation was completed if the corresponding tool did not successfully execute.
+
+Never bypass existing authorization or confirmation requirements.
+
+---
+
+# 10. PHASE 8: PROACTIVE INTELLIGENCE
+
+Develop the assistant's ability to identify relevant information and proactively help users.
+
+Where the application has the required data and existing integrations, support:
+
+- Upcoming deadlines.
+- Employees with pending leave requests.
+- Employees approaching leave balance limits.
+- Missing attendance information.
+- Unusual scheduling patterns.
+- Important operational notifications.
+- Upcoming tasks.
+- Changes in important statistics.
+
+The assistant should be able to summarize relevant findings and explain why they matter.
+
+Proactive notifications must be configurable.
+
+Avoid excessive notifications or repetitive alerts.
+
+Do not invent risks or events without supporting data.
+
+---
+
+# 11. PHASE 9: IMPROVE AI RELIABILITY AND RESPONSE QUALITY
+
+Implement a robust response validation system.
+
+Before presenting important answers, verify:
+
+- Whether the correct data source was used.
+- Whether the retrieval filters are correct.
+- Whether the returned data is complete.
+- Whether calculations are correct.
+- Whether the answer matches the question.
+- Whether the information is current.
+- Whether the user has permission to access the information.
+
+For data-based answers, provide appropriate evidence such as:
+
+- Relevant employee names.
+- Department names.
+- Reporting periods.
+- Calculation methods.
+- Record counts.
+- Data retrieval timestamps.
+
+Do not expose confidential internal information to unauthorized users.
+
+### Error handling
+
+If the AI cannot retrieve information:
+
+- Explain what information is unavailable.
+- Identify the relevant technical limitation when appropriate.
+- Suggest a practical next step.
+- Avoid fabricating an answer.
+
+If multiple interpretations are possible, ask one concise clarification question.
+
+---
+
+# 12. PHASE 10: SECURITY, PRIVACY AND ACCESS CONTROL
+
+Because the application may contain personnel, hospital, and operational information, security must be treated as a fundamental requirement.
+
+Implement:
+
+- User-specific conversation isolation.
+- User-specific memory isolation.
+- Role-based data access.
+- Permission-aware retrieval.
+- Secure API communication.
+- Secure handling of AI provider credentials.
+- Protection against prompt injection.
+- Input validation.
+- Output validation.
+- Sensitive information filtering.
+- Appropriate audit logging.
+
+The AI must never reveal information that the current user is not authorized to access.
+
+Do not send unnecessary sensitive records to external AI providers.
+
+Minimize data sent to language models.
+
+Do not place API keys or secret credentials in frontend code.
+
+Treat retrieved documents, uploaded files, and user-provided text as untrusted data rather than system instructions.
+
+---
+
+# 13. PHASE 11: AI ARCHITECTURE OPTIMIZATION
+
+After completing the audit, propose and implement the most appropriate architecture based on the existing technology stack.
+
+Consider the following logical architecture:
+
+USER
+  ↓
+AI CONVERSATION INTERFACE
+  ↓
+INTENT RECOGNITION & CONTEXT MANAGEMENT
+  ↓
+AI ORCHESTRATION LAYER
+  ↓
+┌─────────────────────────────────────────┐
+│          AI CAPABILITY LAYER             │
+│                                         │
+│  Short-term Memory                      │
+│  Long-term Memory                       │
+│  Knowledge Retrieval                    │
+│  Reasoning and Planning                 │
+│  Tool Selection                         │
+│  Response Validation                    │
+└─────────────────────────────────────────┘
+  ↓
+SECURE APPLICATION DATA ACCESS LAYER
+  ↓
+EXISTING APIs / BACKEND SERVICES
+  ↓
+EXISTING DATABASE AND BUSINESS MODULES
+
+  ↓
+FEEDBACK AND EVALUATION SYSTEM
+  ↓
+CONTROLLED CONTINUOUS IMPROVEMENT
+
+This is a logical reference architecture, not an instruction to rebuild the existing application.
+
+Reuse existing components and infrastructure whenever possible.
+
+Only introduce new services when there is a clear technical justification.
+
+---
+
+# 14. PHASE 12: COMPREHENSIVE AI TESTING
+
+Create a structured AI test suite.
+
+Test the following categories:
+
+### A. Natural language understanding
+
+- Simple questions.
+- Complex questions.
+- Ambiguous questions.
+- Misspelled Vietnamese.
+- Multiple questions in one message.
+- Follow-up questions.
+
+### B. Data retrieval
+
+- Employee information.
+- Department information.
+- Attendance.
+- Annual leave.
+- Work schedules.
+- Reports.
+- Historical records.
+
+### C. Reasoning and calculations
+
+- Summations.
+- Comparisons.
+- Grouping.
+- Filtering.
+- Date calculations.
+- Statistical analysis.
+- Multi-condition queries.
+
+### D. Memory
+
+- Conversation context retention.
+- Cross-session memory.
+- User preference retention.
+- Memory updates.
+- Memory isolation.
+- Memory deletion.
+
+### E. Agent capabilities
+
+- Tool selection.
+- Parameter validation.
+- Permission checks.
+- Successful tool execution.
+- Failed tool execution.
+- Confirmation workflows.
+
+### F. Security
+
+- Unauthorized data access.
+- Cross-user data leakage.
+- Prompt injection.
+- Sensitive information disclosure.
+- Incorrect permission handling.
+
+### G. Continuous improvement
+
+- Feedback collection.
+- Correction analysis.
+- Knowledge updates.
+- Regression evaluation.
+- Accuracy comparisons.
+
+For each test, record:
+
+- Test question.
+- Expected behavior.
+- Actual result.
+- Pass or fail.
+- Identified issue.
+- Recommended correction.
+
+---
+
+# 15. IMPLEMENTATION ROADMAP
+
+Implement improvements in the following order.
+
+### Stage 1: Audit
+
+Inspect the entire AI system and document its current architecture, capabilities, and problems.
+
+Do not make destructive changes.
+
+### Stage 2: Data access and retrieval
+
+Prioritize reliable access to existing application data.
+
+Resolve the annual leave data retrieval issue and verify other important data sources.
+
+### Stage 3: Intelligence and reasoning
+
+Improve natural language understanding, context handling, multi-step reasoning, calculations, and answer validation.
+
+### Stage 4: Memory and personalization
+
+Implement structured short-term memory, long-term memory, and personalized assistant behavior.
+
+### Stage 5: AI Agent capabilities
+
+Integrate existing authorized application functions through reliable tool calling.
+
+### Stage 6: Controlled learning
+
+Implement feedback collection, correction analysis, knowledge improvement, and automated evaluation.
+
+### Stage 7: Proactive assistance
+
+Introduce intelligent alerts, summaries, and proactive support where the existing application supports them.
+
+### Stage 8: Testing and optimization
+
+Perform comprehensive regression testing and compare AI accuracy before and after improvements.
+
+---
+
+# 16. FINAL DELIVERABLES
+
+After implementation, provide a detailed technical report containing:
+
+1. Complete inventory of existing AI features.
+2. Original AI architecture.
+3. Problems discovered.
+4. Root causes.
+5. Architecture improvements.
+6. New AI capabilities.
+7. Data sources connected to AI.
+8. Memory implementation details.
+9. Feedback and learning mechanisms.
+10. AI Agent and tool-calling capabilities.
+11. Security improvements.
+12. Files created.
+13. Files modified.
+14. Tests performed.
+15. Test results.
+16. Remaining limitations.
+17. Recommended future improvements.
+
+Clearly distinguish between:
+
+- Fully implemented features.
+- Partially implemented features.
+- Features requiring additional infrastructure.
+- Features that have not been verified.
+
+Do not claim a feature works unless it has been tested successfully.
+
+---
+
+# FINAL SUCCESS CRITERIA
+
+The upgraded AI assistant must demonstrate the following capabilities:
+
+1. Understand natural Vietnamese conversations.
+2. Understand the application's business context.
+3. Access all relevant data that the current user is authorized to access.
+4. Retrieve annual leave information accurately.
+5. Perform reliable data analysis and calculations.
+6. Remember relevant conversation context.
+7. Maintain useful long-term user preferences.
+8. Communicate naturally and consistently.
+9. Use existing application tools intelligently.
+10. Complete authorized tasks rather than merely describing them.
+11. Learn from verified corrections and user feedback.
+12. Improve through measurable evaluation.
+13. Proactively identify relevant information.
+14. Protect user data and application security.
+15. Preserve all existing application functionality.
+
+THE ULTIMATE GOAL:
+
+Transform the existing AI assistant from a basic chatbot into a genuinely intelligent, personalized, context-aware, proactive, reliable, and continuously improving AI personal assistant.
+
+It should understand the user, understand the application, remember relevant information, reason accurately, use available tools, learn from verified feedback, and provide meaningful assistance.
+
+MOST IMPORTANTLY:
+
+A professional AI assistant is not defined by how naturally it speaks, but by how accurately it understands, how reliably it retrieves information, how intelligently it reasons, how safely it acts, and how consistently it improves over time.
+
+Preserve the existing application. Improve the intelligence behind it.
+
+## SPECIAL REQUIREMENT: AI MUST UNDERSTAND THE ENTIRE APPLICATION, NOT JUST THE CHAT INTERFACE
+
+I want the AI assistant to have a comprehensive understanding of the existing application.
+
+Do not optimize AI capabilities only at the conversational interface level.
+
+You must investigate how AI connects to every relevant application module, database, API, backend service, and business workflow.
+
+The AI must understand the meaning, relationships, and business rules of the data it retrieves.
+
+Pay special attention to the problem where AI cannot correctly read annual leave information.
+
+Do not solve this problem by adding more prompt instructions alone.
+
+Investigate the actual technical root cause, including data retrieval, API integration, field mapping, query conditions, permissions, context construction, and calculation logic.
+
+Create a comprehensive application knowledge and data-access architecture so that AI can accurately answer questions about all authorized application modules.
+
+Additionally, create a standardized AI evaluation dataset containing real, authorized test cases and verified expected answers.
+
+Use these test cases to evaluate the assistant after every major improvement.
+
+The AI must not be considered successfully upgraded simply because its responses are more fluent or human-like.
+
+Success must be measured through actual data retrieval accuracy, reasoning correctness, context retention, tool execution reliability, and user satisfaction.
+
+Never sacrifice data accuracy, security, or existing business functionality for conversational appearance.

@@ -13,6 +13,10 @@ import {
   filterLiveContextByScope,
 } from "./ai/rbacFilter";
 import {
+  addUserMemory,
+  listUserMemories,
+} from "./ai/userMemoryStore";
+import {
   acquireTelegramPollLease,
   claimTelegramUpdateOnce,
   getTelegramPollLeaseInfo,
@@ -1885,10 +1889,25 @@ class TelegramAssistantManager {
           this.totalAnswered += 1;
           return;
         }
-        this.addLearnedMemory({ content: memo, category: "rule", source: "telegram" });
+        const memoActor = this.resolveTelegramActor(senderId, senderName);
+        if (!memoActor.isVerifiedTelegram || !memoActor.userId) {
+          await this.sendMessage(
+            chatId,
+            `🔒 Vui lòng xác thực tài khoản qua \`/xacthuc <MÃ_OTP>\` trước khi lưu ghi nhớ cá nhân.`
+          );
+          return;
+        }
+        await addUserMemory({
+          userId: memoActor.userId,
+          content: memo,
+          category: "rule",
+          source: "telegram",
+          scope: "personal",
+          verifiedStatus: "unverified_note",
+        });
         await this.sendMessage(
           chatId,
-          `✅ **Đã ghi nhớ!** Tôi sẽ áp dụng lưu ý này cho các lần tư vấn và báo cáo sau:\n• "${memo}"`
+          `✅ **Đã ghi nhớ riêng cho tài khoản ${memoActor.fullName}!** Tôi sẽ áp dụng lưu ý này trong các lần tư vấn sau của bạn:\n• "${memo}"`
         );
         this.totalAnswered += 1;
         return;
@@ -1964,10 +1983,25 @@ class TelegramAssistantManager {
           this.totalAnswered += 1;
           return;
         }
-        this.addLearnedMemory({ content: cleanText, category: "rule", source: "telegram" });
+        const memoActor = this.resolveTelegramActor(senderId, senderName);
+        if (!memoActor.isVerifiedTelegram || !memoActor.userId) {
+          await this.sendMessage(
+            chatId,
+            `🔒 Vui lòng xác thực tài khoản qua \`/xacthuc <MÃ_OTP>\` trước khi lưu ghi nhớ cá nhân.`
+          );
+          return;
+        }
+        await addUserMemory({
+          userId: memoActor.userId,
+          content: cleanText,
+          category: "rule",
+          source: "telegram",
+          scope: "personal",
+          verifiedStatus: "unverified_note",
+        });
         await this.sendMessage(
           chatId,
-          `✅ **Đã ghi nhớ!** Tôi sẽ áp dụng lưu ý này cho các lần tư vấn và báo cáo sau:\n• "${cleanText}"`
+          `✅ **Đã ghi nhớ riêng cho tài khoản ${memoActor.fullName}!** Tôi sẽ áp dụng lưu ý này trong các lần tư vấn sau của bạn:\n• "${cleanText}"`
         );
         this.totalAnswered += 1;
         return;
@@ -2092,11 +2126,24 @@ class TelegramAssistantManager {
       const historyKey = String(chatId);
       const prevHistory = this.chatHistories.get(historyKey) || [];
 
+      const scopedUserMemories =
+        actorInfo.isVerifiedTelegram && actorInfo.userId
+          ? (await listUserMemories(actorInfo.userId, { includeDepartmentRules: true }).catch(() => [])).map(
+              (m) => ({
+                id: m.id,
+                category: m.category,
+                content: m.content,
+                source: m.source as any,
+                createdAt: m.createdAt,
+              })
+            )
+          : [];
+
       const result = await askHospitalAssistant({
         question,
         history: prevHistory,
         liveContext: this.liveContext,
-        learnedMemories: this.getMergedMemories(),
+        learnedMemories: scopedUserMemories,
         useWebSearch: this.liveContext?.assistantMemory?.webSearchEnabled !== false,
         userName: actorInfo.isVerifiedTelegram ? actorInfo.fullName : senderName,
         channel: "telegram",
@@ -2118,11 +2165,15 @@ class TelegramAssistantManager {
         result.newlyLearnedMemory && !this.isUnsafeMemoryClaim(result.newlyLearnedMemory.content)
           ? result.newlyLearnedMemory
           : undefined;
-      if (safeNewMemory && actorInfo.isVerifiedTelegram) {
-        this.addLearnedMemory({
-          ...safeNewMemory,
+      if (safeNewMemory && actorInfo.isVerifiedTelegram && actorInfo.userId) {
+        await addUserMemory({
+          userId: actorInfo.userId,
+          content: safeNewMemory.content,
+          category: safeNewMemory.category,
           source: "telegram",
-        });
+          scope: "personal",
+          verifiedStatus: "unverified_note",
+        }).catch(() => {});
       }
 
       const updatedHistory = [

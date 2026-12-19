@@ -22,7 +22,20 @@ import {
   buildAiActorScopeFromInputs,
   canActorViewEquipmentOrRoom,
   extractArraysFromLiveContext,
+  filterLiveContextByScope,
 } from "./server/ai/rbacFilter";
+import { buildProactiveOperationalInsights } from "./server/ai/dataAccessLayer";
+import {
+  addUserMemory,
+  deleteUserMemory,
+  getUserAiPreferences,
+  listFeedbackAnalytics,
+  listUserMemories,
+  recordAiFeedback,
+  saveUserAiPreferences,
+  updateUserMemory,
+  type AiFeedbackRating,
+} from "./server/ai/userMemoryStore";
 import {
   canSessionUpdateGlobalContext,
   consumeFixedWindowRateLimit,
@@ -168,11 +181,21 @@ app.post("/api/assistant/sync-context", requireAppAuth, async (req, res) => {
     }
 
     triggerScheduledAlertsCatchUp();
+    const syncActor = await resolveAuthenticatedActorForHttp(req, liveContext || telegramManager.getLiveContext());
+    const userMemories = syncActor.userId
+      ? await listUserMemories(syncActor.userId, { includeDepartmentRules: true }).catch(() => [])
+      : [];
     res.json({
       success: true,
       syncedGlobalContext,
       telegram: telegramManager.getStatus(),
-      telegramLearnedMemories: telegramManager.getLearnedMemories(),
+      telegramLearnedMemories: userMemories.map((m) => ({
+        id: m.id,
+        category: m.category,
+        content: m.content,
+        source: m.source,
+        createdAt: m.createdAt,
+      })),
     });
   } catch (error: any) {
     res.status(500).json({
@@ -468,6 +491,10 @@ async function resolveAuthenticatedActorForHttp(req: express.Request, effectiveC
     }
   }
 
+  if (!userId && !isPostgresConfigured()) {
+    const hdrUid = String(req.headers["x-cls-user-id"] || "").trim();
+    if (hdrUid) userId = hdrUid;
+  }
   if (!userId && effectiveContext?.currentUser?.id) {
     userId = String(effectiveContext.currentUser.id).trim();
   }
@@ -600,6 +627,9 @@ app.post("/api/ai/assistant-chat", requireAppAuth, async (req, res) => {
     }
 
     const actor = await resolveAuthenticatedActorForHttp(req, effectiveContext);
+    const userPreferences = actor.userId
+      ? await getUserAiPreferences(actor.userId).catch(() => undefined)
+      : undefined;
 
     const result = await askHospitalAssistant({
       question: cleanQuestion,
@@ -613,6 +643,7 @@ app.post("/api/ai/assistant-chat", requireAppAuth, async (req, res) => {
         userId: actor.userId || undefined,
         userName: actor.userName,
         linkedStaffUserId: actor.linkedStaffUserId,
+        userPreferences,
       },
     });
 
@@ -627,6 +658,306 @@ app.post("/api/ai/assistant-chat", requireAppAuth, async (req, res) => {
       success: false,
       error: sanitizePublicServerError(error, "Lỗi xử lý Trợ lý Ảo AI"),
     });
+  }
+});
+
+// ==========================================
+// USER-ISOLATED AI MEMORY, PREFERENCES, FEEDBACK & PROACTIVE INSIGHTS
+// ==========================================
+app.get("/api/ai/memories", requireAppAuth, async (req, res) => {
+  try {
+    const actor = await resolveAuthenticatedActorForHttp(req, telegramManager.getLiveContext());
+    if (!actor.userId) {
+      return res.status(401).json({ success: false, error: "Cần đăng nhập để truy cập bộ nhớ cá nhân." });
+    }
+    const memories = await listUserMemories(actor.userId, { includeDepartmentRules: true });
+    res.json({ success: true, data: memories });
+  } catch (error: any) {
+    res.status(500).json({ success: false, error: sanitizePublicServerError(error, "Không thể tải ghi nhớ") });
+  }
+});
+
+app.post("/api/ai/memories", requireAppAuth, async (req, res) => {
+  try {
+    const actor = await resolveAuthenticatedActorForHttp(req, telegramManager.getLiveContext());
+    if (!actor.userId) {
+      return res.status(401).json({ success: false, error: "Cần đăng nhập để lưu ghi nhớ." });
+    }
+    const isAdmin = await isSessionSystemAdmin(req);
+    const { content, category, scope } = req.body || {};
+    const addRes = await addUserMemory({
+      userId: actor.userId,
+      content: String(content || ""),
+      category: category || "fact",
+      source: "user",
+      scope: scope === "department_rule" && isAdmin ? "department_rule" : "personal",
+      canWriteDepartmentRule: isAdmin,
+      verifiedStatus: "unverified_note",
+    });
+    if (!addRes.ok) {
+      return res.status(400).json({ success: false, error: addRes.error });
+    }
+    res.json({ success: true, data: addRes.memory });
+  } catch (error: any) {
+    res.status(500).json({ success: false, error: sanitizePublicServerError(error, "Không thể lưu ghi nhớ") });
+  }
+});
+
+app.put("/api/ai/memories/:id", requireAppAuth, async (req, res) => {
+  try {
+    const actor = await resolveAuthenticatedActorForHttp(req, telegramManager.getLiveContext());
+    if (!actor.userId) {
+      return res.status(401).json({ success: false, error: "Cần đăng nhập để cập nhật ghi nhớ." });
+    }
+    const isAdmin = await isSessionSystemAdmin(req);
+    const { content, category } = req.body || {};
+    const updRes = await updateUserMemory({
+      userId: actor.userId,
+      memoryId: String(req.params.id || ""),
+      content: String(content || ""),
+      category,
+      isAdmin,
+    });
+    if (!updRes.ok) {
+      return res.status(403).json({ success: false, error: updRes.error });
+    }
+    res.json({ success: true, data: updRes.memory });
+  } catch (error: any) {
+    res.status(500).json({ success: false, error: sanitizePublicServerError(error, "Không thể cập nhật ghi nhớ") });
+  }
+});
+
+app.delete("/api/ai/memories/:id", requireAppAuth, async (req, res) => {
+  try {
+    const actor = await resolveAuthenticatedActorForHttp(req, telegramManager.getLiveContext());
+    if (!actor.userId) {
+      return res.status(401).json({ success: false, error: "Cần đăng nhập để xóa ghi nhớ." });
+    }
+    const isAdmin = await isSessionSystemAdmin(req);
+    const delRes = await deleteUserMemory({
+      userId: actor.userId,
+      memoryId: String(req.params.id || ""),
+      isAdmin,
+    });
+    if (!delRes.ok) {
+      return res.status(403).json({ success: false, error: delRes.error });
+    }
+    res.json({ success: true });
+  } catch (error: any) {
+    res.status(500).json({ success: false, error: sanitizePublicServerError(error, "Không thể xóa ghi nhớ") });
+  }
+});
+
+app.get("/api/ai/preferences", requireAppAuth, async (req, res) => {
+  try {
+    const actor = await resolveAuthenticatedActorForHttp(req, telegramManager.getLiveContext());
+    if (!actor.userId) {
+      return res.status(401).json({ success: false, error: "Cần đăng nhập để đọc cấu hình cá nhân hóa." });
+    }
+    const prefs = await getUserAiPreferences(actor.userId);
+    res.json({ success: true, data: prefs });
+  } catch (error: any) {
+    res.status(500).json({ success: false, error: sanitizePublicServerError(error, "Không thể tải tùy chọn AI") });
+  }
+});
+
+app.put("/api/ai/preferences", requireAppAuth, async (req, res) => {
+  try {
+    const actor = await resolveAuthenticatedActorForHttp(req, telegramManager.getLiveContext());
+    if (!actor.userId) {
+      return res.status(401).json({ success: false, error: "Cần đăng nhập để lưu tùy chọn cá nhân hóa." });
+    }
+    const saved = await saveUserAiPreferences(actor.userId, req.body || {});
+    res.json({ success: true, data: saved });
+  } catch (error: any) {
+    res.status(500).json({ success: false, error: sanitizePublicServerError(error, "Không thể lưu tùy chọn AI") });
+  }
+});
+
+app.get("/api/ai/feedback", requireAppAuth, async (req, res) => {
+  try {
+    const actor = await resolveAuthenticatedActorForHttp(req, telegramManager.getLiveContext());
+    if (!actor.userId) {
+      return res.status(401).json({ success: false, error: "Cần đăng nhập để xem thống kê phản hồi." });
+    }
+    const isAdmin = await isSessionSystemAdmin(req);
+    const analytics = await listFeedbackAnalytics({ userId: actor.userId, isAdmin });
+    res.json({ success: true, data: analytics });
+  } catch (error: any) {
+    res.status(500).json({ success: false, error: sanitizePublicServerError(error, "Không thể tải thống kê phản hồi") });
+  }
+});
+
+app.post("/api/ai/feedback", requireAppAuth, async (req, res) => {
+  try {
+    const { messageId, question, answerExcerpt, rating, comment, correctionText, liveContext } = req.body || {};
+    const effectiveContext = liveContext || telegramManager.getLiveContext();
+    const actor = await resolveAuthenticatedActorForHttp(req, effectiveContext);
+    if (!actor.userId) {
+      return res.status(401).json({ success: false, error: "Cần đăng nhập để gửi phản hồi." });
+    }
+    const validRatings: AiFeedbackRating[] = ["accurate", "incomplete", "inaccurate", "irrelevant"];
+    if (!validRatings.includes(rating)) {
+      return res.status(400).json({ success: false, error: "Mức đánh giá không hợp lệ." });
+    }
+    const { rooms, departments, staffProfiles, users } = extractArraysFromLiveContext(effectiveContext);
+    const scope = buildAiActorScopeFromInputs({
+      channel: "web",
+      userId: actor.userId,
+      userName: actor.userName,
+      linkedStaffUserId: actor.linkedStaffUserId,
+      isVerifiedTelegram: true,
+      users,
+      staffProfiles,
+      departments,
+      rooms,
+    });
+    const filteredContext = effectiveContext ? filterLiveContextByScope(effectiveContext, scope) : null;
+    const saved = await recordAiFeedback({
+      userId: actor.userId,
+      userName: actor.userName,
+      messageId: String(messageId || ""),
+      question: question ? String(question) : undefined,
+      answerExcerpt: answerExcerpt ? String(answerExcerpt) : undefined,
+      rating,
+      comment: comment ? String(comment) : undefined,
+      correctionText: correctionText ? String(correctionText) : undefined,
+      filteredContext,
+    });
+    res.json({ success: true, data: saved });
+  } catch (error: any) {
+    res.status(500).json({ success: false, error: sanitizePublicServerError(error, "Không thể lưu phản hồi AI") });
+  }
+});
+
+const handleProactiveInsights = async (req: express.Request, res: express.Response) => {
+  try {
+    const bodyCtx = req.method === "POST" ? req.body?.liveContext : undefined;
+    const effectiveContext = bodyCtx || telegramManager.getLiveContext();
+    const actor = await resolveAuthenticatedActorForHttp(req, effectiveContext);
+    if (!actor.userId) {
+      return res.status(401).json({ success: false, error: "Cần đăng nhập để nhận cảnh báo chủ động." });
+    }
+    const prefs = await getUserAiPreferences(actor.userId).catch(() => null);
+    if (prefs && prefs.proactiveAlertsEnabled === false) {
+      return res.json({
+        success: true,
+        data: { generatedAtIso: new Date().toISOString(), generatedAtVN: "", scopeLabel: "", insights: [], disabledByUser: true },
+      });
+    }
+    const { rooms, departments, staffProfiles, users } = extractArraysFromLiveContext(effectiveContext);
+    const scope = buildAiActorScopeFromInputs({
+      channel: "web",
+      userId: actor.userId,
+      userName: actor.userName,
+      linkedStaffUserId: actor.linkedStaffUserId,
+      isVerifiedTelegram: true,
+      users,
+      staffProfiles,
+      departments,
+      rooms,
+    });
+    const filteredContext = effectiveContext ? filterLiveContextByScope(effectiveContext, scope) : {};
+    const out = buildProactiveOperationalInsights({ filteredContext, scope, maxItems: 6 });
+    res.json({ success: true, data: out });
+  } catch (error: any) {
+    res.status(500).json({ success: false, error: sanitizePublicServerError(error, "Không thể tạo cảnh báo chủ động") });
+  }
+};
+app.get("/api/ai/proactive-insights", requireAppAuth, handleProactiveInsights);
+app.post("/api/ai/proactive-insights", requireAppAuth, handleProactiveInsights);
+
+app.post("/api/ai/action-confirm", requireAppAuth, async (req, res) => {
+  try {
+    const { draftType, payload, liveContext } = req.body || {};
+    const effectiveContext = liveContext || telegramManager.getLiveContext();
+    const actor = await resolveAuthenticatedActorForHttp(req, effectiveContext);
+    if (!actor.userId) {
+      return res.status(401).json({ success: false, error: "Cần đăng nhập để xác nhận thao tác." });
+    }
+    const { rooms, departments, staffProfiles, users } = extractArraysFromLiveContext(effectiveContext);
+    const scope = buildAiActorScopeFromInputs({
+      channel: "web",
+      userId: actor.userId,
+      userName: actor.userName,
+      linkedStaffUserId: actor.linkedStaffUserId,
+      isVerifiedTelegram: true,
+      users,
+      staffProfiles,
+      departments,
+      rooms,
+    });
+
+    if (draftType === "create_announcement") {
+      if (!scope.isDepartmentWide && scope.tier === "staff") {
+        return res.status(403).json({
+          success: false,
+          error: "Chỉ Quản trị viên hoặc cấp Quản lý mới có quyền phát hành thông báo khoa.",
+        });
+      }
+      const title = String(payload?.title || "").trim().slice(0, 180);
+      const content = String(payload?.content || "").trim().slice(0, 1200);
+      if (!title || !content) {
+        return res.status(400).json({ success: false, error: "Thiếu tiêu đề hoặc nội dung thông báo." });
+      }
+      return res.json({
+        success: true,
+        data: {
+          approved: true,
+          draftType: "create_announcement",
+          sanitizedPayload: {
+            title,
+            content,
+            category: String(payload?.category || "Thông báo chung").trim().slice(0, 60),
+            isUrgent: Boolean(payload?.isUrgent),
+            senderName: actor.userName,
+          },
+        },
+      });
+    }
+
+    if (draftType === "create_task") {
+      const title = String(payload?.title || "").trim().slice(0, 180);
+      const dueDate = String(payload?.dueDate || "").trim().slice(0, 10);
+      if (!title || !/^\d{4}-\d{2}-\d{2}$/.test(dueDate)) {
+        return res.status(400).json({ success: false, error: "Thiếu tiêu đề hoặc ngày hạn hợp lệ (YYYY-MM-DD)." });
+      }
+      return res.json({
+        success: true,
+        data: {
+          approved: true,
+          draftType: "create_task",
+          sanitizedPayload: {
+            title,
+            description: String(payload?.description || "").trim().slice(0, 800),
+            dueDate,
+            assignee: String(payload?.assignee || actor.userName).trim().slice(0, 120),
+            assigneeId: String(payload?.assigneeId || actor.linkedStaffUserId || actor.userId).trim().slice(0, 60),
+            priority: ["Thấp", "Trung bình", "Cao", "Khẩn cấp"].includes(String(payload?.priority))
+              ? String(payload.priority)
+              : "Trung bình",
+            taskType: [
+              "Xét nghiệm khẩn",
+              "Chẩn đoán hình ảnh",
+              "Bảo trì thiết bị",
+              "Kiểm chuẩn ISO",
+              "Hội chẩn",
+              "Đào tạo",
+              "Hành chính",
+              "Khác",
+            ].includes(String(payload?.taskType))
+              ? String(payload.taskType)
+              : "Hành chính",
+            level: String(payload?.level || "Khoa Cận Lâm Sàng").trim().slice(0, 100),
+            advanceNoticeDays: Math.max(0, Math.min(30, Number(payload?.advanceNoticeDays ?? 1))),
+          },
+        },
+      });
+    }
+
+    return res.status(400).json({ success: false, error: "Loại hành động không được hỗ trợ." });
+  } catch (error: any) {
+    res.status(500).json({ success: false, error: sanitizePublicServerError(error, "Không thể xác nhận thao tác") });
   }
 });
 

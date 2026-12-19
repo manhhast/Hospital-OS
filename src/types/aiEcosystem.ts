@@ -176,6 +176,91 @@ export interface SmartAssistantWebSource {
   uri: string;
 }
 
+export interface DataFreshnessStamp {
+  retrievedAtIso: string;
+  retrievedAtVN: string;
+  contextGeneratedAt?: string;
+  todayIso: string;
+  todayVN: string;
+  sourceMode: 'postgres_live' | 'file_store_and_context';
+}
+
+export interface PendingActionDraft {
+  id: string;
+  draftType: 'create_task' | 'create_announcement';
+  title: string;
+  summary: string;
+  requiresConfirmation: true;
+  status: 'pending' | 'confirmed' | 'cancelled';
+  payload: Record<string, any>;
+}
+
+export interface IsolatedMemoryItem {
+  id: string;
+  userId: string;
+  scope: 'personal' | 'department_rule';
+  category: 'fact' | 'preference' | 'rule' | 'correction';
+  content: string;
+  source: 'auto' | 'user' | 'feedback' | 'telegram';
+  verifiedStatus?: 'verified' | 'unverified_note' | 'preference' | 'policy_blocked';
+  createdAt: string;
+  updatedAt: string;
+  updatedAtMs: number;
+}
+
+export interface UserAiPreferences {
+  userId: string;
+  assistantName: string;
+  communicationStyle: 'chuyen_nghiep' | 'than_thien' | 'ngan_gon';
+  detailLevel: 'ngan_gon' | 'can_bang' | 'chi_tiet';
+  dateFormat: 'dd/MM/yyyy' | 'yyyy-MM-dd';
+  numberFormat: 'vi-VN' | 'standard';
+  proactiveAlertsEnabled: boolean;
+  customInstructions: string;
+  updatedAtMs: number;
+}
+
+export type AiFeedbackRating = 'accurate' | 'incomplete' | 'inaccurate' | 'irrelevant';
+
+export interface AiFeedbackRecord {
+  id: string;
+  userId: string;
+  userName?: string;
+  messageId: string;
+  question?: string;
+  answerExcerpt?: string;
+  rating: AiFeedbackRating;
+  comment?: string;
+  correctionText?: string;
+  verificationStatus:
+    | 'verified_record'
+    | 'preference_saved'
+    | 'mismatch_flagged'
+    | 'needs_review'
+    | 'rejected_policy';
+  verificationNote: string;
+  createdAt: string;
+  createdAtMs: number;
+}
+
+export interface AiFeedbackAnalytics {
+  totalCount: number;
+  byRating: Record<AiFeedbackRating, number>;
+  helpfulRatePct: number;
+  recentFeedback: AiFeedbackRecord[];
+}
+
+export interface ProactiveOperationalInsight {
+  id: string;
+  category: 'leave' | 'attendance' | 'schedule_conflict' | 'task' | 'equipment' | 'certificate';
+  severity: 'CRITICAL' | 'WARNING' | 'INFO';
+  title: string;
+  summary: string;
+  recommendedAction?: string;
+  targetModule?: string;
+  count?: number;
+}
+
 export interface SmartAssistantMessage {
   id: string;
   sender: 'user' | 'assistant';
@@ -189,10 +274,14 @@ export interface SmartAssistantMessage {
   usedWebSearch?: boolean;
   newlyLearnedNote?: string;
   feedback?: 'up' | 'down';
+  feedbackRating?: AiFeedbackRating;
+  feedbackVerificationNote?: string;
   suggestedFollowUps?: string[];
   modelUsed?: string;
   usedLiveContext?: boolean;
   aiWarning?: string;
+  dataFreshness?: DataFreshnessStamp;
+  pendingActions?: PendingActionDraft[];
 }
 
 export type TelegramBotMode =

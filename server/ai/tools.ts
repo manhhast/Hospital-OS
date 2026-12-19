@@ -9,11 +9,26 @@ import {
   type AiActorScope,
 } from './rbacFilter';
 import { getOfficialAttendanceSnapshotForServer } from '../attendanceStore';
-import {
-  loadCloudBucketsForServer,
-  loadScheduledAlertHistoryFromDb,
-} from '../postgresSync';
+import { loadScheduledAlertHistoryFromDb } from '../postgresSync';
 import { normalizeRbacText } from '../../src/utils/rbac';
+import {
+  buildDataFreshnessStamp,
+  detectLeaveShiftConflicts,
+  getTodayIsoVN,
+  lookupOutOfScopeStaffName,
+  resolveAuthorizedAnnualLeaveData,
+} from './dataAccessLayer';
+import crypto from 'crypto';
+
+export interface PendingActionDraft {
+  id: string;
+  draftType: 'create_task' | 'create_announcement';
+  title: string;
+  summary: string;
+  requiresConfirmation: true;
+  status: 'pending' | 'confirmed' | 'cancelled';
+  payload: Record<string, any>;
+}
 
 const COMMON_VI_SURNAMES_OR_NOISE = new Set([
   'nguyen',
@@ -259,6 +274,18 @@ export const AI_FUNCTION_DECLARATIONS: FunctionDeclaration[] = [
           type: Type.NUMBER,
           description: 'Tháng cụ thể (1..12) nếu người dùng hỏi tháng riêng lẻ.',
         },
+        year: {
+          type: Type.NUMBER,
+          description: 'Năm cần tra cứu (ví dụ 2025, 2026).',
+        },
+        department: {
+          type: Type.STRING,
+          description: 'Lọc và tổng hợp theo bộ phận/phòng (vd: Xét nghiệm, CĐHA, Siêu âm).',
+        },
+        sortBy: {
+          type: Type.STRING,
+          description: 'Sắp xếp danh sách: remaining_desc | used_desc | name_asc.',
+        },
       },
     },
   },
@@ -367,6 +394,56 @@ export const AI_FUNCTION_DECLARATIONS: FunctionDeclaration[] = [
       },
     },
   },
+  {
+    name: 'check_schedule_conflicts',
+    description:
+      'Phát hiện xung đột giữa lịch trực/phân công công việc với đơn đăng ký nghỉ phép của nhân sự trong phạm vi quyền RBAC.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        startDate: {
+          type: Type.STRING,
+          description: 'Ngày bắt đầu kiểm tra YYYY-MM-DD (mặc định là hôm nay).',
+        },
+        endDate: {
+          type: Type.STRING,
+          description: 'Ngày kết thúc kiểm tra YYYY-MM-DD.',
+        },
+      },
+    },
+  },
+  {
+    name: 'prepare_task_draft',
+    description:
+      'Tạo BẢN NHÁP công việc mới chờ người dùng xác nhận trên giao diện (KHÔNG tự ý ghi dữ liệu vào hệ thống).',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        title: { type: Type.STRING, description: 'Tiêu đề công việc cần tạo.' },
+        description: { type: Type.STRING, description: 'Mô tả chi tiết.' },
+        dueDate: { type: Type.STRING, description: 'Ngày hạn YYYY-MM-DD.' },
+        priority: { type: Type.STRING, description: 'Thấp | Trung bình | Cao | Khẩn cấp.' },
+        assignee: { type: Type.STRING, description: 'Tên người phụ trách dự kiến.' },
+        taskType: { type: Type.STRING, description: 'Loại công việc.' },
+      },
+      required: ['title'],
+    },
+  },
+  {
+    name: 'prepare_announcement_draft',
+    description:
+      'Tạo BẢN NHÁP thông báo khoa chờ cấp Quản lý/Admin xác nhận trước khi phát hành (KHÔNG tự ý gửi).',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        title: { type: Type.STRING, description: 'Tiêu đề thông báo.' },
+        content: { type: Type.STRING, description: 'Nội dung thông báo.' },
+        category: { type: Type.STRING, description: 'Toàn khoa | Nhóm | Thông báo khẩn | Lịch họp | Đổi lịch trực | Công việc.' },
+        isUrgent: { type: Type.BOOLEAN, description: 'Đánh dấu khẩn nếu cần.' },
+      },
+      required: ['title', 'content'],
+    },
+  },
 ];
 
 export async function executeAiToolCall(
@@ -433,8 +510,18 @@ export async function executeAiToolCall(
           };
         }
 
-        const aiIntel = filteredContext.attendanceIntelligence || {};
-        const employees: any[] = Array.isArray(aiIntel.employees) ? aiIntel.employees : [];
+        const resolved = await resolveAuthorizedAnnualLeaveData({
+          filteredContext,
+          scope,
+          year: args.year ? Number(args.year) : undefined,
+          month: args.month ? Number(args.month) : undefined,
+          department: args.department ? String(args.department) : undefined,
+          sortBy:
+            args.sortBy === 'remaining_desc' || args.sortBy === 'used_desc' || args.sortBy === 'name_asc'
+              ? args.sortBy
+              : undefined,
+        });
+        const employees: any[] = resolved.employees;
         const visibleLeaves: any[] = Array.isArray(filteredContext.staff?.leaveRequests)
           ? filteredContext.staff.leaveRequests
           : Array.isArray(filteredContext.leaveRequests)
@@ -475,19 +562,23 @@ export async function executeAiToolCall(
                 )
               : undefined;
           return {
-            year: aiIntel.year,
+            year: resolved.year,
+            month: resolved.month,
+            retrievedAtVN: resolved.retrievedAtVN,
+            sourceNote: resolved.sourceNote,
             scopeTier: scope.tier,
             isDepartmentWideScope: scope.isDepartmentWide,
             scopeNote: scope.isDepartmentWide
               ? 'Toàn khoa'
               : `Chỉ trong phạm vi quyền hạn (${scope.scopeLabel}), không bao gồm nhân sự ngoài phạm vi`,
-            periodStatuses: aiIntel.periodStatuses || [],
+            periodStatuses: resolved.periodStatuses,
+            departmentStats: resolved.departmentStats,
             selfSummary: selfMatch || null,
             leaveWindowFilter: startDate ? { startDate, endDate } : undefined,
             leaveRequestsInWindowCount: filteredWindowLeaves.length,
             leaveRequestsInWindow: filteredWindowLeaves,
             accessibleEmployeeCount: employees.length,
-            employeesPreview: employees.slice(0, 15).map((e) => ({
+            employeesPreview: employees.slice(0, 25).map((e) => ({
               userId: e.userId,
               fullName: e.fullName,
               unitLabel: e.unitLabel,
@@ -506,10 +597,8 @@ export async function executeAiToolCall(
 
         const matchAccessible = matchVietnamesePersonQuery(personQuery, employees);
         if (!matchAccessible.matched) {
-          const buckets = await loadCloudBucketsForServer(['staff_profiles']).catch(() => ({} as any));
-          const allStaff = Array.isArray(buckets.staff_profiles) ? buckets.staff_profiles : [];
-          const outOfScopeMatch = matchVietnamesePersonQuery(personQuery, allStaff);
-          if (outOfScopeMatch.matched) {
+          const existsOutOfScope = await lookupOutOfScopeStaffName(personQuery);
+          if (existsOutOfScope) {
             return {
               denied: true,
               reason: `Bạn đang ở vai trò ${scope.tierLabel} (${scope.scopeLabel}), không có quyền xem số liệu chấm công/phép năm chi tiết của nhân sự ngoài phạm vi quản lý.`,
@@ -522,7 +611,7 @@ export async function executeAiToolCall(
         }
 
         const target = matchAccessible.matched;
-        const officialSnap = await getOfficialAttendanceSnapshotForServer(aiIntel.year).catch(() => null);
+        const officialSnap = await getOfficialAttendanceSnapshotForServer(resolved.year).catch(() => null);
         let monthlyUsage = target.monthlyUsage || {};
         if (requestedMonth >= 1 && requestedMonth <= 12 && monthlyUsage[requestedMonth]) {
           monthlyUsage = { [requestedMonth]: monthlyUsage[requestedMonth] };
@@ -541,8 +630,10 @@ export async function executeAiToolCall(
         return {
           found: true,
           timesheetOnlyRequested: timesheetOnly,
-          year: aiIntel.year,
-          periodStatuses: aiIntel.periodStatuses || [],
+          year: resolved.year,
+          retrievedAtVN: resolved.retrievedAtVN,
+          sourceNote: resolved.sourceNote,
+          periodStatuses: resolved.periodStatuses,
           employee: {
             userId: target.userId,
             fullName: target.fullName,
@@ -742,6 +833,114 @@ export async function executeAiToolCall(
         return {
           recentScheduledAlerts: alertHistory.slice(0, 10),
           auditLogs: Array.isArray(auditLogs) ? auditLogs.slice(0, 25) : undefined,
+        };
+      }
+
+      case 'check_schedule_conflicts': {
+        if (scope.isUnverifiedTelegram || scope.isGroupChat) {
+          return {
+            denied: true,
+            reason: 'Cần xác thực tài khoản và trò chuyện riêng tư để kiểm tra xung đột lịch trực & nghỉ phép.',
+          };
+        }
+        const todayIso = getTodayIsoVN();
+        const startDate = String(args.startDate || '').trim().slice(0, 10) || todayIso;
+        const endDate = String(args.endDate || '').trim().slice(0, 10) || '2099-12-31';
+        const conflicts = detectLeaveShiftConflicts({
+          filteredContext,
+          scope,
+          startDate,
+          endDate,
+        });
+        const stamp = buildDataFreshnessStamp(filteredContext, false);
+        return {
+          startDate,
+          endDate,
+          retrievedAtVN: stamp.retrievedAtVN,
+          conflictCount: conflicts.length,
+          conflicts: conflicts.slice(0, 30),
+        };
+      }
+
+      case 'prepare_task_draft': {
+        if (scope.isUnverifiedTelegram) {
+          return {
+            denied: true,
+            reason: 'Cần xác thực tài khoản trước khi tạo bản nháp công việc.',
+          };
+        }
+        const title = String(args.title || '').trim().slice(0, 180);
+        if (!title) {
+          return { error: 'Thiếu tiêu đề công việc để tạo bản nháp.' };
+        }
+        const todayIso = getTodayIsoVN();
+        const dueDate = /^\d{4}-\d{2}-\d{2}$/.test(String(args.dueDate || '').trim().slice(0, 10))
+          ? String(args.dueDate).trim().slice(0, 10)
+          : todayIso;
+        const priority = ['Thấp', 'Trung bình', 'Cao', 'Khẩn cấp'].includes(String(args.priority || ''))
+          ? String(args.priority)
+          : 'Trung bình';
+        const draft: PendingActionDraft = {
+          id: `draft-task-${crypto.randomUUID().slice(0, 8)}`,
+          draftType: 'create_task',
+          title,
+          summary: `Bản nháp công việc hạn ${dueDate} · Ưu tiên: ${priority}`,
+          requiresConfirmation: true,
+          status: 'pending',
+          payload: {
+            title,
+            description: String(args.description || '').trim().slice(0, 1000),
+            dueDate,
+            priority,
+            assignee: String(args.assignee || scope.userName || '').trim().slice(0, 120),
+            taskType: String(args.taskType || 'Hành chính').trim().slice(0, 60),
+          },
+        };
+        return {
+          requiresConfirmation: true,
+          persisted: false,
+          draft,
+          note: 'Đã tạo bản nháp công việc chờ người dùng xác nhận trên giao diện trước khi lưu.',
+        };
+      }
+
+      case 'prepare_announcement_draft': {
+        if (scope.isUnverifiedTelegram) {
+          return {
+            denied: true,
+            reason: 'Cần xác thực tài khoản trước khi soạn thảo thông báo.',
+          };
+        }
+        if (!scope.isDepartmentWide && scope.tier === 'staff') {
+          return {
+            denied: true,
+            reason: 'Chỉ Quản trị viên hoặc cấp Quản lý mới có quyền phát hành thông báo khoa.',
+          };
+        }
+        const title = String(args.title || '').trim().slice(0, 180);
+        const content = String(args.content || '').trim().slice(0, 1200);
+        if (!title || !content) {
+          return { error: 'Thiếu tiêu đề hoặc nội dung thông báo để tạo bản nháp.' };
+        }
+        const draft: PendingActionDraft = {
+          id: `draft-ann-${crypto.randomUUID().slice(0, 8)}`,
+          draftType: 'create_announcement',
+          title,
+          summary: `${args.isUrgent ? '[Khẩn] ' : ''}Bản nháp thông báo chờ xác nhận phát hành`,
+          requiresConfirmation: true,
+          status: 'pending',
+          payload: {
+            title,
+            content,
+            category: String(args.category || 'Toàn khoa').trim().slice(0, 60),
+            isUrgent: Boolean(args.isUrgent),
+          },
+        };
+        return {
+          requiresConfirmation: true,
+          persisted: false,
+          draft,
+          note: 'Đã tạo bản nháp thông báo chờ cấp Quản lý/Admin xác nhận trước khi phát hành.',
         };
       }
 

@@ -1,5 +1,10 @@
 import {
+  AiFeedbackAnalytics,
+  AiFeedbackRating,
+  AiFeedbackRecord,
+  IsolatedMemoryItem,
   MorningBriefingData,
+  ProactiveOperationalInsight,
   WorkloadForecastResponse,
   ISOCopilotChatMessage,
   PredictiveMaintenanceSummary,
@@ -7,7 +12,8 @@ import {
   TelegramBotStatus,
   TelegramExclusivityReport,
   TelegramPairingCodeResponse,
-  TelegramPairingStatusResponse
+  TelegramPairingStatusResponse,
+  UserAiPreferences
 } from '../types/aiEcosystem';
 import type {
   AIDetailedMeetingMinutesReport,
@@ -19,7 +25,11 @@ import type {
   ScheduledAlertRuleId
 } from '../types/hospital';
 import type { MeetingTechniqueStatsBundle } from '../utils/meetingReportStats';
-import { buildLiveHospitalContext, syncLiveContextToServer } from './aiContextService';
+import {
+  buildLiveHospitalContext,
+  refreshAttendanceLeaveCache,
+  syncLiveContextToServer
+} from './aiContextService';
 import { postgresSyncService } from './postgresSyncService';
 import { storageService } from './storageService';
 import {
@@ -27,6 +37,15 @@ import {
   isRateLimitCooldownActive,
   markHttpRateLimited
 } from '../utils/networkRateLimit';
+
+function getAiRequestHeaders(extra?: Record<string, string>): Record<string, string> {
+  const currentUser = storageService.getCurrentUser();
+  const base: Record<string, string> = { ...(extra || {}) };
+  if (currentUser?.id) {
+    base['x-cls-user-id'] = currentUser.id;
+  }
+  return postgresSyncService.getAuthHeaders(base);
+}
 
 export const aiService = {
   /**
@@ -37,10 +56,10 @@ export const aiService = {
     history: SmartAssistantMessage[] = [],
     options?: { useWebSearch?: boolean }
   ): Promise<SmartAssistantMessage> {
+    await refreshAttendanceLeaveCache(false);
     const liveContext = buildLiveHospitalContext();
     const currentUser = storageService.getCurrentUser();
     const settings = storageService.getSettings();
-    const learnedMemories = storageService.getAssistantMemories();
     const useWebSearch =
       options?.useWebSearch !== undefined
         ? options.useWebSearch
@@ -48,13 +67,12 @@ export const aiService = {
 
     const response = await fetch('/api/ai/assistant-chat', {
       method: 'POST',
-      headers: postgresSyncService.getAuthHeaders({ 'Content-Type': 'application/json' }),
+      headers: getAiRequestHeaders({ 'Content-Type': 'application/json' }),
       credentials: 'include',
       body: JSON.stringify({
         question,
-        history: history.slice(-8).map(m => ({ sender: m.sender, content: m.content })),
+        history: history.slice(-10).map(m => ({ sender: m.sender, content: m.content })),
         liveContext,
-        learnedMemories,
         useWebSearch,
         userId: currentUser?.id,
         userName: currentUser?.name || 'Cán bộ Khoa CLS',
@@ -68,15 +86,7 @@ export const aiService = {
     }
 
     const d = json.data;
-    let newlyLearnedNote: string | undefined;
-    if (d.newlyLearnedMemory && d.newlyLearnedMemory.content) {
-      storageService.addAssistantMemory({
-        content: d.newlyLearnedMemory.content,
-        category: d.newlyLearnedMemory.category || 'fact',
-        source: 'auto'
-      });
-      newlyLearnedNote = d.newlyLearnedMemory.content;
-    }
+    const newlyLearnedNote = d.newlyLearnedMemory?.content || undefined;
 
     return {
       id: `ast-${Date.now()}`,
@@ -93,8 +103,185 @@ export const aiService = {
       suggestedFollowUps: d.suggestedFollowUps || [],
       modelUsed: d.modelUsed || json.source || 'gemini-4-hydrogen',
       usedLiveContext: Boolean(d.usedLiveContext),
-      aiWarning: d.aiWarning
+      aiWarning: d.aiWarning,
+      dataFreshness: d.dataFreshness,
+      pendingActions: Array.isArray(d.pendingActions) ? d.pendingActions : undefined
     };
+  },
+
+  /**
+   * User-isolated AI Long-Term Memory CRUD
+   */
+  async getUserMemories(): Promise<IsolatedMemoryItem[]> {
+    const res = await fetch('/api/ai/memories', {
+      headers: getAiRequestHeaders(),
+      credentials: 'include'
+    });
+    const json = await res.json();
+    if (!res.ok || !json?.success) return [];
+    return Array.isArray(json.data) ? (json.data as IsolatedMemoryItem[]) : [];
+  },
+
+  async addUserMemory(payload: {
+    content: string;
+    category?: IsolatedMemoryItem['category'];
+    scope?: IsolatedMemoryItem['scope'];
+  }): Promise<IsolatedMemoryItem> {
+    const res = await fetch('/api/ai/memories', {
+      method: 'POST',
+      headers: getAiRequestHeaders({ 'Content-Type': 'application/json' }),
+      credentials: 'include',
+      body: JSON.stringify(payload)
+    });
+    const json = await res.json();
+    if (!res.ok || !json?.success || !json?.data) {
+      throw new Error(json?.error || 'Không thể lưu ghi nhớ cá nhân');
+    }
+    return json.data as IsolatedMemoryItem;
+  },
+
+  async updateUserMemory(
+    memoryId: string,
+    payload: { content: string; category?: IsolatedMemoryItem['category'] }
+  ): Promise<IsolatedMemoryItem> {
+    const res = await fetch(`/api/ai/memories/${encodeURIComponent(memoryId)}`, {
+      method: 'PUT',
+      headers: getAiRequestHeaders({ 'Content-Type': 'application/json' }),
+      credentials: 'include',
+      body: JSON.stringify(payload)
+    });
+    const json = await res.json();
+    if (!res.ok || !json?.success || !json?.data) {
+      throw new Error(json?.error || 'Không thể cập nhật ghi nhớ');
+    }
+    return json.data as IsolatedMemoryItem;
+  },
+
+  async deleteUserMemory(memoryId: string): Promise<void> {
+    const res = await fetch(`/api/ai/memories/${encodeURIComponent(memoryId)}`, {
+      method: 'DELETE',
+      headers: getAiRequestHeaders(),
+      credentials: 'include'
+    });
+    const json = await res.json();
+    if (!res.ok || !json?.success) {
+      throw new Error(json?.error || 'Không thể xóa ghi nhớ');
+    }
+  },
+
+  /**
+   * Per-user AI Personalization Preferences
+   */
+  async getUserPreferences(): Promise<UserAiPreferences | null> {
+    try {
+      const res = await fetch('/api/ai/preferences', {
+        headers: getAiRequestHeaders(),
+        credentials: 'include'
+      });
+      const json = await res.json();
+      return res.ok && json?.success ? (json.data as UserAiPreferences) : null;
+    } catch {
+      return null;
+    }
+  },
+
+  async saveUserPreferences(
+    patch: Partial<Omit<UserAiPreferences, 'userId' | 'updatedAtMs'>>
+  ): Promise<UserAiPreferences> {
+    const res = await fetch('/api/ai/preferences', {
+      method: 'PUT',
+      headers: getAiRequestHeaders({ 'Content-Type': 'application/json' }),
+      credentials: 'include',
+      body: JSON.stringify(patch)
+    });
+    const json = await res.json();
+    if (!res.ok || !json?.success || !json?.data) {
+      throw new Error(json?.error || 'Không thể lưu tùy chỉnh trợ lý');
+    }
+    return json.data as UserAiPreferences;
+  },
+
+  /**
+   * Controlled Self-Learning Feedback & Analytics
+   */
+  async submitFeedback(params: {
+    messageId: string;
+    question?: string;
+    answerExcerpt?: string;
+    rating: AiFeedbackRating;
+    comment?: string;
+    correctionText?: string;
+  }): Promise<{ feedback: AiFeedbackRecord; memoryAdded?: IsolatedMemoryItem }> {
+    const liveContext = buildLiveHospitalContext();
+    const res = await fetch('/api/ai/feedback', {
+      method: 'POST',
+      headers: getAiRequestHeaders({ 'Content-Type': 'application/json' }),
+      credentials: 'include',
+      body: JSON.stringify({ ...params, liveContext })
+    });
+    const json = await res.json();
+    if (!res.ok || !json?.success || !json?.data) {
+      throw new Error(json?.error || 'Không thể gửi đánh giá phản hồi');
+    }
+    return json.data;
+  },
+
+  async getFeedbackAnalytics(): Promise<AiFeedbackAnalytics | null> {
+    try {
+      const res = await fetch('/api/ai/feedback', {
+        headers: getAiRequestHeaders(),
+        credentials: 'include'
+      });
+      const json = await res.json();
+      return res.ok && json?.success ? (json.data as AiFeedbackAnalytics) : null;
+    } catch {
+      return null;
+    }
+  },
+
+  /**
+   * Proactive Operational Insights (RBAC-scoped)
+   */
+  async getProactiveInsights(): Promise<{
+    generatedAtVN: string;
+    insights: ProactiveOperationalInsight[];
+    disabledByUser?: boolean;
+  } | null> {
+    try {
+      await refreshAttendanceLeaveCache(false);
+      const liveContext = buildLiveHospitalContext();
+      const res = await fetch('/api/ai/proactive-insights', {
+        method: 'POST',
+        headers: getAiRequestHeaders({ 'Content-Type': 'application/json' }),
+        credentials: 'include',
+        body: JSON.stringify({ liveContext })
+      });
+      const json = await res.json();
+      return res.ok && json?.success ? json.data : null;
+    } catch {
+      return null;
+    }
+  },
+
+  /**
+   * Confirmation-gated action validation before persisting tasks/announcements
+   */
+  async confirmActionDraft(params: {
+    draftType: 'create_task' | 'create_announcement';
+    payload: Record<string, any>;
+  }): Promise<{ approved: boolean; draftType: string; sanitizedPayload: Record<string, any> }> {
+    const liveContext = buildLiveHospitalContext();
+    const res = await fetch('/api/ai/action-confirm', {
+      method: 'POST',
+      headers: getAiRequestHeaders({ 'Content-Type': 'application/json' }),
+      credentials: 'include',
+      body: JSON.stringify({ ...params, liveContext })
+    });
+    const json = await res.json();
+    if (!res.ok || !json?.success || !json?.data) {
+      throw new Error(json?.error || 'Không thể xác nhận hành động');
+    }
+    return json.data;
   },
 
   /**

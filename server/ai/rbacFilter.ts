@@ -538,6 +538,11 @@ export function filterLiveContextByScope<T extends Record<string, any>>(
       );
 
     const visibleEmployees = Array.isArray(ai.employees) ? ai.employees.filter(filterEmp) : [];
+    const visibleTodayOnLeave = scope.isGroupChat
+      ? []
+      : Array.isArray(ai.todayOnLeave)
+        ? ai.todayOnLeave.filter(filterEmp)
+        : [];
     out.attendanceIntelligence = {
       ...ai,
       employees: visibleEmployees,
@@ -545,12 +550,8 @@ export function filterLiveContextByScope<T extends Record<string, any>>(
         ? ai.pendingLeaveRequests.filter(filterEmp)
         : ai.pendingLeaveRequests,
       rawLeaves: Array.isArray(ai.rawLeaves) ? ai.rawLeaves.filter(filterEmp) : ai.rawLeaves,
-      todayOnLeave: scope.isGroupChat
-        ? []
-        : Array.isArray(ai.todayOnLeave)
-          ? ai.todayOnLeave.filter(filterEmp)
-          : ai.todayOnLeave,
-      onLeaveTodayCount: Array.isArray(ai.todayOnLeave) ? ai.todayOnLeave.length : 0,
+      todayOnLeave: visibleTodayOnLeave,
+      onLeaveTodayCount: visibleTodayOnLeave.length,
       rbacScopeApplied: scope.scopeLabel,
     };
   }

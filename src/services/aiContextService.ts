@@ -17,6 +17,23 @@ import { formatWeeklyRosterSheetName, normalizeRosterNameKey } from '../utils/we
 import type { AttendanceLeaveRequest } from '../types/attendance';
 
 let cachedUnifiedAttendanceLeaves: AttendanceLeaveRequest[] = [];
+let cachedUnifiedAttendanceLeavesUpdatedAt = 0;
+
+export async function refreshAttendanceLeaveCache(force = false, year?: number): Promise<void> {
+  const now = Date.now();
+  if (!force && now - cachedUnifiedAttendanceLeavesUpdatedAt < 15_000) return;
+  try {
+    const settingsPre = storageService.getSettings();
+    const activeYr = year || settingsPre.reportSheetYear || new Date().getFullYear();
+    const unified = await attendanceService.fetchLeaveRequests(activeYr);
+    if (Array.isArray(unified)) {
+      cachedUnifiedAttendanceLeaves = unified;
+      cachedUnifiedAttendanceLeavesUpdatedAt = Date.now();
+    }
+  } catch {
+    // keep previously cached unified attendance leaves if offline/unavailable
+  }
+}
 
 export interface LiveCaseDaySummary {
   year: number;
@@ -1353,16 +1370,7 @@ export async function syncLiveContextToServer(force = false): Promise<boolean> {
     return false;
   }
   try {
-    try {
-      const settingsPre = storageService.getSettings();
-      const activeYr = settingsPre.reportSheetYear || new Date().getFullYear();
-      const unified = await attendanceService.fetchLeaveRequests(activeYr);
-      if (Array.isArray(unified)) {
-        cachedUnifiedAttendanceLeaves = unified;
-      }
-    } catch {
-      // keep previously cached unified attendance leaves if offline/unavailable
-    }
+    await refreshAttendanceLeaveCache(true);
 
     const liveContext = buildLiveHospitalContext();
     const settings = storageService.getSettings();
