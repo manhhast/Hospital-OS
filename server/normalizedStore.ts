@@ -307,6 +307,17 @@ export async function ensureNormalizedTablesAndMigrate(pool: Pool): Promise<void
       updated_at_ms BIGINT NOT NULL,
       PRIMARY KEY (scope, target_id)
     );
+
+    CREATE INDEX IF NOT EXISTS idx_app_buckets_updated_ms
+      ON app_buckets (updated_at_ms);
+    CREATE INDEX IF NOT EXISTS idx_app_report_archives_updated_ms
+      ON app_report_archives (updated_at_ms);
+    CREATE INDEX IF NOT EXISTS idx_his_report_services_updated_ms
+      ON his_report_services (updated_at_ms);
+    CREATE INDEX IF NOT EXISTS idx_his_user_prefs_user_updated_ms
+      ON his_user_preferences (user_id, updated_at_ms);
+    CREATE INDEX IF NOT EXISTS idx_his_reminder_logs_updated_ms
+      ON his_reminder_logs (updated_at_ms);
   `);
 
   // One-time idempotent migration from legacy app_buckets & app_report_archives

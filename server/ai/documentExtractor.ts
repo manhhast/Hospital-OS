@@ -1,6 +1,7 @@
 import zlib from 'zlib';
 import { readSheet } from 'read-excel-file/node';
 import { getSharedPgPool } from '../postgresSync';
+import { dataTransferMonitor } from '../dataTransferMonitor';
 
 export interface BlobRecordMetadata {
   id: string;
@@ -280,54 +281,93 @@ export async function searchHospitalDocumentsAndBlobs(
     return true;
   });
 
-  // Query PostgreSQL his_file_blobs if available
+  // Query PostgreSQL his_file_blobs in two phases: metadata first, BYTEA content ONLY for uncached/changed blobs
   const blobTexts = new Map<string, { meta: BlobRecordMetadata; text: string }>();
   const pool = getSharedPgPool();
   if (pool) {
     try {
       const targetIds = Array.from(blobIdsNeeded).slice(0, 40);
-      const sql =
+      const metaSql =
         targetIds.length > 0
-          ? `SELECT id, filename, mime_type, size_bytes, sha256, scope, created_at_ms, content
+          ? `SELECT id, filename, mime_type, size_bytes, sha256, scope, created_at_ms
              FROM his_file_blobs
              WHERE id = ANY($1::text[])
              ORDER BY created_at_ms DESC
              LIMIT 40`
-          : `SELECT id, filename, mime_type, size_bytes, sha256, scope, created_at_ms, content
+          : `SELECT id, filename, mime_type, size_bytes, sha256, scope, created_at_ms
              FROM his_file_blobs
              ORDER BY created_at_ms DESC
              LIMIT 30`;
-      const res = await pool.query(sql, targetIds.length > 0 ? [targetIds] : []);
-      for (const row of res.rows) {
+      const metaRes = await pool.query(metaSql, targetIds.length > 0 ? [targetIds] : []);
+      const idsNeedingContent: string[] = [];
+      const metaById = new Map<string, BlobRecordMetadata>();
+      let cachedSavedBytes = 0;
+
+      for (const row of metaRes.rows) {
         const blobId = String(row.id);
         const sha256 = String(row.sha256 || '');
-        let extracted = '';
+        const sizeBytes = Number(row.size_bytes || 0);
+        const meta: BlobRecordMetadata = {
+          id: blobId,
+          filename: String(row.filename || ''),
+          mimeType: String(row.mime_type || ''),
+          sizeBytes,
+          sha256,
+          scope: String(row.scope || 'general'),
+          createdAtMs: Number(row.created_at_ms || 0),
+        };
+        metaById.set(blobId, meta);
+
         const cached = extractedTextCache.get(blobId);
         if (cached && cached.sha256 === sha256) {
-          extracted = cached.text;
-        } else if (Buffer.isBuffer(row.content) && Number(row.size_bytes || row.content.length) <= 8 * 1024 * 1024) {
-          extracted = await extractTextFromBlobBuffer(
-            row.content,
-            String(row.filename || ''),
-            String(row.mime_type || '')
-          );
-          if (extractedTextCache.size >= MAX_CACHE_ENTRIES) {
-            const oldestKey = extractedTextCache.keys().next().value;
-            if (oldestKey) extractedTextCache.delete(oldestKey);
-          }
-          extractedTextCache.set(blobId, { sha256, text: extracted });
+          blobTexts.set(blobId, { meta, text: cached.text });
+          cachedSavedBytes += sizeBytes;
+        } else if (sizeBytes <= 8 * 1024 * 1024) {
+          idsNeedingContent.push(blobId);
+        } else {
+          blobTexts.set(blobId, { meta, text: '' });
         }
-        blobTexts.set(blobId, {
-          meta: {
-            id: blobId,
-            filename: String(row.filename || ''),
-            mimeType: String(row.mime_type || ''),
-            sizeBytes: Number(row.size_bytes || 0),
-            sha256,
-            scope: String(row.scope || 'general'),
-            createdAtMs: Number(row.created_at_ms || 0),
-          },
-          text: extracted,
+      }
+
+      if (cachedSavedBytes > 0) {
+        dataTransferMonitor.recordDbRead({
+          operation: 'his_file_blobs:content_cached',
+          cacheHit: true,
+          estimatedBytes: cachedSavedBytes,
+        });
+      }
+
+      if (idsNeedingContent.length > 0) {
+        const contentRes = await pool.query(
+          `SELECT id, content FROM his_file_blobs WHERE id = ANY($1::text[])`,
+          [idsNeedingContent]
+        );
+        let readBytes = 0;
+        for (const row of contentRes.rows) {
+          const blobId = String(row.id);
+          const meta = metaById.get(blobId);
+          if (!meta) continue;
+          let extracted = '';
+          if (Buffer.isBuffer(row.content)) {
+            readBytes += row.content.length;
+            extracted = await extractTextFromBlobBuffer(
+              row.content,
+              meta.filename,
+              meta.mimeType
+            );
+            if (extractedTextCache.size >= MAX_CACHE_ENTRIES) {
+              const oldestKey = extractedTextCache.keys().next().value;
+              if (oldestKey) extractedTextCache.delete(oldestKey);
+            }
+            extractedTextCache.set(blobId, { sha256: meta.sha256, text: extracted });
+          }
+          blobTexts.set(blobId, { meta, text: extracted });
+        }
+        dataTransferMonitor.recordDbRead({
+          operation: 'his_file_blobs:content_fetch',
+          cacheHit: false,
+          estimatedBytes: readBytes,
+          rowsReturned: contentRes.rows.length,
         });
       }
     } catch {

@@ -46,6 +46,7 @@ import {
   type FontScaleMode
 } from '../../utils/fontScale';
 import { AdminStaffLinkPanel } from '../users/AdminStaffLinkPanel';
+import { DataTransferMonitorCard } from './DataTransferMonitorCard';
 
 interface SettingsViewProps {
   onShowToast: (title: string, message: string, type: 'success' | 'error' | 'warning' | 'info') => void;
@@ -918,6 +919,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
           );
         })()}
+
+        {storageService.getCurrentUser()?.role === 'Admin' && (
+          <DataTransferMonitorCard />
+        )}
 
         {/* SHEET 1: GOOGLE SHEET BÁO CÁO SỐ CA */}
         <div className="bg-white dark:bg-slate-900 rounded-xl p-5 border border-[#DFE7F0] dark:border-emerald-900/50 shadow-xs space-y-4">

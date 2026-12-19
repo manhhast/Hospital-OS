@@ -569,6 +569,81 @@ export const reportArchiveService = {
     return normalizedCloud;
   },
 
+  /**
+   * Incremental cell-level delta merge: updates only modified cells (serviceId + day)
+   * without discarding untouched services or days from memory cache.
+   */
+  applyCloudReportCellDeltas(
+    year: number,
+    monthKey: string,
+    cells: Array<{
+      serviceId: string;
+      category: string;
+      name: string;
+      day: number;
+      bh: number | string;
+      nd: number | string;
+      isManual?: boolean;
+      manualBy?: string | null;
+      manualAt?: string | null;
+    }>
+  ): ArchivedCaseReportItem[] {
+    const existing = this.loadYearArchiveSync(year)[monthKey] || [];
+    if (!Array.isArray(cells) || cells.length === 0) {
+      return existing;
+    }
+
+    const byId = new Map<string, ArchivedCaseReportItem>();
+    const nextList: ArchivedCaseReportItem[] = existing.map((item) => {
+      const cloned: ArchivedCaseReportItem = {
+        ...item,
+        dailyData: { ...(item.dailyData || {}) },
+        manualDays: item.manualDays ? { ...item.manualDays } : undefined
+      };
+      byId.set(cloned.id, cloned);
+      return cloned;
+    });
+
+    for (const c of cells) {
+      if (!c?.serviceId || !Number.isInteger(c.day) || c.day < 1 || c.day > 31) continue;
+      let target = byId.get(c.serviceId);
+      if (!target) {
+        target = {
+          id: c.serviceId,
+          category: c.category || 'Khác',
+          name: c.name || c.serviceId,
+          dailyData: {}
+        };
+        byId.set(c.serviceId, target);
+        nextList.push(target);
+      } else {
+        if (c.category) target.category = c.category;
+        if (c.name) target.name = c.name;
+      }
+
+      target.dailyData[c.day] = {
+        bh: c.bh === 'LT' ? 'LT' : Number(c.bh || 0),
+        nd: c.nd === 'LT' ? 'LT' : Number(c.nd || 0)
+      };
+
+      if (c.isManual) {
+        if (!target.manualDays) target.manualDays = {};
+        target.manualDays[c.day] = {
+          updatedAt: c.manualAt || '',
+          updatedBy: c.manualBy || ''
+        };
+      }
+    }
+
+    this.persistMonthArchive(year, monthKey, nextList, true);
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent(REPORT_ARCHIVE_UPDATED_EVENT, { detail: { year, monthKey } })
+      );
+    }
+    return nextList;
+  },
+
   getYearMeta(year: number): YearArchiveMeta {
     const mem = memoryYearMeta.get(year);
     if (mem) return mem;

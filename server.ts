@@ -66,6 +66,7 @@ import {
   triggerLeaveSheetAutoSyncCatchUp,
 } from "./server/leaveSheetStore";
 import { getStaticAssetCacheHeaders } from "./src/utils/pwaConfig";
+import { createJsonCompressionAndTelemetryMiddleware } from "./server/dataTransferMonitor";
 
 function getRequestHostLabel(req: express.Request): string {
   const fwd = String(req.headers["x-forwarded-host"] || "").split(",")[0].trim();
@@ -95,6 +96,7 @@ app.use((req, res, next) => {
   }
   next();
 });
+app.use(createJsonCompressionAndTelemetryMiddleware());
 app.use(express.json({ limit: "24mb" }));
 
 const aiEndpointRateTracker = new Map<string, { count: number; resetAt: number }>();

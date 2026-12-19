@@ -4856,13 +4856,13 @@ export function startScheduledAlertsEngine() {
   console.log(
     `[ScheduledAlerts] Engine started (VN time: ${vnNow.dateTimeVN} | Default schedules: 06:00, 11:30, 13:02, 17:00)`
   );
-  // Allow startup Postgres & Telegram hydration to complete, then run catch-up check every 20 seconds
+  // Allow startup Postgres & Telegram hydration to complete, then run catch-up check every 60 seconds
   setTimeout(() => {
     void runSchedulerTick();
-  }, 10000).unref();
+  }, 15000).unref();
   schedulerInterval = setInterval(() => {
     void runSchedulerTick();
-  }, 20000);
+  }, 60000);
   schedulerInterval.unref();
 }
 

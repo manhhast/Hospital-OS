@@ -25,7 +25,8 @@ import { validateAppsScriptUrl } from "./weeklyRosterStore";
 
 const SAMPLE_DEMO_SHEET_ID = "1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms";
 const LEAVE_SHEET_AUTOSYNC_ADVISORY_LOCK_ID = 918273645;
-const LEAVE_SHEET_AUTOSYNC_TICK_MS = 20 * 1000;
+const LEAVE_SHEET_AUTOSYNC_TICK_MS = 60 * 1000;
+const LEAVE_SHEET_CONFIG_CACHE_TTL_MS = 10 * 60 * 1000;
 const LEAVE_SHEET_RETRY_BACKOFF_CAP_MS = 60 * 1000;
 const VN_TIMEZONE = "Asia/Ho_Chi_Minh";
 
@@ -77,6 +78,7 @@ const ALLOWED_APPS_SCRIPT_HOSTS = new Set([
 ]);
 
 let fileStoreCache: LeaveSheetStoreData | null = null;
+let pgStoreCache: { data: LeaveSheetStoreData; fetchedAtMs: number } | null = null;
 let fileStoreQueue: Promise<unknown> = Promise.resolve();
 let pgSchemaReady: Promise<void> | null = null;
 let autoSyncIntervalTimer: NodeJS.Timeout | null = null;
@@ -358,9 +360,19 @@ async function ensurePgSchema(pool: Pool): Promise<void> {
   await pgSchemaReady;
 }
 
-async function loadStoreState(pool: Pool | null): Promise<LeaveSheetStoreData> {
+async function loadStoreState(
+  pool: Pool | null,
+  options?: { forceFresh?: boolean }
+): Promise<LeaveSheetStoreData> {
   if (!pool) {
     return loadFileStore();
+  }
+  if (
+    !options?.forceFresh &&
+    pgStoreCache &&
+    Date.now() - pgStoreCache.fetchedAtMs < LEAVE_SHEET_CONFIG_CACHE_TTL_MS
+  ) {
+    return pgStoreCache.data;
   }
   await ensurePgSchema(pool);
   const res = await pool.query<{
@@ -383,28 +395,33 @@ async function loadStoreState(pool: Pool | null): Promise<LeaveSheetStoreData> {
      WHERE id = 'default'
      LIMIT 1`
   );
-  if (res.rows.length === 0) {
-    return createDefaultStore();
-  }
-  const row = res.rows[0];
-  return {
-    appsScriptUrl:
-      row.apps_script_url ||
-      String(process.env.LEAVE_SHEET_APPS_SCRIPT_URL || "").trim(),
-    lastSyncedAt: row.last_synced_at || undefined,
-    lastSyncUrl: row.last_sync_url || undefined,
-    updatedAtMs: Number(row.updated_at_ms) || 0,
-    updatedById: row.updated_by_id || undefined,
-    updatedByName: row.updated_by_name || undefined,
-    autoSyncEnabled: typeof row.auto_sync_enabled === "boolean" ? row.auto_sync_enabled : null,
-    autoSyncIntervalMinutes:
-      typeof row.auto_sync_interval_minutes === "number" && row.auto_sync_interval_minutes > 0
-        ? normalizeServerAutoSyncIntervalMinutes(row.auto_sync_interval_minutes)
-        : null,
-    autoSyncUpdatedAtMs: Number(row.auto_sync_updated_at_ms) || 0,
-    lastAutoSyncError: row.last_auto_sync_error || undefined,
-    lastAutoSyncAttemptMs: Number(row.last_auto_sync_attempt_ms) || 0,
-  };
+  const data: LeaveSheetStoreData =
+    res.rows.length === 0
+      ? createDefaultStore()
+      : {
+          appsScriptUrl:
+            res.rows[0].apps_script_url ||
+            String(process.env.LEAVE_SHEET_APPS_SCRIPT_URL || "").trim(),
+          lastSyncedAt: res.rows[0].last_synced_at || undefined,
+          lastSyncUrl: res.rows[0].last_sync_url || undefined,
+          updatedAtMs: Number(res.rows[0].updated_at_ms) || 0,
+          updatedById: res.rows[0].updated_by_id || undefined,
+          updatedByName: res.rows[0].updated_by_name || undefined,
+          autoSyncEnabled:
+            typeof res.rows[0].auto_sync_enabled === "boolean"
+              ? res.rows[0].auto_sync_enabled
+              : null,
+          autoSyncIntervalMinutes:
+            typeof res.rows[0].auto_sync_interval_minutes === "number" &&
+            res.rows[0].auto_sync_interval_minutes > 0
+              ? normalizeServerAutoSyncIntervalMinutes(res.rows[0].auto_sync_interval_minutes)
+              : null,
+          autoSyncUpdatedAtMs: Number(res.rows[0].auto_sync_updated_at_ms) || 0,
+          lastAutoSyncError: res.rows[0].last_auto_sync_error || undefined,
+          lastAutoSyncAttemptMs: Number(res.rows[0].last_auto_sync_attempt_ms) || 0,
+        };
+  pgStoreCache = { data, fetchedAtMs: Date.now() };
+  return data;
 }
 
 async function saveStoreState(
@@ -429,7 +446,7 @@ async function saveStoreState(
     });
   }
   await ensurePgSchema(pool);
-  const current = await loadStoreState(pool);
+  const current = await loadStoreState(pool, { forceFresh: true });
   const updated = updater(current);
   await pool.query(
     `INSERT INTO his_leave_sheet_config (
@@ -462,6 +479,7 @@ async function saveStoreState(
       updated.lastAutoSyncAttemptMs || 0,
     ]
   );
+  pgStoreCache = { data: updated, fetchedAtMs: Date.now() };
   return updated;
 }
 
@@ -818,6 +836,21 @@ export async function runLeaveSheetAutoSyncTick(reason = "interval"): Promise<bo
   let hasAdvisoryLock = false;
 
   try {
+    // Check cached store & settings FIRST so idle ticks don't open DB connections or advisory locks!
+    const [cachedStore, cachedSettingsMeta] = await Promise.all([
+      loadStoreState(pool),
+      loadSettingsBucketWithMetaForServer(),
+    ]);
+    const preSchedule = computeLeaveSheetAutoSyncSchedule({
+      store: cachedStore,
+      settings: cachedSettingsMeta.settings,
+      settingsUpdatedAtMs: cachedSettingsMeta.updatedAtMs,
+      nowMs: Date.now(),
+    });
+    if (!preSchedule.serverAutoSyncActive || !preSchedule.dueNow) {
+      return false;
+    }
+
     await ensurePgSchema(pool);
     advisoryClient = await pool.connect();
     const lockRes = await advisoryClient.query<{ locked: boolean }>(
@@ -829,8 +862,9 @@ export async function runLeaveSheetAutoSyncTick(reason = "interval"): Promise<bo
       return false;
     }
 
+    // Re-read fresh config under advisory lock to guarantee multi-instance correctness
     const [store, settingsMeta] = await Promise.all([
-      loadStoreState(pool),
+      loadStoreState(pool, { forceFresh: true }),
       loadSettingsBucketWithMetaForServer(),
     ]);
     const schedule = computeLeaveSheetAutoSyncSchedule({
@@ -943,15 +977,15 @@ export function triggerLeaveSheetAutoSyncCatchUp(reason = "catchup"): void {
 
 export function startLeaveSheetAutoSyncEngine(): void {
   if (autoSyncIntervalTimer) return;
-  console.log("[LeaveSheetAutoSync] Server background auto-sync engine started (20s check)");
+  console.log("[LeaveSheetAutoSync] Server background auto-sync engine started (60s cached check)");
   autoSyncStartupTimer = setTimeout(() => {
     autoSyncStartupTimer = null;
     void runLeaveSheetAutoSyncTick("startup_catchup");
-  }, 8000);
+  }, 15000);
   autoSyncStartupTimer.unref();
 
   autoSyncIntervalTimer = setInterval(() => {
-    void runLeaveSheetAutoSyncTick("interval_20s");
+    void runLeaveSheetAutoSyncTick("interval_60s");
   }, LEAVE_SHEET_AUTOSYNC_TICK_MS);
   autoSyncIntervalTimer.unref();
 }

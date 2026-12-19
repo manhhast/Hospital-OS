@@ -179,6 +179,8 @@ class PostgresSyncService {
   private isPollingChanges = false;
   private hasHydratedState = false;
   private lockMutationSeq = 0;
+  private lastStateEtag = '';
+  private pollConsecutiveFailures = 0;
 
   private state: PostgresSyncState = {
     configured: false,
@@ -1548,10 +1550,24 @@ class PostgresSyncService {
     this.isHydrating = true;
 
     try {
+      const reqHeaders =
+        this.hasHydratedState && this.lastStateEtag
+          ? this.authHeaders({ 'If-None-Match': this.lastStateEtag })
+          : this.authHeaders();
       const res = await fetch('/api/db/state', {
-        headers: this.authHeaders(),
+        headers: reqHeaders,
         credentials: 'include'
       });
+
+      if (res.status === 304 && this.hasHydratedState) {
+        this.setState({
+          status: 'synced',
+          connected: true,
+          lastSyncedAt: formatNowShort(),
+          errorMessage: null
+        });
+        return;
+      }
 
       if (res.status === 423) {
         const lockedData = await res.json().catch(() => null);
@@ -1562,6 +1578,7 @@ class PostgresSyncService {
       if (res.status === 401) {
         this.saveSessionToken('');
         this.hasHydratedState = false;
+        this.lastStateEtag = '';
         clearPersistedScreenLock();
         clearPendingActiveModule();
         storageService.setAuthenticated(false);
@@ -1583,6 +1600,9 @@ class PostgresSyncService {
       if (!res.ok || !data?.success) {
         throw new Error(data?.error || 'Không thể tải dữ liệu từ PostgreSQL.');
       }
+
+      const etag = res.headers.get('etag');
+      if (etag) this.lastStateEtag = etag;
 
       this.lastServerTimeMs = Number(data.serverTimeMs || Date.now());
       const remoteBuckets = (data.buckets || {}) as Record<
@@ -1948,22 +1968,25 @@ class PostgresSyncService {
     this.connectLiveStream();
     if (this.pollTimer !== null) return;
 
-    // Adaptive safety-net poll: 60s when SSE live stream is connected, 15s fallback when disconnected
+    // Adaptive safety-net poll: 300s (5m) when SSE live stream is connected, 30s fallback when disconnected
     this.pollTimer = window.setInterval(() => {
       if (this.state.locked || document.visibilityState !== 'visible' || isRateLimitCooldownActive()) return;
       void this.flushFailedRetries();
-      const minCadenceMs = this.state.liveStreamConnected ? 60000 : 15000;
+      const baseCadenceMs = this.state.liveStreamConnected ? 300000 : 30000;
+      const backoffMultiplier = Math.min(4, Math.pow(2, this.pollConsecutiveFailures));
+      const minCadenceMs = baseCadenceMs * backoffMultiplier;
       if (Date.now() - this.lastChangesPollAtMs >= minCadenceMs) {
         void this.pollChanges(false);
       }
-    }, 15000);
+    }, 30000);
 
     if (!this.focusHandler) {
       this.focusHandler = () => {
         if (isRateLimitCooldownActive()) return;
         if (!this.streamAbortController) this.connectLiveStream();
         void this.flushFailedRetries();
-        if (Date.now() - this.lastChangesPollAtMs >= 8000) {
+        const minDebounceMs = this.state.liveStreamConnected ? 30000 : 15000;
+        if (Date.now() - this.lastChangesPollAtMs >= minDebounceMs) {
           void this.pollChanges(false);
         }
       };
@@ -1986,7 +2009,8 @@ class PostgresSyncService {
           if (isRateLimitCooldownActive()) return;
           if (!this.streamAbortController) this.connectLiveStream();
           void this.flushFailedRetries();
-          if (Date.now() - this.lastChangesPollAtMs >= 8000) {
+          const minDebounceMs = this.state.liveStreamConnected ? 30000 : 15000;
+          if (Date.now() - this.lastChangesPollAtMs >= minDebounceMs) {
             void this.pollChanges(false);
           }
         } else {
@@ -2044,7 +2068,7 @@ class PostgresSyncService {
     this.isPollingChanges = true;
     this.lastChangesPollAtMs = Date.now();
     try {
-      const res = await fetch(`/api/v2/changes?since=${this.lastServerTimeMs}`, {
+      const res = await fetch(`/api/v2/changes?since=${this.lastServerTimeMs}&reportDelta=1`, {
         headers: this.authHeaders(),
         credentials: 'include'
       });
@@ -2056,6 +2080,7 @@ class PostgresSyncService {
       }
 
       if (res.status === 429) {
+        this.pollConsecutiveFailures = Math.min(4, this.pollConsecutiveFailures + 1);
         markHttpRateLimited(res.headers.get('retry-after'));
         return;
       }
@@ -2063,6 +2088,7 @@ class PostgresSyncService {
       if (res.status === 401) {
         this.saveSessionToken('');
         this.hasHydratedState = false;
+        this.lastStateEtag = '';
         clearPersistedScreenLock();
         clearPendingActiveModule();
         storageService.setAuthenticated(false);
@@ -2081,7 +2107,11 @@ class PostgresSyncService {
       }
 
       const data = await res.json();
-      if (!res.ok || !data?.success) return;
+      if (!res.ok || !data?.success) {
+        this.pollConsecutiveFailures = Math.min(4, this.pollConsecutiveFailures + 1);
+        return;
+      }
+      this.pollConsecutiveFailures = 0;
       clearHttpRateLimit();
 
       this.lastServerTimeMs = Number(data.serverTimeMs || this.lastServerTimeMs);
@@ -2095,6 +2125,25 @@ class PostgresSyncService {
         if (incomingChanges.length > 0) {
           const changed = storageService.applyServerEntityChanges(incomingChanges);
           if (changed) appliedSomething = true;
+        }
+      }
+
+      if (Array.isArray(data.reportCellChanges) && data.reportCellChanges.length > 0) {
+        for (const delta of data.reportCellChanges) {
+          if (delta?.archiveKey && delta?.updatedAtMs) {
+            this.reportArchiveVersions[delta.archiveKey] = Number(delta.updatedAtMs);
+          }
+          if (
+            delta?.year &&
+            delta?.monthKey &&
+            Array.isArray(delta.cells) &&
+            delta.cells.length > 0 &&
+            !this.pendingCellTimers[delta.archiveKey] &&
+            !this.pendingReportTimers[delta.archiveKey]
+          ) {
+            reportArchiveService.applyCloudReportCellDeltas(delta.year, delta.monthKey, delta.cells);
+            appliedSomething = true;
+          }
         }
       }
 
@@ -2143,9 +2192,30 @@ class PostgresSyncService {
         });
       }
     } catch {
-      // ignore transient network errors on background poll
+      this.pollConsecutiveFailures = Math.min(4, this.pollConsecutiveFailures + 1);
     } finally {
       this.isPollingChanges = false;
+    }
+  }
+
+  public async ensureReportArchiveLoaded(archiveKey: string): Promise<boolean> {
+    if (!this.state.configured || !this.state.authenticated || this.state.locked) return false;
+    if (!/^(19|20|21)[0-9]{2}_m(0[1-9]|1[0-2])$/.test(archiveKey)) return false;
+    try {
+      const res = await fetch(`/api/db/report-archive/${encodeURIComponent(archiveKey)}`, {
+        headers: this.authHeaders(),
+        credentials: 'include'
+      });
+      if (!res.ok) return false;
+      const data = await res.json();
+      if (!data?.success || !Array.isArray(data.items)) return false;
+      if (data.updatedAtMs) {
+        this.reportArchiveVersions[archiveKey] = Number(data.updatedAtMs);
+      }
+      reportArchiveService.applyCloudMonthArchive(Number(data.year), String(data.monthKey), data.items);
+      return true;
+    } catch {
+      return false;
     }
   }
 

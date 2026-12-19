@@ -38,6 +38,8 @@ import {
   type CellUpdateInput,
   type StoredFileMeta,
 } from "./normalizedStore";
+import { dataTransferMonitor, estimateJsonBytes } from "./dataTransferMonitor";
+import { serverReadCache } from "./serverReadCache";
 
 export const ALLOWED_CLOUD_BUCKETS = new Set<string>([
   "tasks",
@@ -208,6 +210,41 @@ export function closeActiveStreamsForUser(userId: string): void {
   activeSseStreamsByUser.delete(userId);
 }
 
+function invalidateCacheForChangeEvent(evt: PostgresLiveChangeEvent): void {
+  if (evt.type === "bucket" && evt.key) {
+    serverReadCache.invalidateBucket(evt.key, evt.updatedAtMs);
+    return;
+  }
+  if (evt.type === "report_archive" && evt.key) {
+    serverReadCache.invalidateArchive(evt.key, evt.updatedAtMs);
+    return;
+  }
+  if (evt.type === "entities") {
+    const types = Array.isArray(evt.entityTypes) && evt.entityTypes.length > 0
+      ? evt.entityTypes
+      : evt.key
+      ? evt.key.split(",").map((k) => k.trim()).filter(Boolean)
+      : [];
+    if (types.length > 0) {
+      types.forEach((t) => serverReadCache.invalidateBucket(t, evt.updatedAtMs));
+    } else {
+      serverReadCache.invalidateAllBuckets(evt.updatedAtMs);
+    }
+    return;
+  }
+  if (evt.type === "reminders") {
+    serverReadCache.invalidateReminders(evt.updatedAtMs);
+    return;
+  }
+  if (evt.type === "bulk") {
+    serverReadCache.invalidateAll(evt.updatedAtMs);
+    return;
+  }
+  if (evt.type === "preferences" || evt.type === "session_lock" || evt.type === "session_unlock") {
+    serverReadCache.bumpRevision(evt.updatedAtMs);
+  }
+}
+
 async function ensurePgNotifyListener(pool: Pool): Promise<void> {
   if (notifyListenerClient || notifyListenerStarting) return;
   notifyListenerStarting = true;
@@ -228,6 +265,7 @@ async function ensurePgNotifyListener(pool: Pool): Promise<void> {
           );
           return;
         }
+        invalidateCacheForChangeEvent(parsed);
         syncStreamClients.forEach((cb) => cb(parsed));
       } catch {
         // ignore malformed notification payload
@@ -273,6 +311,7 @@ export function subscribeTelegramTakeover(
 function broadcastPostgresChange(pool: Pool, evt: PostgresLiveChangeEvent): void {
   const fullEvent: PostgresLiveChangeEvent = { ...evt, emitterId: SERVER_EMITTER_ID };
   if (evt.type !== "telegram_takeover") {
+    invalidateCacheForChangeEvent(fullEvent);
     syncStreamClients.forEach((cb) => cb(fullEvent));
   }
   const payload = JSON.stringify(fullEvent).slice(0, 7000);
@@ -678,11 +717,35 @@ export async function loadStoredTelegramSettingsFromDb(): Promise<{
   const pool = getPool();
   if (!pool) return null;
   try {
-    await ensureSchema(pool);
-    const res = await pool.query<{ items: unknown }>(
-      `SELECT items FROM app_buckets WHERE bucket_key = 'settings' LIMIT 1`
-    );
-    const first = Array.isArray(res.rows[0]?.items) ? res.rows[0].items[0] : null;
+    const cached = serverReadCache.getBucket("settings");
+    let first: unknown = null;
+    if (cached) {
+      dataTransferMonitor.recordDbRead({
+        operation: "app_buckets:settings_telegram",
+        cacheHit: true,
+        estimatedBytes: cached.estimatedBytes,
+      });
+      first = Array.isArray(cached.items) ? cached.items[0] : null;
+    } else {
+      await ensureSchema(pool);
+      const res = await pool.query<{ items: unknown; updated_at_ms: string | number }>(
+        `SELECT items, updated_at_ms FROM app_buckets WHERE bucket_key = 'settings' LIMIT 1`
+      );
+      const row = res.rows[0];
+      const items = Array.isArray(row?.items) ? (row.items as Record<string, unknown>[]) : [];
+      const saved = serverReadCache.setBucket({
+        bucketKey: "settings",
+        items,
+        updatedAtMs: Number(row?.updated_at_ms || 0),
+      });
+      dataTransferMonitor.recordDbRead({
+        operation: "app_buckets:settings_telegram",
+        cacheHit: false,
+        estimatedBytes: saved.estimatedBytes,
+        rowsReturned: res.rows.length,
+      });
+      first = items[0] ?? null;
+    }
     if (!first || typeof first !== "object") return null;
     const obj = first as Record<string, unknown>;
     const botToken = typeof obj.telegramBotToken === "string" ? obj.telegramBotToken.trim() : "";
@@ -3592,6 +3655,7 @@ export function registerPostgresSyncRoutes(app: Express): void {
         true
       );
       await client.query("COMMIT");
+      serverReadCache.invalidateBucket("users", nowMs);
       clearAuthFailures(rateKey);
 
       const [secret, revocationState] = await Promise.all([
@@ -3792,6 +3856,7 @@ export function registerPostgresSyncRoutes(app: Express): void {
             );
           }
           await client.query("COMMIT");
+          serverReadCache.invalidateBucket("users", Date.now());
         } catch {
           await client.query("ROLLBACK").catch(() => {});
         } finally {
@@ -4525,67 +4590,217 @@ export function registerPostgresSyncRoutes(app: Express): void {
     res.json({ success: true });
   });
 
-  // 5. Full State Pull (authenticated + scrubbed credentials & secrets + row versions/prefs/reminders)
+  // 5. Full State Pull (authenticated + cached + ETag/304 + scrubbed credentials & secrets)
   app.get("/api/db/state", requirePgAuth, async (req: AuthedRequest, res) => {
     try {
       const pool = getPool()!;
-      await ensureSchema(pool);
       const session = req.pgSession!;
-      const [bucketsRes, archivesRes, versionMap, prefsRes, remindersRes, viewerIsAdmin] = await Promise.all([
-        pool.query<{
-          bucket_key: string;
-          items: Record<string, unknown>[];
-          updated_at_ms: string;
-          updated_by_name: string | null;
-        }>(
-          `SELECT bucket_key, items, updated_at_ms::text, updated_by_name FROM app_buckets`
-        ),
-        pool.query<{
-          archive_key: string;
-          year: number;
-          month_key: string;
-          items: unknown[];
-          updated_at_ms: string;
-        }>(
-          `SELECT archive_key, year, month_key, items, updated_at_ms::text FROM app_report_archives`
-        ),
-        loadEntityVersionMap(pool),
+      const viewerIsAdmin = await isSessionSystemAdmin(req);
+      const includeArchivesMode = String(req.query.includeArchives || "all").trim().toLowerCase();
+      const archiveYearsParam = String(req.query.archiveYears || "").trim();
+      const archiveYearSet = archiveYearsParam
+        ? new Set(
+            archiveYearsParam
+              .split(",")
+              .map((y) => parseInt(y.trim(), 10))
+              .filter((y) => Number.isInteger(y) && y >= 1900 && y <= 2100)
+          )
+        : null;
+
+      const stateRevision = serverReadCache.getRevision();
+      const stateEtag = `W/"state-r${stateRevision}-${viewerIsAdmin ? "a" : "u"}-${session.userId}-${includeArchivesMode}-${archiveYearsParam}"`;
+      res.setHeader("ETag", stateEtag);
+      const ifNoneMatch = String(req.headers["if-none-match"] || "").trim();
+      if (ifNoneMatch && ifNoneMatch === stateEtag) {
+        res.setHeader("X-CLS-Cache", "HIT");
+        res.setHeader("X-CLS-Zero-DB", "1");
+        return res.status(304).end();
+      }
+
+      await ensureSchema(pool);
+
+      let servedFromCache = true;
+      const cachedBuckets = serverReadCache.getAllBucketsIfFresh();
+      const cachedArchives =
+        includeArchivesMode === "metadata" ? null : serverReadCache.getAllArchivesIfFresh();
+      const cachedVersions = serverReadCache.getVersions();
+      const cachedReminders = serverReadCache.getReminders();
+
+      const [bucketsRows, archivesRows, versionMap, prefsRes, reminderRows] = await Promise.all([
+        (async () => {
+          if (cachedBuckets) {
+            dataTransferMonitor.recordDbRead({
+              operation: "app_buckets:state_all",
+              cacheHit: true,
+              estimatedBytes: cachedBuckets.reduce((s, b) => s + b.estimatedBytes, 0),
+            });
+            return cachedBuckets;
+          }
+          servedFromCache = false;
+          const q = await pool.query<{
+            bucket_key: string;
+            items: Record<string, unknown>[];
+            updated_at_ms: string;
+            updated_by_name: string | null;
+          }>(`SELECT bucket_key, items, updated_at_ms::text, updated_by_name FROM app_buckets`);
+          const mapped = q.rows
+            .filter((r) => ALLOWED_CLOUD_BUCKETS.has(r.bucket_key))
+            .map((r) => ({
+              bucketKey: r.bucket_key,
+              items: Array.isArray(r.items) ? r.items : [],
+              updatedAtMs: Number(r.updated_at_ms || 0),
+              updatedByName: r.updated_by_name,
+            }));
+          serverReadCache.setAllBuckets(mapped);
+          const est = mapped.reduce((s, b) => s + estimateJsonBytes(b.items), 0);
+          dataTransferMonitor.recordDbRead({
+            operation: "app_buckets:state_all",
+            cacheHit: false,
+            estimatedBytes: est,
+            rowsReturned: q.rows.length,
+          });
+          return serverReadCache.getAllBucketsIfFresh() || [];
+        })(),
+        (async () => {
+          if (includeArchivesMode === "metadata") {
+            const q = await pool.query<{
+              archive_key: string;
+              year: number;
+              month_key: string;
+              updated_at_ms: string;
+            }>(`SELECT archive_key, year, month_key, updated_at_ms::text FROM app_report_archives`);
+            dataTransferMonitor.recordDbRead({
+              operation: "app_report_archives:index",
+              cacheHit: false,
+              estimatedBytes: estimateJsonBytes(q.rows),
+              rowsReturned: q.rows.length,
+            });
+            return q.rows.map((r) => ({
+              archiveKey: r.archive_key,
+              year: Number(r.year),
+              monthKey: r.month_key,
+              items: [] as unknown[],
+              updatedAtMs: Number(r.updated_at_ms || 0),
+            }));
+          }
+          if (cachedArchives) {
+            dataTransferMonitor.recordDbRead({
+              operation: "app_report_archives:state_all",
+              cacheHit: true,
+              estimatedBytes: cachedArchives.reduce((s, a) => s + a.estimatedBytes, 0),
+            });
+            return cachedArchives;
+          }
+          servedFromCache = false;
+          const q = await pool.query<{
+            archive_key: string;
+            year: number;
+            month_key: string;
+            items: unknown[];
+            updated_at_ms: string;
+          }>(`SELECT archive_key, year, month_key, items, updated_at_ms::text FROM app_report_archives`);
+          const mapped = q.rows.map((r) => ({
+            archiveKey: r.archive_key,
+            year: Number(r.year),
+            monthKey: r.month_key,
+            items: Array.isArray(r.items) ? r.items : [],
+            updatedAtMs: Number(r.updated_at_ms || 0),
+          }));
+          serverReadCache.setAllArchives(mapped);
+          const est = mapped.reduce((s, a) => s + estimateJsonBytes(a.items), 0);
+          dataTransferMonitor.recordDbRead({
+            operation: "app_report_archives:state_all",
+            cacheHit: false,
+            estimatedBytes: est,
+            rowsReturned: q.rows.length,
+          });
+          return serverReadCache.getAllArchivesIfFresh() || [];
+        })(),
+        (async () => {
+          if (cachedVersions) {
+            dataTransferMonitor.recordDbRead({
+              operation: "his_entities:versions",
+              cacheHit: true,
+              estimatedBytes: cachedVersions.estimatedBytes,
+            });
+            return cachedVersions.data;
+          }
+          servedFromCache = false;
+          const vm = await loadEntityVersionMap(pool);
+          serverReadCache.setVersions(vm);
+          dataTransferMonitor.recordDbRead({
+            operation: "his_entities:versions",
+            cacheHit: false,
+            estimatedBytes: estimateJsonBytes(vm),
+          });
+          return vm;
+        })(),
         pool.query<{ user_id: string; pref_key: string; value: unknown; updated_at_ms: string }>(
           `SELECT user_id, pref_key, value, updated_at_ms::text
            FROM his_user_preferences
            WHERE user_id = $1 OR user_id = '__global__'`,
           [session.userId]
         ),
-        pool.query<{
-          scope: string;
-          target_id: string;
-          last_reminded_at: string;
-          count: number;
-          channel: string | null;
-          updated_at_ms: string;
-        }>(`SELECT scope, target_id, last_reminded_at, count, channel, updated_at_ms::text FROM his_reminder_logs`),
-        isSessionSystemAdmin(req),
+        (async () => {
+          if (cachedReminders) {
+            dataTransferMonitor.recordDbRead({
+              operation: "his_reminder_logs:all",
+              cacheHit: true,
+              estimatedBytes: cachedReminders.estimatedBytes,
+            });
+            return cachedReminders.data;
+          }
+          servedFromCache = false;
+          const q = await pool.query<{
+            scope: string;
+            target_id: string;
+            last_reminded_at: string;
+            count: number;
+            channel: string | null;
+            updated_at_ms: string;
+          }>(`SELECT scope, target_id, last_reminded_at, count, channel, updated_at_ms::text FROM his_reminder_logs`);
+          serverReadCache.setReminders(q.rows);
+          dataTransferMonitor.recordDbRead({
+            operation: "his_reminder_logs:all",
+            cacheHit: false,
+            estimatedBytes: estimateJsonBytes(q.rows),
+            rowsReturned: q.rows.length,
+          });
+          return q.rows;
+        })(),
       ]);
+
+      if (servedFromCache) {
+        res.setHeader("X-CLS-Cache", "HIT");
+      }
 
       const buckets: Record<
         string,
         { items: Record<string, unknown>[]; updatedAtMs: number; updatedByName?: string | null }
       > = {};
-      for (const row of bucketsRes.rows) {
-        if (!ALLOWED_CLOUD_BUCKETS.has(row.bucket_key)) continue;
-        buckets[row.bucket_key] = {
-          items: scrubBucketItemsForClient(row.bucket_key, row.items, viewerIsAdmin),
-          updatedAtMs: Number(row.updated_at_ms || 0),
-          updatedByName: row.updated_by_name,
+      for (const row of bucketsRows) {
+        if (!ALLOWED_CLOUD_BUCKETS.has(row.bucketKey)) continue;
+        buckets[row.bucketKey] = {
+          items: scrubBucketItemsForClient(row.bucketKey, row.items, viewerIsAdmin),
+          updatedAtMs: row.updatedAtMs,
+          updatedByName: row.updatedByName,
         };
       }
 
-      const reportArchives = archivesRes.rows.map((r) => ({
-        archiveKey: r.archive_key,
+      const reportArchives = archivesRows.map((r) => ({
+        archiveKey: r.archiveKey,
         year: Number(r.year),
-        monthKey: r.month_key,
-        items: Array.isArray(r.items) ? r.items : [],
-        updatedAtMs: Number(r.updated_at_ms || 0),
+        monthKey: r.monthKey,
+        items:
+          includeArchivesMode === "metadata" || (archiveYearSet && !archiveYearSet.has(Number(r.year)))
+            ? []
+            : Array.isArray(r.items)
+            ? r.items
+            : [],
+        updatedAtMs: Number(r.updatedAtMs || 0),
+        deferred:
+          includeArchivesMode === "metadata" ||
+          Boolean(archiveYearSet && !archiveYearSet.has(Number(r.year))),
       }));
 
       const preferences: Record<string, unknown> = {};
@@ -4597,7 +4812,7 @@ export function registerPostgresSyncRoutes(app: Express): void {
         task: Record<string, { lastRemindedAt: string; count: number; channel?: string }>;
         equipment: Record<string, { lastRemindedAt: string; count: number; channel?: string }>;
       } = { task: {}, equipment: {} };
-      for (const r of remindersRes.rows) {
+      for (const r of reminderRows) {
         if (r.scope === "task" || r.scope === "equipment") {
           reminderLogs[r.scope][r.target_id] = {
             lastRemindedAt: r.last_reminded_at,
@@ -4607,6 +4822,9 @@ export function registerPostgresSyncRoutes(app: Express): void {
         }
       }
 
+      const nowMs = Date.now();
+      serverReadCache.setWatermark(nowMs);
+
       res.json({
         success: true,
         buckets,
@@ -4614,8 +4832,9 @@ export function registerPostgresSyncRoutes(app: Express): void {
         reportArchives,
         preferences,
         reminderLogs,
-        serverTimeMs: Date.now(),
+        serverTimeMs: nowMs,
         actorId: session.userId,
+        revision: stateRevision,
       });
     } catch (err: any) {
       console.error("[PostgresSync] /api/db/state error:", err);
@@ -4626,12 +4845,160 @@ export function registerPostgresSyncRoutes(app: Express): void {
     }
   });
 
-  // 6. Incremental Changes Polling (authenticated + scrubbed credentials & secrets)
+  // 5b. Report Archive Index (metadata only — zero heavy JSON items)
+  app.get("/api/db/report-archives/index", requirePgAuth, async (_req: AuthedRequest, res) => {
+    try {
+      const pool = getPool()!;
+      const cached = serverReadCache.getAllArchivesIfFresh();
+      if (cached) {
+        res.setHeader("X-CLS-Cache", "HIT");
+        res.setHeader("X-CLS-Zero-DB", "1");
+        dataTransferMonitor.recordDbRead({
+          operation: "app_report_archives:index",
+          cacheHit: true,
+          estimatedBytes: cached.reduce((s, a) => s + a.estimatedBytes, 0),
+        });
+        return res.json({
+          success: true,
+          archives: cached.map((a) => ({
+            archiveKey: a.archiveKey,
+            year: a.year,
+            monthKey: a.monthKey,
+            updatedAtMs: a.updatedAtMs,
+            itemCount: Array.isArray(a.items) ? a.items.length : 0,
+          })),
+        });
+      }
+      await ensureSchema(pool);
+      const q = await pool.query<{
+        archive_key: string;
+        year: number;
+        month_key: string;
+        updated_at_ms: string;
+        item_count: number;
+      }>(
+        `SELECT archive_key, year, month_key, updated_at_ms::text,
+                COALESCE(jsonb_array_length(items), 0)::int AS item_count
+         FROM app_report_archives
+         ORDER BY year DESC, archive_key DESC`
+      );
+      dataTransferMonitor.recordDbRead({
+        operation: "app_report_archives:index",
+        cacheHit: false,
+        estimatedBytes: estimateJsonBytes(q.rows),
+        rowsReturned: q.rows.length,
+      });
+      res.json({
+        success: true,
+        archives: q.rows.map((r) => ({
+          archiveKey: r.archive_key,
+          year: Number(r.year),
+          monthKey: r.month_key,
+          updatedAtMs: Number(r.updated_at_ms || 0),
+          itemCount: Number(r.item_count || 0),
+        })),
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: sanitizePublicServerError(err, "Không thể tải danh mục báo cáo."),
+      });
+    }
+  });
+
+  // 5c. On-Demand Single Report Archive Pull (cached + ETag/304)
+  app.get("/api/db/report-archive/:archiveKey", requirePgAuth, async (req: AuthedRequest, res) => {
+    try {
+      const archiveKey = String(req.params.archiveKey || "").trim();
+      if (!ARCHIVE_KEY_REGEX.test(archiveKey)) {
+        return res.status(400).json({ success: false, error: "Archive key không hợp lệ." });
+      }
+      const cached = serverReadCache.getArchive(archiveKey);
+      let entry = cached;
+      if (cached) {
+        res.setHeader("X-CLS-Cache", "HIT");
+        res.setHeader("X-CLS-Zero-DB", "1");
+        dataTransferMonitor.recordDbRead({
+          operation: "app_report_archives:single",
+          cacheHit: true,
+          estimatedBytes: cached.estimatedBytes,
+        });
+      } else {
+        const pool = getPool()!;
+        await ensureSchema(pool);
+        const q = await pool.query<{
+          archive_key: string;
+          year: number;
+          month_key: string;
+          items: unknown[];
+          updated_at_ms: string;
+        }>(
+          `SELECT archive_key, year, month_key, items, updated_at_ms::text
+           FROM app_report_archives
+           WHERE archive_key = $1
+           LIMIT 1`,
+          [archiveKey]
+        );
+        const row = q.rows[0];
+        if (!row) {
+          return res.status(404).json({ success: false, error: "Không tìm thấy báo cáo tháng." });
+        }
+        entry = serverReadCache.setArchive({
+          archiveKey: row.archive_key,
+          year: Number(row.year),
+          monthKey: row.month_key,
+          items: Array.isArray(row.items) ? row.items : [],
+          updatedAtMs: Number(row.updated_at_ms || 0),
+        });
+        dataTransferMonitor.recordDbRead({
+          operation: "app_report_archives:single",
+          cacheHit: false,
+          estimatedBytes: entry.estimatedBytes,
+          rowsReturned: 1,
+        });
+      }
+
+      const etag = `W/"arch-${archiveKey}-${entry.updatedAtMs}"`;
+      res.setHeader("ETag", etag);
+      if (String(req.headers["if-none-match"] || "").trim() === etag) {
+        return res.status(304).end();
+      }
+
+      res.json({
+        success: true,
+        archiveKey: entry.archiveKey,
+        year: entry.year,
+        monthKey: entry.monthKey,
+        items: entry.items,
+        updatedAtMs: entry.updatedAtMs,
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: sanitizePublicServerError(err, "Không thể tải báo cáo tháng."),
+      });
+    }
+  });
+
+  // 6. Incremental Changes Polling (with zero-DB watermark short-circuit + scrubbed secrets)
   app.get("/api/db/changes", requirePgAuth, async (req: AuthedRequest, res) => {
     try {
       const pool = getPool()!;
-      await ensureSchema(pool);
       const since = Math.max(0, Number(req.query.since || 0) || 0);
+      const maxVerifyAgeMs = notifyListenerClient ? 5 * 60 * 1000 : 30 * 1000;
+      if (serverReadCache.canShortCircuitChangesPoll(since, maxVerifyAgeMs)) {
+        res.setHeader("X-CLS-Zero-DB", "1");
+        res.setHeader("X-CLS-Cache", "HIT");
+        return res.json({
+          success: true,
+          buckets: [],
+          reportArchives: [],
+          serverTimeMs: Date.now(),
+          unchanged: true,
+        });
+      }
+
+      await ensureSchema(pool);
 
       const [bucketsRes, archivesRes, viewerIsAdmin] = await Promise.all([
         pool.query<{
@@ -4659,6 +5026,15 @@ export function registerPostgresSyncRoutes(app: Express): void {
         isSessionSystemAdmin(req),
       ]);
 
+      const nowMs = Date.now();
+      serverReadCache.setWatermark(nowMs);
+      dataTransferMonitor.recordDbRead({
+        operation: "app_buckets:changes_poll",
+        cacheHit: false,
+        estimatedBytes: estimateJsonBytes(bucketsRes.rows) + estimateJsonBytes(archivesRes.rows),
+        rowsReturned: bucketsRes.rows.length + archivesRes.rows.length,
+      });
+
       res.json({
         success: true,
         buckets: bucketsRes.rows
@@ -4675,7 +5051,7 @@ export function registerPostgresSyncRoutes(app: Express): void {
           items: Array.isArray(r.items) ? r.items : [],
           updatedAtMs: Number(r.updated_at_ms || 0),
         })),
-        serverTimeMs: Date.now(),
+        serverTimeMs: nowMs,
       });
     } catch (err: any) {
       console.error("[PostgresSync] /api/db/changes error:", err);
@@ -5166,15 +5542,33 @@ export function registerPostgresSyncRoutes(app: Express): void {
     });
   });
 
-  // 11. V2 Normalized Delta Changes Endpoint (row-level upserts + soft deletes + prefs + reminders)
+  // 11. V2 Normalized Delta Changes Endpoint (zero-DB watermark fast path + optional cell-level report deltas)
   app.get("/api/v2/changes", requirePgAuth, async (req: AuthedRequest, res) => {
     try {
       const pool = getPool()!;
-      await ensureSchema(pool);
       const session = req.pgSession!;
       const since = Math.max(0, Number(req.query.since || 0) || 0);
+      const wantReportDelta = String(req.query.reportDelta || "") === "1";
+      const maxVerifyAgeMs = notifyListenerClient ? 5 * 60 * 1000 : 30 * 1000;
 
-      const [entitiesRes, archivesRes, prefsRes, remindersRes, viewerIsAdmin] = await Promise.all([
+      if (serverReadCache.canShortCircuitChangesPoll(since, maxVerifyAgeMs)) {
+        res.setHeader("X-CLS-Zero-DB", "1");
+        res.setHeader("X-CLS-Cache", "HIT");
+        return res.json({
+          success: true,
+          entities: [],
+          reportArchives: [],
+          reportCellChanges: [],
+          preferences: {},
+          reminderLogs: [],
+          serverTimeMs: Date.now(),
+          unchanged: true,
+        });
+      }
+
+      await ensureSchema(pool);
+
+      const [entitiesRes, archiveMetaRes, prefsRes, remindersRes, viewerIsAdmin] = await Promise.all([
         pool.query<{
           entity_type: string;
           entity_id: string;
@@ -5190,18 +5584,31 @@ export function registerPostgresSyncRoutes(app: Express): void {
            ORDER BY updated_at_ms ASC, sort_order ASC`,
           [since]
         ),
-        pool.query<{
-          archive_key: string;
-          year: number;
-          month_key: string;
-          items: unknown[];
-          updated_at_ms: string;
-        }>(
-          `SELECT archive_key, year, month_key, items, updated_at_ms::text
-           FROM app_report_archives
-           WHERE updated_at_ms > $1`,
-          [since]
-        ),
+        wantReportDelta
+          ? pool.query<{
+              archive_key: string;
+              year: number;
+              month_key: string;
+              items: unknown[];
+              updated_at_ms: string;
+            }>(
+              `SELECT archive_key, year, month_key, NULL::jsonb AS items, updated_at_ms::text
+               FROM app_report_archives
+               WHERE updated_at_ms > $1`,
+              [since]
+            )
+          : pool.query<{
+              archive_key: string;
+              year: number;
+              month_key: string;
+              items: unknown[];
+              updated_at_ms: string;
+            }>(
+              `SELECT archive_key, year, month_key, items, updated_at_ms::text
+               FROM app_report_archives
+               WHERE updated_at_ms > $1`,
+              [since]
+            ),
         pool.query<{ pref_key: string; value: unknown; updated_at_ms: string }>(
           `SELECT pref_key, value, updated_at_ms::text
            FROM his_user_preferences
@@ -5223,6 +5630,135 @@ export function registerPostgresSyncRoutes(app: Express): void {
         ),
         isSessionSystemAdmin(req),
       ]);
+
+      let reportArchivesOut: Array<{
+        archiveKey: string;
+        year: number;
+        monthKey: string;
+        items: unknown[];
+        updatedAtMs: number;
+      }> = [];
+      const reportCellChangesOut: Array<{
+        archiveKey: string;
+        year: number;
+        monthKey: string;
+        updatedAtMs: number;
+        cells: Array<{
+          serviceId: string;
+          category: string;
+          name: string;
+          day: number;
+          bh: number | string;
+          nd: number | string;
+          isManual: boolean;
+          manualBy?: string | null;
+          manualAt?: string | null;
+        }>;
+      }> = [];
+
+      if (!wantReportDelta) {
+        reportArchivesOut = archiveMetaRes.rows.map((r) => ({
+          archiveKey: r.archive_key,
+          year: Number(r.year),
+          monthKey: r.month_key,
+          items: Array.isArray(r.items) ? r.items : [],
+          updatedAtMs: Number(r.updated_at_ms || 0),
+        }));
+      } else if (archiveMetaRes.rows.length > 0) {
+        const changedArchiveKeys = archiveMetaRes.rows.map((r) => r.archive_key);
+        const [changedServicesRes, changedCellsRes] = await Promise.all([
+          pool.query<{ archive_key: string; service_id: string; deleted_at_ms: string | null }>(
+            `SELECT archive_key, service_id, deleted_at_ms::text
+             FROM his_report_services
+             WHERE archive_key = ANY($1::text[]) AND updated_at_ms > $2`,
+            [changedArchiveKeys, since]
+          ),
+          pool.query<{
+            archive_key: string;
+            service_id: string;
+            day: number;
+            bh: string;
+            nd: string;
+            is_manual: boolean;
+            manual_by: string | null;
+            manual_at: string | null;
+            category: string;
+            name: string;
+          }>(
+            `SELECT c.archive_key, c.service_id, c.day, c.bh, c.nd, c.is_manual, c.manual_by, c.manual_at,
+                    s.category, s.name
+             FROM his_report_cells c
+             INNER JOIN his_report_services s
+               ON s.archive_key = c.archive_key AND s.service_id = c.service_id AND s.deleted_at_ms IS NULL
+             WHERE c.archive_key = ANY($1::text[]) AND c.updated_at_ms > $2`,
+            [changedArchiveKeys, since]
+          ),
+        ]);
+
+        const keysWithStructuralChange = new Set<string>();
+        for (const s of changedServicesRes.rows) {
+          if (s.deleted_at_ms) keysWithStructuralChange.add(s.archive_key);
+        }
+
+        const cellsByArchive = new Map<string, typeof changedCellsRes.rows>();
+        for (const c of changedCellsRes.rows) {
+          const arr = cellsByArchive.get(c.archive_key) || [];
+          arr.push(c);
+          cellsByArchive.set(c.archive_key, arr);
+        }
+
+        const fallbackKeys: string[] = [];
+        for (const meta of archiveMetaRes.rows) {
+          const cellsForKey = cellsByArchive.get(meta.archive_key) || [];
+          if (
+            keysWithStructuralChange.has(meta.archive_key) ||
+            cellsForKey.length === 0 ||
+            cellsForKey.length > 400
+          ) {
+            fallbackKeys.push(meta.archive_key);
+          } else {
+            reportCellChangesOut.push({
+              archiveKey: meta.archive_key,
+              year: Number(meta.year),
+              monthKey: meta.month_key,
+              updatedAtMs: Number(meta.updated_at_ms || 0),
+              cells: cellsForKey.map((c) => ({
+                serviceId: c.service_id,
+                category: c.category,
+                name: c.name,
+                day: Number(c.day),
+                bh: c.bh === "LT" ? "LT" : Number(c.bh || 0),
+                nd: c.nd === "LT" ? "LT" : Number(c.nd || 0),
+                isManual: Boolean(c.is_manual),
+                manualBy: c.manual_by,
+                manualAt: c.manual_at,
+              })),
+            });
+          }
+        }
+
+        if (fallbackKeys.length > 0) {
+          const fallbackRes = await pool.query<{
+            archive_key: string;
+            year: number;
+            month_key: string;
+            items: unknown[];
+            updated_at_ms: string;
+          }>(
+            `SELECT archive_key, year, month_key, items, updated_at_ms::text
+             FROM app_report_archives
+             WHERE archive_key = ANY($1::text[])`,
+            [fallbackKeys]
+          );
+          reportArchivesOut = fallbackRes.rows.map((r) => ({
+            archiveKey: r.archive_key,
+            year: Number(r.year),
+            monthKey: r.month_key,
+            items: Array.isArray(r.items) ? r.items : [],
+            updatedAtMs: Number(r.updated_at_ms || 0),
+          }));
+        }
+      }
 
       const entityChanges = entitiesRes.rows
         .filter((r) => ALLOWED_CLOUD_BUCKETS.has(r.entity_type))
@@ -5264,19 +5800,32 @@ export function registerPostgresSyncRoutes(app: Express): void {
         }
       }
 
+      const nowMs = Date.now();
+      serverReadCache.setWatermark(nowMs);
+      dataTransferMonitor.recordDbRead({
+        operation: "v2_changes:poll",
+        cacheHit: false,
+        estimatedBytes:
+          estimateJsonBytes(entityChanges) +
+          estimateJsonBytes(reportArchivesOut) +
+          estimateJsonBytes(reportCellChangesOut) +
+          estimateJsonBytes(preferences) +
+          estimateJsonBytes(reminderLogs),
+        rowsReturned:
+          entitiesRes.rows.length +
+          archiveMetaRes.rows.length +
+          prefsRes.rows.length +
+          remindersRes.rows.length,
+      });
+
       res.json({
         success: true,
         entities: entityChanges,
-        reportArchives: archivesRes.rows.map((r) => ({
-          archiveKey: r.archive_key,
-          year: Number(r.year),
-          monthKey: r.month_key,
-          items: Array.isArray(r.items) ? r.items : [],
-          updatedAtMs: Number(r.updated_at_ms || 0),
-        })),
+        reportArchives: reportArchivesOut,
+        reportCellChanges: reportCellChangesOut,
         preferences,
         reminderLogs,
-        serverTimeMs: Date.now(),
+        serverTimeMs: nowMs,
       });
     } catch (err: any) {
       console.error("[PostgresSync] /api/v2/changes error:", err);
@@ -5681,10 +6230,11 @@ export function registerPostgresSyncRoutes(app: Express): void {
         client.release();
       }
 
+      const minimal = String(req.query.minimal || "") === "1";
       res.json({
         success: true,
         archiveKey,
-        items: updatedItems,
+        ...(minimal ? {} : { items: updatedItems }),
         updatedAtMs: nowMs,
       });
 
@@ -5693,6 +6243,7 @@ export function registerPostgresSyncRoutes(app: Express): void {
         key: archiveKey,
         updatedAtMs: nowMs,
         actorId: session.userId,
+        meta: { deltaMode: "cells", cellCount: String(cells.length) },
       });
     } catch (err: any) {
       console.error("[PostgresSync] PUT /api/v2/reports cells error:", err);
@@ -5942,6 +6493,25 @@ export function registerPostgresSyncRoutes(app: Express): void {
       });
     }
   });
+
+  // 17. Admin-Only Data Transfer & Cache Telemetry Routes
+  app.get("/api/admin/data-transfer-stats", requireAdminAuth, (_req, res) => {
+    res.json({
+      success: true,
+      hasDatabaseUrl: isPostgresConfigured(),
+      stats: dataTransferMonitor.getSnapshot(),
+      cacheWatermark: serverReadCache.getWatermark(),
+      cacheRevision: serverReadCache.getRevision(),
+    });
+  });
+
+  app.post("/api/admin/data-transfer-stats/reset", requireAdminAuth, (_req, res) => {
+    dataTransferMonitor.reset();
+    res.json({
+      success: true,
+      stats: dataTransferMonitor.getSnapshot(),
+    });
+  });
 }
 
 // ==========================================
@@ -5987,21 +6557,59 @@ export async function loadCloudBucketsStatusForServer(bucketKeys: string[]): Pro
       return { configured: true, reachable: true, buckets: {} };
     }
 
-    const res = await withServerDbRetry(async () => {
-      await ensureSchema(pool);
-      return pool.query<{
-        bucket_key: string;
-        items: Record<string, unknown>[];
-      }>(
-        `SELECT bucket_key, items FROM app_buckets WHERE bucket_key = ANY($1::text[])`,
-        [validKeys]
-      );
-    });
-
     const out: Record<string, Record<string, unknown>[]> = {};
-    for (const row of res.rows) {
-      out[row.bucket_key] = Array.isArray(row.items) ? row.items : [];
+    const missingKeys: string[] = [];
+    for (const k of validKeys) {
+      const cached = serverReadCache.getBucket(k);
+      if (cached) {
+        out[k] = cached.items;
+        dataTransferMonitor.recordDbRead({
+          operation: `app_buckets:server_${k}`,
+          cacheHit: true,
+          estimatedBytes: cached.estimatedBytes,
+        });
+      } else {
+        missingKeys.push(k);
+      }
     }
+
+    if (missingKeys.length > 0) {
+      const res = await withServerDbRetry(async () => {
+        await ensureSchema(pool);
+        return pool.query<{
+          bucket_key: string;
+          items: Record<string, unknown>[];
+          updated_at_ms: string | number;
+        }>(
+          `SELECT bucket_key, items, updated_at_ms FROM app_buckets WHERE bucket_key = ANY($1::text[])`,
+          [missingKeys]
+        );
+      });
+
+      const foundKeys = new Set<string>();
+      for (const row of res.rows) {
+        foundKeys.add(row.bucket_key);
+        const items = Array.isArray(row.items) ? row.items : [];
+        const saved = serverReadCache.setBucket({
+          bucketKey: row.bucket_key,
+          items,
+          updatedAtMs: Number(row.updated_at_ms || 0),
+        });
+        out[row.bucket_key] = items;
+        dataTransferMonitor.recordDbRead({
+          operation: `app_buckets:server_${row.bucket_key}`,
+          cacheHit: false,
+          estimatedBytes: saved.estimatedBytes,
+          rowsReturned: 1,
+        });
+      }
+      for (const k of missingKeys) {
+        if (!foundKeys.has(k)) {
+          serverReadCache.setBucket({ bucketKey: k, items: [], updatedAtMs: 0 });
+        }
+      }
+    }
+
     return { configured: true, reachable: true, buckets: out };
   } catch (err: any) {
     console.error("[PostgresSync] loadCloudBucketsStatusForServer error:", err?.message);
@@ -6454,6 +7062,20 @@ export async function loadSettingsBucketWithMetaForServer(): Promise<{
     return { settings: {}, updatedAtMs: 0 };
   }
   try {
+    const cached = serverReadCache.getBucket("settings");
+    if (cached) {
+      dataTransferMonitor.recordDbRead({
+        operation: "app_buckets:settings_meta",
+        cacheHit: true,
+        estimatedBytes: cached.estimatedBytes,
+      });
+      const first =
+        cached.items[0] && typeof cached.items[0] === "object" && !Array.isArray(cached.items[0])
+          ? (cached.items[0] as Partial<AppSettings>)
+          : {};
+      return { settings: first, updatedAtMs: cached.updatedAtMs };
+    }
+
     const res = await withServerDbRetry(async () => {
       await ensureSchema(pool);
       return pool.query<{ items: unknown; updated_at_ms: string | number }>(
@@ -6461,14 +7083,26 @@ export async function loadSettingsBucketWithMetaForServer(): Promise<{
       );
     });
     const row = res.rows[0];
-    const items = Array.isArray(row?.items) ? row.items : [];
+    const items = Array.isArray(row?.items) ? (row.items as Record<string, unknown>[]) : [];
+    const updatedAtMs = Number(row?.updated_at_ms) || 0;
+    const saved = serverReadCache.setBucket({
+      bucketKey: "settings",
+      items,
+      updatedAtMs,
+    });
+    dataTransferMonitor.recordDbRead({
+      operation: "app_buckets:settings_meta",
+      cacheHit: false,
+      estimatedBytes: saved.estimatedBytes,
+      rowsReturned: res.rows.length,
+    });
     const first =
       items[0] && typeof items[0] === "object" && !Array.isArray(items[0])
         ? (items[0] as Partial<AppSettings>)
         : {};
     return {
       settings: first,
-      updatedAtMs: Number(row?.updated_at_ms) || 0,
+      updatedAtMs,
     };
   } catch (err: any) {
     console.error("[PostgresSync] loadSettingsBucketWithMetaForServer error:", err?.message);
@@ -6864,13 +7498,23 @@ export async function getScheduledAlertHistoryByIdFromDb(
 export async function hasSuccessfulExecutionInDb(executionKey: string): Promise<boolean> {
   const cleanKey = String(executionKey || "").trim();
   if (!cleanKey) return false;
+  if (serverReadCache.hasAlertExecutedSuccess(cleanKey)) {
+    dataTransferMonitor.recordDbRead({
+      operation: "his_telegram_notification_logs:exec_check",
+      cacheHit: true,
+      estimatedBytes: 128,
+    });
+    return true;
+  }
   const pool = getPool();
   if (!pool) {
-    return inMemoryAlertHistory.some(
+    const found = inMemoryAlertHistory.some(
       (h) =>
         h.executionKey === cleanKey &&
         (h.status === "success" || h.status === "processing" || (h.status === "partial" && h.telegramSent))
     );
+    if (found) serverReadCache.markAlertExecutedSuccess(cleanKey);
+    return found;
   }
 
   try {
@@ -6882,7 +7526,17 @@ export async function hasSuccessfulExecutionInDb(executionKey: string): Promise<
        LIMIT 1`,
       [cleanKey]
     );
-    return res.rows.length > 0;
+    dataTransferMonitor.recordDbRead({
+      operation: "his_telegram_notification_logs:exec_check",
+      cacheHit: false,
+      estimatedBytes: res.rows.length > 0 ? 128 : 32,
+      rowsReturned: res.rows.length,
+    });
+    if (res.rows.length > 0) {
+      serverReadCache.markAlertExecutedSuccess(cleanKey);
+      return true;
+    }
+    return false;
   } catch {
     return false;
   }
@@ -6891,6 +7545,12 @@ export async function hasSuccessfulExecutionInDb(executionKey: string): Promise<
 export async function appendScheduledAlertHistoryToDb(
   entry: ScheduledAlertHistoryItem
 ): Promise<ScheduledAlertHistoryItem[]> {
+  if (
+    entry.executionKey &&
+    (entry.status === "success" || (entry.status === "partial" && entry.telegramSent))
+  ) {
+    serverReadCache.markAlertExecutedSuccess(entry.executionKey);
+  }
   const currentMem = inMemoryAlertHistory.filter((h) => h.id !== entry.id);
   inMemoryAlertHistory = [entry, ...currentMem].slice(0, 150);
 
