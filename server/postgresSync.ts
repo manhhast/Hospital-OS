@@ -3801,6 +3801,12 @@ export function resolveFileDownloadHeaders(params: {
 }
 
 export function registerPostgresSyncRoutes(app: Express): void {
+  const bootPrimary = summarizeDbEndpoint(getExternalDatabaseUrl());
+  const bootFallback = summarizeDbEndpoint(getFallbackDatabaseUrl());
+  console.log(
+    `[PostgresSync] Dual-DB config: primary=${bootPrimary.configured ? bootPrimary.provider : "none"}, fallback=${bootFallback.configured ? bootFallback.provider : "none"}`
+  );
+
   // 1. Database configuration & health status (safe metadata only)
   app.get("/api/db/status", async (req, res) => {
     const primaryConnStr = getExternalDatabaseUrl();
@@ -3824,6 +3830,9 @@ export function registerPostgresSyncRoutes(app: Express): void {
 
     if (isActiveDbQuotaBlocked()) {
       const quotaState = getPostgresQuotaCircuitState();
+      const missingFallbackHint = !fallbackConnStr
+        ? " (Máy chủ hiện chưa nhận được biến SUPABASE_DATABASE_URL để chuyển sang dự phòng.)"
+        : "";
       return res.json({
         configured: true,
         driver: "postgres",
@@ -3840,7 +3849,7 @@ export function registerPostgresSyncRoutes(app: Express): void {
         fallbackConfigured: Boolean(fallbackConnStr),
         pendingSyncToPrimary: pendingFallbackSyncToPrimary,
         serverTimeMs: Date.now(),
-        error: POSTGRES_QUOTA_EXCEEDED_MESSAGE_VI,
+        error: `${POSTGRES_QUOTA_EXCEEDED_MESSAGE_VI}${missingFallbackHint}`,
       });
     }
 
