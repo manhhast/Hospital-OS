@@ -1027,6 +1027,7 @@ export default function App() {
             setLockedAtLabel('');
             setLockoutUntilMs(0);
             setIsAuthenticated(false);
+            void postgresSyncService.refreshServerStatus();
           }}
           onSwitchAccount={async () => {
             setIsScreenLocked(false);
@@ -1035,6 +1036,7 @@ export default function App() {
             setIsAuthenticated(false);
             await postgresSyncService.logout();
             storageService.logout();
+            void postgresSyncService.refreshServerStatus();
             showToast('Đã đăng xuất', 'Vui lòng chọn tài khoản khác để đăng nhập.', 'info');
           }}
           onShowToast={showToast}

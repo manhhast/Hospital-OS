@@ -4724,11 +4724,23 @@ export function registerPostgresSyncRoutes(app: Express): void {
     }
     const rawToken = extractTokenFromRequest(req);
     const sid = resolveSessionSid(session, rawToken);
-    const [secret, revocationState, lockState] = await Promise.all([
+    const [{ existsInDb }, secret, revocationState, lockState] = await Promise.all([
+      getStoredUsers(pool),
       getSessionSecret(pool),
       loadSessionRevocationState(pool),
       loadSessionLockState(pool).catch(() => ({ locks: {} })),
     ]);
+    const hasEnvBootstrapPassword = (process.env.INITIAL_ADMIN_PASSWORD || "").trim().length >= 6;
+    if (!existsInDb && !hasEnvBootstrapPassword) {
+      clearSessionCookie(req, res);
+      return res.json({
+        configured: true,
+        authenticated: false,
+        locked: false,
+        requiresInitialSetup: true,
+        sessionUser: null,
+      });
+    }
     const nowMs = Date.now();
     const lockEntry = lockState.locks[sid];
     const activeLock = getActiveSessionLock(lockState, sid, nowMs);
@@ -4899,9 +4911,26 @@ export function registerPostgresSyncRoutes(app: Express): void {
           });
         }
 
-        const passwordValid = existsInDb
-          ? verifyStoredCredentialStrict(matched.password, cleanPass).valid
-          : verifyBootstrapAdminCredential(cleanPass, process.env.INITIAL_ADMIN_PASSWORD).valid;
+        let passwordValid = false;
+        if (existsInDb) {
+          passwordValid = verifyStoredCredentialStrict(matched.password, cleanPass).valid;
+        } else {
+          const bootstrapCheck = verifyBootstrapAdminCredential(
+            cleanPass,
+            process.env.INITIAL_ADMIN_PASSWORD
+          );
+          if (bootstrapCheck.reason === "BOOTSTRAP_PASSWORD_NOT_SET") {
+            clearSessionCookie(req, res);
+            return res.status(401).json({
+              success: false,
+              sessionRevoked: true,
+              requiresInitialSetup: true,
+              error:
+                "Cơ sở dữ liệu hiện tại chưa có tài khoản Quản trị viên (do vừa chuyển sang Supabase mới). Vui lòng thiết lập mật khẩu Quản trị ban đầu để tiếp tục.",
+            });
+          }
+          passwordValid = bootstrapCheck.valid;
+        }
 
         if (!passwordValid) {
           recordAuthFailure(ipRateKey, nowMs);
