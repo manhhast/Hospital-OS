@@ -3,8 +3,10 @@ import assert from 'node:assert/strict';
 import type { Pool } from 'pg';
 import {
   buildUpsertSql,
+  classifySafePgConnectionError,
   detectDbProvider,
   mergePostgresDatabases,
+  stripEnvUrlQuotes,
   summarizeDbEndpoint,
   SYNC_TABLE_SPECS,
 } from '../server/dbFailoverManager';
@@ -144,4 +146,39 @@ test('mergePostgresDatabases merges rows cleanly, skips ephemeral leases, and ha
   const failedReport = await mergePostgresDatabases(quotaPool, targetPool, 'fallback_to_primary');
   assert.equal(failedReport.success, false);
   assert.ok(failedReport.error?.includes('hạn mức'));
+});
+
+test('stripEnvUrlQuotes and classifySafePgConnectionError return safe actionable messages without leaking secrets', () => {
+  assert.equal(stripEnvUrlQuotes(' "postgresql://u:p@host/db" '), 'postgresql://u:p@host/db');
+  assert.equal(stripEnvUrlQuotes("'postgresql://u:p@host/db'"), 'postgresql://u:p@host/db');
+
+  assert.ok(
+    classifySafePgConnectionError(
+      new Error('ignored'),
+      'Supabase',
+      'postgresql://postgres.abc:[YOUR-PASSWORD]@aws-0-ap-southeast-1.pooler.supabase.com:5432/postgres'
+    ).includes('[YOUR-PASSWORD]')
+  );
+
+  const authMsg = classifySafePgConnectionError(
+    Object.assign(new Error('password authentication failed for user "postgres.abc" with secretpw'), { code: '28P01' }),
+    'Supabase',
+    'postgresql://postgres.abc:secretpw@aws-0-ap-southeast-1.pooler.supabase.com:5432/postgres'
+  );
+  assert.ok(authMsg.includes('28P01'));
+  assert.equal(authMsg.includes('secretpw'), false);
+
+  const tenantMsg = classifySafePgConnectionError(
+    new Error('Tenant or user not found'),
+    'Supabase',
+    'postgresql://postgres.wrong:pw@aws-0-ap-southeast-1.pooler.supabase.com:5432/postgres'
+  );
+  assert.ok(tenantMsg.includes('Session pooler'));
+
+  const netMsg = classifySafePgConnectionError(
+    Object.assign(new Error('connect ENETUNREACH 2406:da18::1:5432'), { code: 'ENETUNREACH' }),
+    'Supabase',
+    'postgresql://postgres:pw@db.abc.supabase.co:5432/postgres'
+  );
+  assert.ok(netMsg.includes('Session pooler'));
 });

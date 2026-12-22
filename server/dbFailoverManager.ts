@@ -501,6 +501,84 @@ export const SYNC_TABLE_SPECS: readonly SyncTableSpec[] = [
   },
 ];
 
+export function stripEnvUrlQuotes(raw: string | undefined): string {
+  let clean = String(raw || "").trim();
+  if (
+    (clean.startsWith('"') && clean.endsWith('"')) ||
+    (clean.startsWith("'") && clean.endsWith("'"))
+  ) {
+    clean = clean.slice(1, -1).trim();
+  }
+  return clean;
+}
+
+/**
+ * Produces an actionable, non-secret Vietnamese diagnostic message for DB connection failures.
+ * Never echoes usernames, passwords, query params, or raw connection strings.
+ */
+export function classifySafePgConnectionError(
+  err: unknown,
+  provider: DbProviderLabel,
+  connStr?: string
+): string {
+  const label = provider === "none" ? "PostgreSQL" : provider;
+  const envHint =
+    provider === "Supabase" ? "SUPABASE_DATABASE_URL" : "EXTERNAL_DATABASE_URL";
+  const cleanedConn = stripEnvUrlQuotes(connStr);
+
+  if (cleanedConn) {
+    if (!/^postgres(ql)?:\/\//i.test(cleanedConn)) {
+      return `Định dạng ${envHint} không hợp lệ (phải bắt đầu bằng postgresql:// hoặc postgres://).`;
+    }
+    if (/\[YOUR-PASSWORD\]/i.test(cleanedConn)) {
+      return `Biến ${envHint} vẫn còn chữ [YOUR-PASSWORD]. Vui lòng thay bằng mật khẩu database thật (xóa cả dấu ngoặc vuông).`;
+    }
+  }
+
+  const rawMsg =
+    typeof (err as { message?: unknown })?.message === "string"
+      ? (err as { message: string }).message
+      : String(err || "");
+  const code =
+    typeof (err as { code?: unknown })?.code === "string"
+      ? (err as { code: string }).code
+      : "";
+  const lower = rawMsg.toLowerCase();
+
+  if (isPostgresQuotaExceededError(err)) {
+    return `Cơ sở dữ liệu ${label} đã vượt hạn mức dung lượng/lưu lượng tháng (Quota exceeded).`;
+  }
+  if (code === "28P01" || lower.includes("password authentication failed")) {
+    return `Sai mật khẩu kết nối ${label} (mã 28P01). Vui lòng kiểm tra lại mật khẩu trong ${envHint} (tránh ký tự đặc biệt chưa mã hóa).`;
+  }
+  if (lower.includes("tenant or user not found")) {
+    return `Sai tên user hoặc máy chủ Pooler của ${label} (Tenant or user not found). Hãy copy lại đúng chuỗi Session pooler trong nút Connect.`;
+  }
+  if (code === "ENOTFOUND" || code === "EAI_AGAIN" || lower.includes("getaddrinfo")) {
+    return `Không tìm thấy máy chủ ${label} (${code || "ENOTFOUND"}). Vui lòng kiểm tra ${envHint}${provider === "Supabase" ? " (nên dùng Session pooler thay vì Direct connection)." : "."}`;
+  }
+  if (code === "ENETUNREACH" || code === "ECONNREFUSED" || lower.includes("connect econnrefused") || lower.includes("enetunreach")) {
+    return `Không thể kết nối mạng tới ${label} (${code || "ECONNREFUSED"}).${provider === "Supabase" ? " Nếu đang dùng Direct connection (IPv6), hãy đổi sang Session pooler trong nút Connect." : " Vui lòng kiểm tra máy chủ database."}`;
+  }
+  if (code === "ETIMEDOUT" || lower.includes("timeout")) {
+    return `Hết thời gian chờ kết nối tới ${label} (timeout). Vui lòng kiểm tra dự án ${label} có đang hoạt động (Active) không.`;
+  }
+  if (lower.includes("invalid url") || lower.includes("cannot parse")) {
+    return `Chuỗi kết nối ${envHint} không đúng định dạng URL (nếu mật khẩu có @, #, /, ? hãy URL-encode hoặc đặt mật khẩu chỉ gồm chữ và số).`;
+  }
+  if (lower.includes("self-signed") || lower.includes("certificate") || lower.includes("ssl")) {
+    return `Lỗi xác thực SSL khi kết nối ${label}. Vui lòng kiểm tra tham số sslmode trong ${envHint}.`;
+  }
+  if (code === "3D000" || lower.includes("database") && lower.includes("does not exist")) {
+    return `Tên database trong ${envHint} không tồn tại (${label}).`;
+  }
+  if (code === "53300" || lower.includes("too many clients")) {
+    return `${label} đang hết slot kết nối (too many clients). Hãy dùng Session/Transaction pooler.`;
+  }
+  const safeCode = code ? ` (mã ${code})` : "";
+  return `Không thể kết nối tới ${label}${safeCode}. Vui lòng kiểm tra lại ${envHint}.`;
+}
+
 export function detectDbProvider(connStr: string): DbProviderLabel {
   const clean = connStr.trim();
   if (!clean) return "none";

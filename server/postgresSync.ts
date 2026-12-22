@@ -35,7 +35,9 @@ import {
   recordPostgresQuotaExceeded,
 } from "./dbQuotaGuard";
 import {
+  classifySafePgConnectionError,
   mergePostgresDatabases,
+  stripEnvUrlQuotes,
   summarizeDbEndpoint,
   type DatabaseSyncReport,
   type DbActiveRole,
@@ -391,20 +393,20 @@ function broadcastPostgresChange(pool: Pool, evt: PostgresLiveChangeEvent): void
 }
 
 function getExternalDatabaseUrl(): string {
-  return (
+  return stripEnvUrlQuotes(
     process.env.EXTERNAL_DATABASE_URL ||
-    process.env.POSTGRES_URL ||
-    process.env.DATABASE_URL ||
-    ""
-  ).trim();
+      process.env.POSTGRES_URL ||
+      process.env.DATABASE_URL ||
+      ""
+  );
 }
 
 function getFallbackDatabaseUrl(): string {
-  return (
+  return stripEnvUrlQuotes(
     process.env.SUPABASE_DATABASE_URL ||
-    process.env.EXTERNAL_DATABASE_URL_FALLBACK ||
-    ""
-  ).trim();
+      process.env.EXTERNAL_DATABASE_URL_FALLBACK ||
+      ""
+  );
 }
 
 function shouldUseSsl(connStr: string): boolean {
@@ -3911,7 +3913,26 @@ export function registerPostgresSyncRoutes(app: Express): void {
             const payload = await inspectPool(fb);
             return res.json(payload);
           } catch (fbErr: any) {
-            console.error("[PostgresSync] Fallback status check failed:", fbErr?.message || fbErr);
+            const fbProvider = summarizeDbEndpoint(fallbackConnStr).provider;
+            const fbDiag = classifySafePgConnectionError(fbErr, fbProvider, fallbackConnStr);
+            console.error("[PostgresSync] Fallback status check failed:", fbErr?.code || "", fbErr?.message || fbErr);
+            return res.json({
+              configured: true,
+              driver: "postgres",
+              connected: false,
+              schemaReady: false,
+              bucketCount: 0,
+              reportArchiveCount: 0,
+              authenticated: false,
+              activeDbRole: "fallback",
+              activeDbProvider: fbProvider,
+              usingFallbackDb: true,
+              neonQuotaExceeded: true,
+              fallbackConfigured: Boolean(fallbackConnStr),
+              pendingSyncToPrimary: pendingFallbackSyncToPrimary,
+              serverTimeMs: Date.now(),
+              error: `Neon đã hết hạn mức và dự phòng ${fbProvider} chưa kết nối được: ${fbDiag}`,
+            });
           }
         }
       }
@@ -3943,7 +3964,10 @@ export function registerPostgresSyncRoutes(app: Express): void {
           error: quota.message,
         });
       }
-      console.error("[PostgresSync] Status check failed:", err?.message || err);
+      const activeConn = activeDbRole === "fallback" ? fallbackConnStr : primaryConnStr;
+      const activeProvider = summarizeDbEndpoint(activeConn).provider;
+      const diagnosticMsg = classifySafePgConnectionError(err, activeProvider, activeConn);
+      console.error("[PostgresSync] Status check failed:", err?.code || "", err?.message || err);
       return res.json({
         configured: true,
         driver: "postgres",
@@ -3953,9 +3977,12 @@ export function registerPostgresSyncRoutes(app: Express): void {
         reportArchiveCount: 0,
         authenticated: false,
         activeDbRole,
+        activeDbProvider: activeProvider,
+        usingFallbackDb: activeDbRole === "fallback",
+        neonQuotaExceeded: isPostgresQuotaCircuitOpen(),
         fallbackConfigured: Boolean(fallbackConnStr),
         serverTimeMs: Date.now(),
-        error: "Không thể kết nối tới máy chủ PostgreSQL. Vui lòng kiểm tra lại EXTERNAL_DATABASE_URL hoặc SUPABASE_DATABASE_URL.",
+        error: diagnosticMsg,
       });
     }
   });

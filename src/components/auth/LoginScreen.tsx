@@ -369,9 +369,9 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
               </div>
 
               {isPostgresBlocked ? (
-                <div className="px-3 py-2.5 rounded-lg border border-rose-300 dark:border-rose-800/70 bg-rose-50 dark:bg-rose-950/40 text-rose-800 dark:text-rose-200 text-xs flex items-center justify-between gap-2">
-                  <span className="font-medium">
-                    Không thể kết nối PostgreSQL — Vui lòng thử lại
+                <div className="px-3 py-2.5 rounded-lg border border-rose-300 dark:border-rose-800/70 bg-rose-50 dark:bg-rose-950/40 text-rose-800 dark:text-rose-200 text-xs flex items-start justify-between gap-2">
+                  <span className="font-medium leading-relaxed">
+                    {pgState.errorMessage || 'Không thể kết nối PostgreSQL — Vui lòng thử lại'}
                   </span>
                   <button
                     type="button"
