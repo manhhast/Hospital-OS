@@ -18,6 +18,8 @@ export type ParsedDbStatusResult =
       authenticated: boolean;
       sessionUser: DbStatusServerUser | null;
       errorMessage: string | null;
+      quotaExceeded?: boolean;
+      retryAfterMs?: number;
     }
   | {
       kind: 'http_error';
@@ -80,6 +82,15 @@ export function parseDbStatusPayload(
         ? record.error
         : !connected
         ? 'Không thể kết nối tới PostgreSQL.'
-        : null
+        : null,
+    ...(record.quotaExceeded
+      ? {
+          quotaExceeded: true,
+          retryAfterMs:
+            typeof record.retryAfterMs === 'number' && Number.isFinite(record.retryAfterMs)
+              ? Math.max(0, record.retryAfterMs)
+              : 0
+        }
+      : {})
   };
 }

@@ -2,6 +2,7 @@ import type { AttendanceLeaveRequest } from '../types/attendance';
 import type { LeaveRequest, StaffProfile } from '../types/hospital';
 import { formatUniqueUnitLabel } from './roomDisplay';
 import { getInactiveStaffMatchers } from './staffStatus';
+import { deduplicateCalendarLeaveRequests } from './leaveDeduplication';
 
 const DEFAULT_VN_TIMEZONE = 'Asia/Ho_Chi_Minh';
 
@@ -244,7 +245,7 @@ export function normalizeUnifiedLeaveRequests(params: {
     }
   }
 
-  return Array.from(map.values()).sort((a, b) =>
+  return deduplicateCalendarLeaveRequests(Array.from(map.values())).sort((a, b) =>
     (a.startDate || '').localeCompare(b.startDate || '')
   );
 }

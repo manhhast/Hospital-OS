@@ -23,6 +23,7 @@ import {
   extractWeightsFromRule,
   normalizeAttendanceSymbolKey,
 } from "../src/utils/attendanceEngine";
+import { detectExactOrOverlappingLeave } from "../src/utils/leaveDeduplication";
 import {
   mergeExcludedSubsetIntoGlobalExcluded,
   mergeReorderedSubsetIntoGlobalOrder,
@@ -38,6 +39,7 @@ import {
 } from "../src/utils/rbac";
 import {
   getSharedPgPool,
+  onActivePoolSwitched,
   requireAppAuth,
   resolvePgRequestActor,
   sanitizePublicServerError,
@@ -58,6 +60,9 @@ const FILE_STORE_PATH = path.join(os.tmpdir(), "cls-attendance-store.json");
 let fileStoreCache: AttendanceFileStoreData | null = null;
 let fileStoreQueue: Promise<unknown> = Promise.resolve();
 let pgAttendanceSchemaReady: Promise<void> | null = null;
+onActivePoolSwitched(() => {
+  pgAttendanceSchemaReady = null;
+});
 
 function createDefaultFileStore(): AttendanceFileStoreData {
   return {
@@ -2168,6 +2173,26 @@ export function registerAttendanceRoutes(app: Express): void {
             );
           }
 
+          const dupCheck = detectExactOrOverlappingLeave({
+            userId: targetUserId,
+            userName: newReq.userName,
+            leaveCategory: newReq.leaveCategory,
+            dates: newReq.dates,
+            reason: newReq.reason,
+            existingRequests: Object.values(store.leaveRequests),
+            excludeRequestId: existing ? reqId : undefined,
+          });
+          if (!existing && dupCheck.exactDuplicate) {
+            return dupCheck.exactDuplicate;
+          }
+          if (dupCheck.overlappingDates.length > 0) {
+            const uniqueDates = Array.from(new Set(dupCheck.overlappingDates.map((o) => o.date))).join(", ");
+            throw Object.assign(
+              new Error(`Nhân viên đã có đơn nghỉ phép trùng ngày (${uniqueDates}). Vui lòng kiểm tra hoặc chỉnh sửa đơn hiện có.`),
+              { statusCode: 409 }
+            );
+          }
+
           const keepApproved = existing?.status === "Approved";
           const nextStatus: AttendanceLeaveRequest["status"] = keepApproved
             ? "Approved"
@@ -2308,6 +2333,43 @@ export function registerAttendanceRoutes(app: Express): void {
           return res.status(403).json({
             success: false,
             error: "Bạn không có quyền chỉnh sửa đơn nghỉ phép của người khác.",
+          });
+        }
+
+        // Serialize concurrent leave creation/updates for the same employee + year
+        await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [
+          `attendance_leave:${year}:${targetUserId}`,
+        ]);
+
+        const sameUserRes = await client.query(
+          `SELECT * FROM his_attendance_leave_requests
+           WHERE user_id = $1 AND year = $2 AND status NOT IN ('Cancelled', 'Rejected')`,
+          [targetUserId, year]
+        );
+        const activeUserRequests = sameUserRes.rows.map(mapPgLeaveRequestRow);
+        const dupCheck = detectExactOrOverlappingLeave({
+          userId: targetUserId,
+          userName: newReq.userName,
+          leaveCategory: newReq.leaveCategory,
+          dates: newReq.dates,
+          reason: newReq.reason,
+          existingRequests: activeUserRequests,
+          excludeRequestId: existing ? reqId : undefined,
+        });
+        if (!existing && dupCheck.exactDuplicate) {
+          await client.query("COMMIT");
+          return res.json({
+            success: true,
+            data: dupCheck.exactDuplicate,
+            deduplicated: true,
+          });
+        }
+        if (dupCheck.overlappingDates.length > 0) {
+          await client.query("ROLLBACK");
+          const uniqueDates = Array.from(new Set(dupCheck.overlappingDates.map((o) => o.date))).join(", ");
+          return res.status(409).json({
+            success: false,
+            error: `Nhân viên đã có đơn nghỉ phép trùng ngày (${uniqueDates}). Vui lòng kiểm tra hoặc chỉnh sửa đơn hiện có.`,
           });
         }
 

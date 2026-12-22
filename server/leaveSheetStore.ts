@@ -14,7 +14,9 @@ import {
 import { listAttendanceLeaveRequestsForServer } from "./attendanceStore";
 import {
   getSharedPgPool,
+  isActiveDbQuotaBlocked,
   loadCloudBucketsForServer,
+  onActivePoolSwitched,
   loadSettingsBucketWithMetaForServer,
   requireAppAuth,
   resolvePgRequestActor,
@@ -81,6 +83,10 @@ let fileStoreCache: LeaveSheetStoreData | null = null;
 let pgStoreCache: { data: LeaveSheetStoreData; fetchedAtMs: number } | null = null;
 let fileStoreQueue: Promise<unknown> = Promise.resolve();
 let pgSchemaReady: Promise<void> | null = null;
+onActivePoolSwitched(() => {
+  pgSchemaReady = null;
+  pgStoreCache = null;
+});
 let autoSyncIntervalTimer: NodeJS.Timeout | null = null;
 let autoSyncStartupTimer: NodeJS.Timeout | null = null;
 let isAutoSyncTickRunning = false;
@@ -824,7 +830,7 @@ function buildConfigStateResponse(params: {
 }
 
 export async function runLeaveSheetAutoSyncTick(reason = "interval"): Promise<boolean> {
-  if (isAutoSyncTickRunning) return false;
+  if (isAutoSyncTickRunning || isActiveDbQuotaBlocked()) return false;
   const pool = getSharedPgPool();
   if (!pool) {
     // Only auto-run background scheduler when PostgreSQL store is active (or file store has both Apps Script & data)

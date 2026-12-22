@@ -19,6 +19,7 @@ import {
 } from "../src/utils/weeklyRosterEngine";
 import {
   getSharedPgPool,
+  onActivePoolSwitched,
   requireAppAuth,
   resolvePgRequestActor,
   sanitizePublicServerError,
@@ -36,6 +37,9 @@ const FILE_STORE_PATH = path.join(os.tmpdir(), "cls-weekly-roster-store.json");
 let fileStoreCache: WeeklyRosterStoreData | null = null;
 let fileStoreQueue: Promise<unknown> = Promise.resolve();
 let pgSchemaReady: Promise<void> | null = null;
+onActivePoolSwitched(() => {
+  pgSchemaReady = null;
+});
 
 function createDefaultStore(): WeeklyRosterStoreData {
   return {

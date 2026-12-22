@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CalendarPlus,
@@ -50,6 +50,7 @@ import {
   isWeekendDay,
   matchPublicHoliday,
 } from '../../utils/attendanceEngine';
+import { deduplicateAttendanceLeaveRequests } from '../../utils/leaveDeduplication';
 
 interface AnnualLeaveRequestTabProps {
   year: number;
@@ -76,6 +77,7 @@ interface AnnualLeaveRequestTabProps {
     syncedCells: AttendanceRecordCell[];
     skippedConflicts: Array<{ date: string; existingSymbol: string }>;
   }>;
+  onDeleteLeaveRequest?: (requestId: string) => Promise<void>;
   onShowToast: (title: string, message: string, type?: 'success' | 'error' | 'warning' | 'info') => void;
 }
 
@@ -129,6 +131,7 @@ export const AnnualLeaveRequestTab: React.FC<AnnualLeaveRequestTabProps> = ({
   permissions,
   onSaveLeaveRequest,
   onTransitionStatus,
+  onDeleteLeaveRequest,
   onShowToast,
 }) => {
   const canPickAnyEmployee =
@@ -152,6 +155,20 @@ export const AnnualLeaveRequestTab: React.FC<AnnualLeaveRequestTabProps> = ({
   const [reason, setReason] = useState('');
   const [substituteUserId, setSubstituteUserId] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
+  const [cleaningDuplicates, setCleaningDuplicates] = useState(false);
+
+  const dedupedLeaveState = useMemo(
+    () => deduplicateAttendanceLeaveRequests(leaveRequests),
+    [leaveRequests]
+  );
+  const uniqueLeaveRequests = dedupedLeaveState.items;
+  const duplicateIdsForYear = useMemo(() => {
+    const dupSet = new Set(dedupedLeaveState.duplicateIds);
+    return leaveRequests
+      .filter((r) => dupSet.has(r.id) && r.year === year)
+      .map((r) => r.id);
+  }, [dedupedLeaveState.duplicateIds, leaveRequests, year]);
 
   const [statusFilter, setStatusFilter] = useState<'ALL' | AttendanceLeaveWorkflowStatus>('ALL');
   const [deptFilter, setDeptFilter] = useState('ALL');
@@ -349,11 +366,11 @@ export const AnnualLeaveRequestTab: React.FC<AnnualLeaveRequestTabProps> = ({
       year,
       balanceRecord: balancesMap.get(`${year}:${effectiveEmployee.userId}`),
       yearAttendanceCells: yearRecords,
-      leaveRequests,
+      leaveRequests: uniqueLeaveRequests,
       allRulesMap,
       settings,
     });
-  }, [effectiveEmployee, year, balancesMap, yearRecords, leaveRequests, allRulesMap, settings]);
+  }, [effectiveEmployee, year, balancesMap, yearRecords, uniqueLeaveRequests, allRulesMap, settings]);
 
   const totalSelectedDays = useMemo(
     () => dates.reduce((sum, d) => sum + d.weight, 0),
@@ -367,9 +384,9 @@ export const AnnualLeaveRequestTab: React.FC<AnnualLeaveRequestTabProps> = ({
     return detectLeaveDateOverlaps({
       userId: effectiveEmployee.userId,
       candidateDates: dates,
-      existingRequests: leaveRequests,
+      existingRequests: uniqueLeaveRequests,
     });
-  }, [effectiveEmployee, dates, leaveRequests]);
+  }, [effectiveEmployee, dates, uniqueLeaveRequests]);
 
   const shiftConflicts = useMemo(() => {
     if (!effectiveEmployee || dates.length === 0) return [];
@@ -425,7 +442,7 @@ export const AnnualLeaveRequestTab: React.FC<AnnualLeaveRequestTabProps> = ({
   };
 
   const handleSaveOrSubmit = async (submitImmediately: boolean) => {
-    if (!effectiveEmployee) return;
+    if (!effectiveEmployee || submittingRef.current) return;
     if (dates.length === 0) {
       onShowToast('Thiếu ngày nghỉ', 'Vui lòng thêm ít nhất 1 ngày nghỉ.', 'warning');
       return;
@@ -450,6 +467,7 @@ export const AnnualLeaveRequestTab: React.FC<AnnualLeaveRequestTabProps> = ({
     const subStaff = allActiveStaff.find((s) => s.userId === substituteUserId);
     const reqYear = Number(dates[0].date.slice(0, 4)) || year;
 
+    submittingRef.current = true;
     setSubmitting(true);
     try {
       const saved = await onSaveLeaveRequest({
@@ -481,29 +499,55 @@ export const AnnualLeaveRequestTab: React.FC<AnnualLeaveRequestTabProps> = ({
     } catch (err: any) {
       onShowToast('Không thể lưu đơn nghỉ phép', err?.message || 'Lỗi máy chủ', 'error');
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
+    }
+  };
+
+  const handleCleanupDuplicates = async () => {
+    if (!onDeleteLeaveRequest || duplicateIdsForYear.length === 0 || cleaningDuplicates) return;
+    setCleaningDuplicates(true);
+    let deletedCount = 0;
+    try {
+      for (const dupId of duplicateIdsForYear) {
+        try {
+          await onDeleteLeaveRequest(dupId);
+          deletedCount += 1;
+        } catch {
+          // Skip items user cannot delete
+        }
+      }
+      if (deletedCount > 0) {
+        onShowToast(
+          'Đã dọn bản ghi trùng',
+          `Đã xóa ${deletedCount} bản ghi trùng lặp (giữ nguyên đơn chính đã duyệt/mới nhất).`,
+          'success'
+        );
+      }
+    } finally {
+      setCleaningDuplicates(false);
     }
   };
 
   const departments = useMemo(() => {
     const set = new Set<string>();
-    leaveRequests.forEach((r) => {
+    uniqueLeaveRequests.forEach((r) => {
       if (r.department) set.add(r.department);
     });
     return Array.from(set).sort((a, b) => a.localeCompare(b, 'vi'));
-  }, [leaveRequests]);
+  }, [uniqueLeaveRequests]);
 
   const visibleUserIds = useMemo(() => new Set(staffList.map((s) => s.userId)), [staffList]);
 
   const filteredRequests = useMemo(() => {
-    return leaveRequests.filter((r) => {
+    return uniqueLeaveRequests.filter((r) => {
       if (r.year !== year) return false;
       if (visibleUserIds.size > 0 && !visibleUserIds.has(r.userId)) return false;
       if (statusFilter !== 'ALL' && r.status !== statusFilter) return false;
       if (deptFilter !== 'ALL' && r.department !== deptFilter) return false;
       return true;
     });
-  }, [leaveRequests, year, visibleUserIds, statusFilter, deptFilter]);
+  }, [uniqueLeaveRequests, year, visibleUserIds, statusFilter, deptFilter]);
 
   return (
     <div className="@container">
@@ -935,6 +979,28 @@ export const AnnualLeaveRequestTab: React.FC<AnnualLeaveRequestTabProps> = ({
                 Bỏ qua
               </button>
             </div>
+          </div>
+        )}
+
+        {duplicateIdsForYear.length > 0 && (
+          <div className="rounded-xl border border-amber-200 dark:border-amber-800/70 bg-amber-50/80 dark:bg-amber-950/30 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-amber-900 dark:text-amber-200">
+            <span className="flex items-center gap-1.5">
+              <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+              <span>
+                Đã tự động gộp <strong>{duplicateIdsForYear.length}</strong> bản ghi đơn nghỉ phép trùng nội dung cũ.
+              </span>
+            </span>
+            {permissions.canApproveAttendanceLeave && onDeleteLeaveRequest && (
+              <button
+                type="button"
+                disabled={cleaningDuplicates}
+                onClick={() => void handleCleanupDuplicates()}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-semibold cursor-pointer disabled:opacity-60"
+              >
+                {cleaningDuplicates ? <Loader2 className="w-3 h-3 animate-spin" /> : <Trash2 className="w-3 h-3" />}
+                <span>Dọn bản trùng trong DB</span>
+              </button>
+            )}
           </div>
         )}
 

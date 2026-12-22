@@ -56,6 +56,7 @@ import {
   clearTodayAlertLocksForRule,
   getScheduledAlertHistoryByIdFromDb,
   hasSuccessfulExecutionInDb,
+  isActiveDbQuotaBlocked,
   isPostgresConfigured,
   loadCloudBucketsForServer,
   loadCloudBucketsStatusForServer,
@@ -4763,6 +4764,9 @@ async function runSchedulerTick() {
   isTickRunning = true;
 
   try {
+    if (isActiveDbQuotaBlocked()) {
+      return;
+    }
     // Do not auto-dispatch scheduled reports from unlinked containers that have neither Postgres DB nor browser context
     if (!isPostgresConfigured() && !telegramManager.getLiveContext() && !cachedLiveContextSnapshot) {
       return;

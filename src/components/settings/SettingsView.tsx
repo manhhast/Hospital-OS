@@ -47,6 +47,7 @@ import {
 } from '../../utils/fontScale';
 import { AdminStaffLinkPanel } from '../users/AdminStaffLinkPanel';
 import { DataTransferMonitorCard } from './DataTransferMonitorCard';
+import { DualDatabaseFailoverCard } from './DualDatabaseFailoverCard';
 
 interface SettingsViewProps {
   onShowToast: (title: string, message: string, type: 'success' | 'error' | 'warning' | 'info') => void;
@@ -921,7 +922,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         })()}
 
         {storageService.getCurrentUser()?.role === 'Admin' && (
-          <DataTransferMonitorCard />
+          <>
+            <DualDatabaseFailoverCard />
+            <DataTransferMonitorCard />
+          </>
         )}
 
         {/* SHEET 1: GOOGLE SHEET BÁO CÁO SỐ CA */}

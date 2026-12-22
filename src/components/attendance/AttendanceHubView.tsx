@@ -289,6 +289,11 @@ export const AttendanceHubView: React.FC<AttendanceHubViewProps> = ({
     return saved;
   };
 
+  const handleDeleteLeaveRequest = async (requestId: string) => {
+    await attendanceService.deleteLeaveRequest(requestId);
+    setLeaveRequests((prev) => prev.filter((r) => r.id !== requestId));
+  };
+
   const handleTransitionLeaveStatus = async (
     requestId: string,
     status: 'Submitted' | 'Approved' | 'Rejected' | 'Cancelled',
@@ -495,6 +500,7 @@ export const AttendanceHubView: React.FC<AttendanceHubViewProps> = ({
               isDepartmentWide={effectiveAccess.isDepartmentWide}
               onSaveLeaveRequest={handleSaveLeaveRequest}
               onTransitionStatus={handleTransitionLeaveStatus}
+              onDeleteLeaveRequest={handleDeleteLeaveRequest}
               onShowToast={onShowToast}
             />
           )}

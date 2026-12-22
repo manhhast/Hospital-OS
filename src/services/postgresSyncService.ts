@@ -398,11 +398,16 @@ class PostgresSyncService {
     this.updatePendingChangesCount();
   }
 
-  private scheduleStatusRetryIfNeeded(): void {
+  private scheduleStatusRetryIfNeeded(overrideDelayMs?: number): void {
     if (typeof window === 'undefined' || this.statusRetryTimer !== null) return;
     const delays = [5000, 10000, 20000, 40000, 60000];
-    const baseDelay = delays[Math.min(this.statusRetryAttempt, delays.length - 1)];
-    this.statusRetryAttempt += 1;
+    const baseDelay =
+      typeof overrideDelayMs === 'number' && Number.isFinite(overrideDelayMs) && overrideDelayMs > 0
+        ? overrideDelayMs
+        : delays[Math.min(this.statusRetryAttempt, delays.length - 1)];
+    if (!(typeof overrideDelayMs === 'number' && overrideDelayMs > 0)) {
+      this.statusRetryAttempt += 1;
+    }
     const waitMs = Math.max(baseDelay, getRateLimitRemainingMs());
     this.statusRetryTimer = window.setTimeout(() => {
       this.statusRetryTimer = null;
@@ -459,7 +464,8 @@ class PostgresSyncService {
         return this.state;
       }
 
-      if (statusRes.ok && dirRes.ok) {
+      const isQuotaBlocked = parsed.kind === 'configured' && !parsed.connected && Boolean(parsed.quotaExceeded);
+      if (statusRes.ok && dirRes.ok && !isQuotaBlocked) {
         clearHttpRateLimit();
         this.statusRetryAttempt = 0;
       }
@@ -512,6 +518,10 @@ class PostgresSyncService {
           requiresInitialSetup: false,
           errorMessage: parsed.errorMessage || 'Không thể kết nối tới PostgreSQL.'
         });
+        if (parsed.quotaExceeded) {
+          this.stopPolling();
+          this.scheduleStatusRetryIfNeeded(Math.max(60_000, parsed.retryAfterMs || 300_000));
+        }
         return this.state;
       }
 

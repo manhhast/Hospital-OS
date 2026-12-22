@@ -2,7 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import { normalizeRbacText } from '../../src/utils/rbac';
-import { getSharedPgPool, isPostgresConfigured } from '../postgresSync';
+import { getSharedPgPool, isPostgresConfigured, onActivePoolSwitched } from '../postgresSync';
 
 export type MemoryCategory = 'fact' | 'preference' | 'rule' | 'correction';
 export type MemoryScope = 'personal' | 'department_rule';
@@ -75,6 +75,9 @@ interface LocalMemoryStoreShape {
 const DEFAULT_STORE_PATH = path.join(process.cwd(), 'data', 'ai-user-memory.json');
 let customStorePathForTesting: string | null = null;
 let pgTablesInitialized = false;
+onActivePoolSwitched(() => {
+  pgTablesInitialized = false;
+});
 
 export function setMemoryStoreFilePathForTesting(filePath: string | null): void {
   customStorePathForTesting = filePath;

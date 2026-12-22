@@ -26,6 +26,23 @@ import {
   isUserAccountBlockedOrResigned,
 } from "../src/utils/staffStatus";
 import {
+  clearPostgresQuotaCircuit,
+  createPostgresQuotaError,
+  getPostgresQuotaCircuitState,
+  isPostgresQuotaCircuitOpen,
+  isPostgresQuotaExceededError,
+  POSTGRES_QUOTA_EXCEEDED_MESSAGE_VI,
+  recordPostgresQuotaExceeded,
+} from "./dbQuotaGuard";
+import {
+  mergePostgresDatabases,
+  summarizeDbEndpoint,
+  type DatabaseSyncReport,
+  type DbActiveRole,
+  type DbSwitchMode,
+  type DbSyncDirection,
+} from "./dbFailoverManager";
+import {
   ensureNormalizedTablesAndMigrate,
   extractEntityRecordId,
   loadEntityVersionMap,
@@ -128,10 +145,51 @@ const FALLBACK_ADMIN_RECORD: StaffLoginRecord = {
   title: "Quản trị ứng dụng",
 };
 
-let pgPool: Pool | null = null;
-let cachedConnectionString = "";
+let primaryPool: Pool | null = null;
+let fallbackPool: Pool | null = null;
+let cachedPrimaryConnStr = "";
+let cachedFallbackConnStr = "";
+let activeDbRole: DbActiveRole = "none";
+let dbSwitchMode: DbSwitchMode = "auto";
 let schemaReadyPromise: Promise<void> | null = null;
+let schemaReadyPoolRef: Pool | null = null;
 let cachedSessionSecret: string | null = null;
+let lastFailoverAtMs: number | null = null;
+let lastFailoverReason: string | null = null;
+let pendingFallbackSyncToPrimary = false;
+let lastSyncReport: DatabaseSyncReport | null = null;
+let activeSyncInProgress = false;
+let primaryProbeTimer: NodeJS.Timeout | null = null;
+const poolSwitchListeners = new Set<() => void>();
+
+export function onActivePoolSwitched(cb: () => void): () => void {
+  poolSwitchListeners.add(cb);
+  return () => {
+    poolSwitchListeners.delete(cb);
+  };
+}
+
+function notifyPoolSwitched(): void {
+  schemaReadyPromise = null;
+  schemaReadyPoolRef = null;
+  cachedSessionSecret = null;
+  if (notifyListenerClient) {
+    try {
+      notifyListenerClient.release();
+    } catch {
+      // ignore
+    }
+    notifyListenerClient = null;
+  }
+  serverReadCache.invalidateAll();
+  poolSwitchListeners.forEach((cb) => {
+    try {
+      cb();
+    } catch {
+      // ignore listener errors
+    }
+  });
+}
 
 interface PostgresLiveChangeEvent {
   type:
@@ -246,7 +304,7 @@ function invalidateCacheForChangeEvent(evt: PostgresLiveChangeEvent): void {
 }
 
 async function ensurePgNotifyListener(pool: Pool): Promise<void> {
-  if (notifyListenerClient || notifyListenerStarting) return;
+  if (notifyListenerClient || notifyListenerStarting || isActiveDbQuotaBlocked()) return;
   notifyListenerStarting = true;
   try {
     const client = await pool.connect();
@@ -288,7 +346,14 @@ async function ensurePgNotifyListener(pool: Pool): Promise<void> {
     });
     await client.query("LISTEN cls_bucket_changes");
     notifyListenerClient = client;
-  } catch {
+  } catch (err) {
+    const quota = recordPrimaryOrFallbackQuota(err);
+    if (quota.shouldLog) {
+      console.warn(
+        "[PostgresSync] PostgreSQL quota exceeded (LISTEN paused):",
+        (err as Error)?.message || err
+      );
+    }
     // Pooler environments without LISTEN support gracefully fall back to in-process SSE + polling
   } finally {
     notifyListenerStarting = false;
@@ -310,6 +375,13 @@ export function subscribeTelegramTakeover(
 
 function broadcastPostgresChange(pool: Pool, evt: PostgresLiveChangeEvent): void {
   const fullEvent: PostgresLiveChangeEvent = { ...evt, emitterId: SERVER_EMITTER_ID };
+  if (
+    activeDbRole === "fallback" &&
+    getExternalDatabaseUrl() &&
+    evt.type !== "telegram_takeover"
+  ) {
+    pendingFallbackSyncToPrimary = true;
+  }
   if (evt.type !== "telegram_takeover") {
     invalidateCacheForChangeEvent(fullEvent);
     syncStreamClients.forEach((cb) => cb(fullEvent));
@@ -327,6 +399,14 @@ function getExternalDatabaseUrl(): string {
   ).trim();
 }
 
+function getFallbackDatabaseUrl(): string {
+  return (
+    process.env.SUPABASE_DATABASE_URL ||
+    process.env.EXTERNAL_DATABASE_URL_FALLBACK ||
+    ""
+  ).trim();
+}
+
 function shouldUseSsl(connStr: string): boolean {
   const lower = connStr.toLowerCase();
   if (lower.includes("sslmode=disable")) return false;
@@ -336,114 +416,391 @@ function shouldUseSsl(connStr: string): boolean {
   return true;
 }
 
-function getPool(): Pool | null {
-  const connStr = getExternalDatabaseUrl();
-  if (!connStr) return null;
-
-  if (pgPool && cachedConnectionString === connStr) {
-    return pgPool;
-  }
-
-  if (pgPool) {
-    void pgPool.end().catch(() => {});
-    pgPool = null;
-    schemaReadyPromise = null;
-    cachedSessionSecret = null;
-  }
-
-  cachedConnectionString = connStr;
-  pgPool = new Pool({
+function createPgPool(connStr: string, label: string): Pool {
+  const pool = new Pool({
     connectionString: connStr,
     ssl: shouldUseSsl(connStr) ? { rejectUnauthorized: false } : undefined,
     max: 10,
     idleTimeoutMillis: 30000,
     connectionTimeoutMillis: 12000,
   });
-
-  pgPool.on("error", (err) => {
-    console.error("[PostgresSync] Idle pool error:", err.message);
+  pool.on("error", (err) => {
+    console.error(`[PostgresSync:${label}] Idle pool error:`, err.message);
   });
+  return pool;
+}
 
-  return pgPool;
+function getPrimaryPool(): Pool | null {
+  const connStr = getExternalDatabaseUrl();
+  if (!connStr) {
+    if (primaryPool) {
+      void primaryPool.end().catch(() => {});
+      primaryPool = null;
+      cachedPrimaryConnStr = "";
+      clearPostgresQuotaCircuit();
+    }
+    return null;
+  }
+  if (primaryPool && cachedPrimaryConnStr === connStr) {
+    return primaryPool;
+  }
+  if (primaryPool) {
+    void primaryPool.end().catch(() => {});
+    clearPostgresQuotaCircuit();
+  }
+  cachedPrimaryConnStr = connStr;
+  primaryPool = createPgPool(connStr, "primary");
+  return primaryPool;
+}
+
+function getFallbackPool(): Pool | null {
+  const connStr = getFallbackDatabaseUrl();
+  if (!connStr) {
+    if (fallbackPool) {
+      void fallbackPool.end().catch(() => {});
+      fallbackPool = null;
+      cachedFallbackConnStr = "";
+    }
+    return null;
+  }
+  if (fallbackPool && cachedFallbackConnStr === connStr) {
+    return fallbackPool;
+  }
+  if (fallbackPool) {
+    void fallbackPool.end().catch(() => {});
+  }
+  cachedFallbackConnStr = connStr;
+  fallbackPool = createPgPool(connStr, "fallback");
+  return fallbackPool;
+}
+
+function stopPrimaryProbeTimer(): void {
+  if (primaryProbeTimer) {
+    clearInterval(primaryProbeTimer);
+    primaryProbeTimer = null;
+  }
+}
+
+function startPrimaryProbeTimer(): void {
+  if (primaryProbeTimer) return;
+  primaryProbeTimer = setInterval(() => {
+    if (dbSwitchMode !== "auto" || activeDbRole !== "fallback") {
+      stopPrimaryProbeTimer();
+      return;
+    }
+    if (isPostgresQuotaCircuitOpen()) {
+      return;
+    }
+    void probePrimaryAndRecoverIfReady("auto_probe");
+  }, 60_000);
+  primaryProbeTimer.unref();
+}
+
+function activateFallbackRole(reason: string): boolean {
+  const fb = getFallbackPool();
+  if (!fb) return false;
+  const changed = activeDbRole !== "fallback";
+  activeDbRole = "fallback";
+  if (changed) {
+    lastFailoverAtMs = Date.now();
+    lastFailoverReason = reason;
+    if (getExternalDatabaseUrl()) {
+      pendingFallbackSyncToPrimary = true;
+    }
+    notifyPoolSwitched();
+    const ep = summarizeDbEndpoint(getFallbackDatabaseUrl());
+    console.warn(`[PostgresSync] Switched active DB to fallback ${ep.provider} (${reason}).`);
+  }
+  if (dbSwitchMode === "auto" && getExternalDatabaseUrl()) {
+    startPrimaryProbeTimer();
+  }
+  return true;
+}
+
+function recordPrimaryOrFallbackQuota(err: unknown) {
+  if (!isPostgresQuotaExceededError(err)) {
+    return { tripped: false, shouldLog: false, retryAfterMs: 0, message: "", failedOver: false };
+  }
+  if (activeDbRole === "primary" || activeDbRole === "none") {
+    const quota = recordPostgresQuotaExceeded(err);
+    if (dbSwitchMode === "auto" && getFallbackPool()) {
+      const failedOver = activateFallbackRole("neon_quota_exceeded");
+      return { ...quota, failedOver };
+    }
+    return { ...quota, failedOver: false };
+  }
+  // When already on fallback (Supabase), log without poisoning Neon circuit breaker
+  return {
+    tripped: true,
+    shouldLog: true,
+    retryAfterMs: 60_000,
+    message: "Cơ sở dữ liệu dự phòng (Supabase) đang tạm chạm giới hạn dung lượng/lưu lượng.",
+    failedOver: false,
+  };
+}
+
+export function isActiveDbQuotaBlocked(): boolean {
+  const pPool = getPrimaryPool();
+  const fbPool = getFallbackPool();
+  if (dbSwitchMode === "fallback" && fbPool) return false;
+  if (dbSwitchMode === "auto" && fbPool) return false;
+  if (!pPool) return false;
+  return isPostgresQuotaCircuitOpen();
+}
+
+function getPool(): Pool | null {
+  const pPool = getPrimaryPool();
+  const fbPool = getFallbackPool();
+
+  if (dbSwitchMode === "fallback" && fbPool) {
+    if (activeDbRole !== "fallback") {
+      activeDbRole = "fallback";
+      notifyPoolSwitched();
+    }
+    return fbPool;
+  }
+
+  if (dbSwitchMode === "primary" && pPool) {
+    if (activeDbRole !== "primary") {
+      activeDbRole = "primary";
+      notifyPoolSwitched();
+      stopPrimaryProbeTimer();
+    }
+    return pPool;
+  }
+
+  // Automatic mode: prefer primary unless quota-blocked; seamlessly failover to Supabase fallback
+  if (pPool && (!isPostgresQuotaCircuitOpen() || !fbPool)) {
+    if (activeDbRole !== "primary" && !(activeDbRole === "fallback" && pendingFallbackSyncToPrimary && fbPool)) {
+      activeDbRole = "primary";
+      notifyPoolSwitched();
+      stopPrimaryProbeTimer();
+    }
+    return activeDbRole === "fallback" && fbPool ? fbPool : pPool;
+  }
+
+  if (fbPool) {
+    if (activeDbRole !== "fallback") {
+      activateFallbackRole(pPool ? "neon_quota_exceeded" : "only_fallback_configured");
+    }
+    return fbPool;
+  }
+
+  activeDbRole = "none";
+  return null;
+}
+
+async function runDatabaseSync(direction: DbSyncDirection): Promise<DatabaseSyncReport> {
+  if (activeSyncInProgress) {
+    return {
+      direction,
+      startedAtMs: Date.now(),
+      finishedAtMs: Date.now(),
+      durationMs: 0,
+      success: false,
+      totalScanned: 0,
+      totalUpserted: 0,
+      totalSkipped: 0,
+      tables: [],
+      error: "Đang có một phiên đồng bộ khác đang chạy. Vui lòng chờ hoàn tất.",
+    };
+  }
+  const pPool = getPrimaryPool();
+  const fbPool = getFallbackPool();
+  if (!pPool || !fbPool) {
+    return {
+      direction,
+      startedAtMs: Date.now(),
+      finishedAtMs: Date.now(),
+      durationMs: 0,
+      success: false,
+      totalScanned: 0,
+      totalUpserted: 0,
+      totalSkipped: 0,
+      tables: [],
+      error: "Cần cấu hình cả Neon (EXTERNAL_DATABASE_URL) và Supabase (SUPABASE_DATABASE_URL) để đồng bộ.",
+    };
+  }
+
+  const sourcePool = direction === "fallback_to_primary" ? fbPool : pPool;
+  const targetPool = direction === "fallback_to_primary" ? pPool : fbPool;
+
+  activeSyncInProgress = true;
+  try {
+    await ensureCoreSchemaOnPool(sourcePool);
+    await ensureCoreSchemaOnPool(targetPool);
+    const report = await mergePostgresDatabases(sourcePool, targetPool, direction);
+    lastSyncReport = report;
+    if (report.success && direction === "fallback_to_primary") {
+      pendingFallbackSyncToPrimary = false;
+      serverReadCache.invalidateAll();
+    }
+    return report;
+  } finally {
+    activeSyncInProgress = false;
+  }
+}
+
+async function probePrimaryAndRecoverIfReady(trigger: string): Promise<{
+  primaryReachable: boolean;
+  recovered: boolean;
+  syncReport: DatabaseSyncReport | null;
+  error?: string;
+}> {
+  const pPool = getPrimaryPool();
+  if (!pPool) {
+    return {
+      primaryReachable: false,
+      recovered: false,
+      syncReport: null,
+      error: "Chưa cấu hình EXTERNAL_DATABASE_URL (Neon).",
+    };
+  }
+
+  try {
+    await pPool.query("SELECT 1");
+    clearPostgresQuotaCircuit();
+  } catch (err: unknown) {
+    const quota = recordPostgresQuotaExceeded(err);
+    if (quota.tripped && quota.shouldLog) {
+      console.warn(
+        `[PostgresSync] Neon probe (${trigger}) still quota-blocked:`,
+        (err as Error)?.message || err
+      );
+    }
+    return {
+      primaryReachable: false,
+      recovered: false,
+      syncReport: null,
+      error: quota.tripped
+        ? POSTGRES_QUOTA_EXCEEDED_MESSAGE_VI
+        : "Không thể kết nối tới Neon PostgreSQL.",
+    };
+  }
+
+  const fbPool = getFallbackPool();
+  let syncReport: DatabaseSyncReport | null = null;
+  if (fbPool && pendingFallbackSyncToPrimary) {
+    syncReport = await runDatabaseSync("fallback_to_primary");
+    if (!syncReport.success) {
+      return {
+        primaryReachable: true,
+        recovered: false,
+        syncReport,
+        error:
+          syncReport.error ||
+          "Neon đã mở lại nhưng đồng bộ từ Supabase về Neon gặp lỗi nên tạm giữ Supabase.",
+      };
+    }
+  }
+
+  if (dbSwitchMode === "auto") {
+    const wasFallback = activeDbRole === "fallback";
+    activeDbRole = "primary";
+    stopPrimaryProbeTimer();
+    if (wasFallback) {
+      notifyPoolSwitched();
+      broadcastPostgresChange(pPool, {
+        type: "bulk",
+        key: "db_recovered_to_primary",
+        updatedAtMs: Date.now(),
+        actorId: "SYS-FAILOVER",
+      });
+      console.log(`[PostgresSync] Neon recovered (${trigger}) and merged fallback data cleanly.`);
+    }
+    return { primaryReachable: true, recovered: wasFallback, syncReport };
+  }
+
+  return { primaryReachable: true, recovered: false, syncReport };
+}
+
+async function ensureCoreSchemaOnPool(pool: Pool): Promise<void> {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS app_buckets (
+      bucket_key TEXT PRIMARY KEY,
+      items JSONB NOT NULL DEFAULT '[]'::jsonb,
+      item_count INTEGER NOT NULL DEFAULT 0,
+      updated_by_id TEXT,
+      updated_by_name TEXT,
+      updated_at_ms BIGINT NOT NULL,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+  `);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS app_report_archives (
+      archive_key TEXT PRIMARY KEY,
+      year INTEGER NOT NULL,
+      month_key TEXT NOT NULL,
+      items JSONB NOT NULL DEFAULT '[]'::jsonb,
+      updated_by_id TEXT,
+      updated_by_name TEXT,
+      updated_at_ms BIGINT NOT NULL,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+  `);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS app_meta (
+      meta_key TEXT PRIMARY KEY,
+      meta_value TEXT NOT NULL,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+  `);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS his_telegram_notification_logs (
+      id TEXT PRIMARY KEY,
+      execution_key TEXT,
+      rule_id TEXT NOT NULL,
+      rule_name TEXT NOT NULL,
+      target_date_vn TEXT NOT NULL,
+      scheduled_at_vn TEXT,
+      triggered_at_vn TEXT NOT NULL,
+      triggered_at_ms BIGINT NOT NULL,
+      trigger_mode TEXT NOT NULL,
+      recipient TEXT,
+      status TEXT NOT NULL,
+      telegram_sent BOOLEAN NOT NULL DEFAULT FALSE,
+      in_app_saved BOOLEAN NOT NULL DEFAULT FALSE,
+      message_count INTEGER NOT NULL DEFAULT 0,
+      retry_count INTEGER NOT NULL DEFAULT 0,
+      retry_of_id TEXT,
+      summary TEXT NOT NULL,
+      error_message TEXT,
+      host_label TEXT,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+  `);
+  await pool.query(`
+    CREATE INDEX IF NOT EXISTS idx_tg_notif_logs_exec_key
+    ON his_telegram_notification_logs (execution_key);
+  `);
+  await pool.query(`
+    CREATE INDEX IF NOT EXISTS idx_tg_notif_logs_time_ms
+    ON his_telegram_notification_logs (triggered_at_ms DESC);
+  `);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS his_telegram_service_snapshots (
+      snapshot_key TEXT PRIMARY KEY,
+      date_iso TEXT NOT NULL,
+      captured_at_vn TEXT NOT NULL,
+      payload_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+  `);
+  await ensureNormalizedTablesAndMigrate(pool);
 }
 
 async function ensureSchema(pool: Pool): Promise<void> {
-  if (!schemaReadyPromise) {
-    schemaReadyPromise = (async () => {
-      await pool.query(`
-        CREATE TABLE IF NOT EXISTS app_buckets (
-          bucket_key TEXT PRIMARY KEY,
-          items JSONB NOT NULL DEFAULT '[]'::jsonb,
-          item_count INTEGER NOT NULL DEFAULT 0,
-          updated_by_id TEXT,
-          updated_by_name TEXT,
-          updated_at_ms BIGINT NOT NULL,
-          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-        );
-      `);
-      await pool.query(`
-        CREATE TABLE IF NOT EXISTS app_report_archives (
-          archive_key TEXT PRIMARY KEY,
-          year INTEGER NOT NULL,
-          month_key TEXT NOT NULL,
-          items JSONB NOT NULL DEFAULT '[]'::jsonb,
-          updated_by_id TEXT,
-          updated_by_name TEXT,
-          updated_at_ms BIGINT NOT NULL,
-          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-        );
-      `);
-      await pool.query(`
-        CREATE TABLE IF NOT EXISTS app_meta (
-          meta_key TEXT PRIMARY KEY,
-          meta_value TEXT NOT NULL,
-          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-        );
-      `);
-      await pool.query(`
-        CREATE TABLE IF NOT EXISTS his_telegram_notification_logs (
-          id TEXT PRIMARY KEY,
-          execution_key TEXT,
-          rule_id TEXT NOT NULL,
-          rule_name TEXT NOT NULL,
-          target_date_vn TEXT NOT NULL,
-          scheduled_at_vn TEXT,
-          triggered_at_vn TEXT NOT NULL,
-          triggered_at_ms BIGINT NOT NULL,
-          trigger_mode TEXT NOT NULL,
-          recipient TEXT,
-          status TEXT NOT NULL,
-          telegram_sent BOOLEAN NOT NULL DEFAULT FALSE,
-          in_app_saved BOOLEAN NOT NULL DEFAULT FALSE,
-          message_count INTEGER NOT NULL DEFAULT 0,
-          retry_count INTEGER NOT NULL DEFAULT 0,
-          retry_of_id TEXT,
-          summary TEXT NOT NULL,
-          error_message TEXT,
-          host_label TEXT,
-          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-        );
-      `);
-      await pool.query(`
-        CREATE INDEX IF NOT EXISTS idx_tg_notif_logs_exec_key
-        ON his_telegram_notification_logs (execution_key);
-      `);
-      await pool.query(`
-        CREATE INDEX IF NOT EXISTS idx_tg_notif_logs_time_ms
-        ON his_telegram_notification_logs (triggered_at_ms DESC);
-      `);
-      await pool.query(`
-        CREATE TABLE IF NOT EXISTS his_telegram_service_snapshots (
-          snapshot_key TEXT PRIMARY KEY,
-          date_iso TEXT NOT NULL,
-          captured_at_vn TEXT NOT NULL,
-          payload_json JSONB NOT NULL DEFAULT '{}'::jsonb,
-          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-        );
-      `);
-      await ensureNormalizedTablesAndMigrate(pool);
-    })().catch((err) => {
-      schemaReadyPromise = null;
+  if (isActiveDbQuotaBlocked()) {
+    throw createPostgresQuotaError();
+  }
+  if (!schemaReadyPromise || schemaReadyPoolRef !== pool) {
+    schemaReadyPoolRef = pool;
+    schemaReadyPromise = ensureCoreSchemaOnPool(pool).catch((err) => {
+      if (schemaReadyPoolRef === pool) {
+        schemaReadyPromise = null;
+        schemaReadyPoolRef = null;
+      }
+      recordPrimaryOrFallbackQuota(err);
       throw err;
     });
   }
@@ -1482,6 +1839,10 @@ export function sanitizePublicServerError(
   err: unknown,
   fallback = "Đã xảy ra lỗi xử lý trên máy chủ."
 ): string {
+  if (isPostgresQuotaExceededError(err)) {
+    return POSTGRES_QUOTA_EXCEEDED_MESSAGE_VI;
+  }
+
   const explicitStatus = Number((err as { statusCode?: number; status?: number })?.statusCode ?? (err as { status?: number })?.status);
   const rawMessage = typeof (err as { message?: unknown })?.message === "string"
     ? (err as { message: string }).message.trim()
@@ -3440,8 +3801,9 @@ export function resolveFileDownloadHeaders(params: {
 export function registerPostgresSyncRoutes(app: Express): void {
   // 1. Database configuration & health status (safe metadata only)
   app.get("/api/db/status", async (req, res) => {
-    const connStr = getExternalDatabaseUrl();
-    if (!connStr) {
+    const primaryConnStr = getExternalDatabaseUrl();
+    const fallbackConnStr = getFallbackDatabaseUrl();
+    if (!primaryConnStr && !fallbackConnStr) {
       return res.json({
         configured: false,
         driver: "none",
@@ -3450,9 +3812,79 @@ export function registerPostgresSyncRoutes(app: Express): void {
         bucketCount: 0,
         reportArchiveCount: 0,
         authenticated: false,
+        activeDbRole: "none",
+        activeDbProvider: "none",
+        usingFallbackDb: false,
+        fallbackConfigured: false,
         serverTimeMs: Date.now(),
       });
     }
+
+    if (isActiveDbQuotaBlocked()) {
+      const quotaState = getPostgresQuotaCircuitState();
+      return res.json({
+        configured: true,
+        driver: "postgres",
+        connected: false,
+        schemaReady: false,
+        quotaExceeded: true,
+        retryAfterMs: quotaState.retryAfterMs,
+        bucketCount: 0,
+        reportArchiveCount: 0,
+        authenticated: false,
+        activeDbRole,
+        activeDbProvider: summarizeDbEndpoint(primaryConnStr).provider,
+        usingFallbackDb: false,
+        fallbackConfigured: Boolean(fallbackConnStr),
+        pendingSyncToPrimary: pendingFallbackSyncToPrimary,
+        serverTimeMs: Date.now(),
+        error: POSTGRES_QUOTA_EXCEEDED_MESSAGE_VI,
+      });
+    }
+
+    const inspectPool = async (pool: Pool) => {
+      await ensureSchema(pool);
+      const [bucketCountRes, archiveCountRes] = await Promise.all([
+        pool.query<{ cnt: string }>(`SELECT COUNT(*)::text AS cnt FROM app_buckets`),
+        pool.query<{ cnt: string }>(`SELECT COUNT(*)::text AS cnt FROM app_report_archives`),
+      ]);
+      if (activeDbRole === "primary") {
+        clearPostgresQuotaCircuit();
+      }
+      const { session } = await resolveSession(req);
+      let activeLock: SessionLockEntry | null = null;
+      let sessionSid: string | null = null;
+      if (session) {
+        const rawToken = extractTokenFromRequest(req);
+        sessionSid = resolveSessionSid(session, rawToken);
+        const lockState = await loadSessionLockState(pool).catch(() => ({ locks: {} }));
+        activeLock = getActiveSessionLock(lockState, sessionSid, Date.now());
+      }
+      const activeConn = activeDbRole === "fallback" ? fallbackConnStr : primaryConnStr;
+      return {
+        configured: true,
+        driver: "postgres",
+        connected: true,
+        schemaReady: true,
+        bucketCount: parseInt(bucketCountRes.rows[0]?.cnt || "0", 10),
+        reportArchiveCount: parseInt(archiveCountRes.rows[0]?.cnt || "0", 10),
+        authenticated: Boolean(session),
+        locked: Boolean(activeLock),
+        lockedAtMs: activeLock?.lockedAtMs || null,
+        lockoutUntilMs: activeLock?.lockoutUntilMs || 0,
+        sessionId: sessionSid,
+        sessionUser: session
+          ? { id: session.userId, name: session.name, role: session.role }
+          : null,
+        activeDbRole,
+        activeDbProvider: summarizeDbEndpoint(activeConn).provider,
+        usingFallbackDb: activeDbRole === "fallback",
+        neonQuotaExceeded: isPostgresQuotaCircuitOpen(),
+        fallbackConfigured: Boolean(fallbackConnStr),
+        pendingSyncToPrimary: pendingFallbackSyncToPrimary,
+        serverTimeMs: Date.now(),
+      };
+    };
 
     try {
       const pool = getPool();
@@ -3468,40 +3900,49 @@ export function registerPostgresSyncRoutes(app: Express): void {
           serverTimeMs: Date.now(),
         });
       }
-
-      await ensureSchema(pool);
-      const [bucketCountRes, archiveCountRes] = await Promise.all([
-        pool.query<{ cnt: string }>(`SELECT COUNT(*)::text AS cnt FROM app_buckets`),
-        pool.query<{ cnt: string }>(`SELECT COUNT(*)::text AS cnt FROM app_report_archives`),
-      ]);
-      const { session } = await resolveSession(req);
-      let activeLock: SessionLockEntry | null = null;
-      let sessionSid: string | null = null;
-      if (session) {
-        const rawToken = extractTokenFromRequest(req);
-        sessionSid = resolveSessionSid(session, rawToken);
-        const lockState = await loadSessionLockState(pool).catch(() => ({ locks: {} }));
-        activeLock = getActiveSessionLock(lockState, sessionSid, Date.now());
-      }
-
-      return res.json({
-        configured: true,
-        driver: "postgres",
-        connected: true,
-        schemaReady: true,
-        bucketCount: parseInt(bucketCountRes.rows[0]?.cnt || "0", 10),
-        reportArchiveCount: parseInt(archiveCountRes.rows[0]?.cnt || "0", 10),
-        authenticated: Boolean(session),
-        locked: Boolean(activeLock),
-        lockedAtMs: activeLock?.lockedAtMs || null,
-        lockoutUntilMs: activeLock?.lockoutUntilMs || 0,
-        sessionId: sessionSid,
-        sessionUser: session
-          ? { id: session.userId, name: session.name, role: session.role }
-          : null,
-        serverTimeMs: Date.now(),
-      });
+      const payload = await inspectPool(pool);
+      return res.json(payload);
     } catch (err: any) {
+      const quota = recordPrimaryOrFallbackQuota(err);
+      if (quota.failedOver) {
+        const fb = getPool();
+        if (fb) {
+          try {
+            const payload = await inspectPool(fb);
+            return res.json(payload);
+          } catch (fbErr: any) {
+            console.error("[PostgresSync] Fallback status check failed:", fbErr?.message || fbErr);
+          }
+        }
+      }
+      if (quota.tripped) {
+        if (quota.shouldLog) {
+          console.warn(
+            "[PostgresSync] PostgreSQL quota exceeded:",
+            err?.message || err
+          );
+        }
+        return res.json({
+          configured: true,
+          driver: "postgres",
+          connected: false,
+          schemaReady: false,
+          quotaExceeded: true,
+          retryAfterMs: quota.retryAfterMs,
+          bucketCount: 0,
+          reportArchiveCount: 0,
+          authenticated: false,
+          activeDbRole,
+          activeDbProvider: summarizeDbEndpoint(
+            activeDbRole === "fallback" ? fallbackConnStr : primaryConnStr
+          ).provider,
+          usingFallbackDb: activeDbRole === "fallback",
+          fallbackConfigured: Boolean(fallbackConnStr),
+          pendingSyncToPrimary: pendingFallbackSyncToPrimary,
+          serverTimeMs: Date.now(),
+          error: quota.message,
+        });
+      }
       console.error("[PostgresSync] Status check failed:", err?.message || err);
       return res.json({
         configured: true,
@@ -3511,8 +3952,10 @@ export function registerPostgresSyncRoutes(app: Express): void {
         bucketCount: 0,
         reportArchiveCount: 0,
         authenticated: false,
+        activeDbRole,
+        fallbackConfigured: Boolean(fallbackConnStr),
         serverTimeMs: Date.now(),
-        error: "Không thể kết nối tới máy chủ PostgreSQL. Vui lòng kiểm tra lại EXTERNAL_DATABASE_URL.",
+        error: "Không thể kết nối tới máy chủ PostgreSQL. Vui lòng kiểm tra lại EXTERNAL_DATABASE_URL hoặc SUPABASE_DATABASE_URL.",
       });
     }
   });
@@ -3526,6 +3969,20 @@ export function registerPostgresSyncRoutes(app: Express): void {
         hasCloudUsers: false,
         authenticated: false,
         staff: [],
+      });
+    }
+
+    if (isActiveDbQuotaBlocked()) {
+      const quotaState = getPostgresQuotaCircuitState();
+      return res.status(503).json({
+        configured: true,
+        hasCloudUsers: false,
+        requiresInitialSetup: false,
+        authenticated: false,
+        quotaExceeded: true,
+        retryAfterMs: quotaState.retryAfterMs,
+        staff: [],
+        error: POSTGRES_QUOTA_EXCEEDED_MESSAGE_VI,
       });
     }
 
@@ -3568,6 +4025,21 @@ export function registerPostgresSyncRoutes(app: Express): void {
         staff: safeStaff,
       });
     } catch (err: any) {
+      const quota = recordPrimaryOrFallbackQuota(err);
+      if (quota.tripped) {
+        return res.status(503).json({
+          configured: true,
+          hasCloudUsers: false,
+          requiresInitialSetup: false,
+          authenticated: false,
+          quotaExceeded: true,
+          retryAfterMs: quota.retryAfterMs,
+          staff: [],
+          error: quota.failedOver
+            ? "Đã tự động chuyển sang cơ sở dữ liệu dự phòng (Supabase). Vui lòng thử lại sau giây lát."
+            : quota.message,
+        });
+      }
       return res.status(500).json({
         configured: true,
         hasCloudUsers: false,
@@ -3901,6 +4373,20 @@ export function registerPostgresSyncRoutes(app: Express): void {
         },
       });
     } catch (err: any) {
+      const quota = recordPrimaryOrFallbackQuota(err);
+      if (quota.tripped) {
+        if (quota.shouldLog) {
+          console.warn("[PostgresSync] Login hit PostgreSQL quota limit:", err?.message || err);
+        }
+        return res.status(503).json({
+          success: false,
+          quotaExceeded: true,
+          retryAfterMs: quota.retryAfterMs,
+          error: quota.failedOver
+            ? "Nguồn Neon vừa chạm giới hạn — hệ thống đã tự chuyển sang Supabase. Vui lòng bấm Đăng nhập lại."
+            : quota.message,
+        });
+      }
       console.error("[PostgresSync] Login error:", err);
       return res.status(500).json({
         success: false,
@@ -6512,23 +6998,144 @@ export function registerPostgresSyncRoutes(app: Express): void {
       stats: dataTransferMonitor.getSnapshot(),
     });
   });
+
+  // 18. Admin-Only Dual-Database Failover & Safe Sync Routes (Neon Primary <-> Supabase Fallback)
+  const buildFailoverStatusPayload = () => {
+    const primaryConn = getExternalDatabaseUrl();
+    const fallbackConn = getFallbackDatabaseUrl();
+    const quotaState = getPostgresQuotaCircuitState();
+    return {
+      mode: dbSwitchMode,
+      activeDbRole,
+      primary: summarizeDbEndpoint(primaryConn),
+      fallback: summarizeDbEndpoint(fallbackConn),
+      primaryQuotaBlocked: quotaState.open,
+      primaryRetryAfterMs: quotaState.retryAfterMs,
+      lastFailoverAtMs,
+      lastFailoverReason,
+      pendingSyncToPrimary: pendingFallbackSyncToPrimary,
+      syncInProgress: activeSyncInProgress,
+      lastSyncReport,
+    };
+  };
+
+  app.get("/api/admin/db-failover/status", requireAdminAuth, (_req, res) => {
+    res.json({
+      success: true,
+      ...buildFailoverStatusPayload(),
+    });
+  });
+
+  app.post("/api/admin/db-failover/probe-primary", requireAdminAuth, async (_req, res) => {
+    const result = await probePrimaryAndRecoverIfReady("admin_manual_probe");
+    res.json({
+      success: result.primaryReachable,
+      ...result,
+      status: buildFailoverStatusPayload(),
+    });
+  });
+
+  app.post("/api/admin/db-failover/sync", requireAdminAuth, async (req, res) => {
+    const rawDirection = String(req.body?.direction || "fallback_to_primary").trim();
+    const direction: DbSyncDirection =
+      rawDirection === "primary_to_fallback" ? "primary_to_fallback" : "fallback_to_primary";
+    if (
+      rawDirection !== "fallback_to_primary" &&
+      rawDirection !== "primary_to_fallback"
+    ) {
+      return res.status(400).json({
+        success: false,
+        error: "Hướng đồng bộ không hợp lệ.",
+      });
+    }
+    const report = await runDatabaseSync(direction);
+    if (report.success && direction === "fallback_to_primary" && dbSwitchMode === "auto") {
+      const pPool = getPrimaryPool();
+      if (pPool && activeDbRole === "fallback" && !isPostgresQuotaCircuitOpen()) {
+        activeDbRole = "primary";
+        stopPrimaryProbeTimer();
+        notifyPoolSwitched();
+        broadcastPostgresChange(pPool, {
+          type: "bulk",
+          key: "db_recovered_to_primary",
+          updatedAtMs: Date.now(),
+          actorId: "ADMIN-SYNC",
+        });
+      }
+    }
+    return res.status(report.success ? 200 : 409).json({
+      success: report.success,
+      report,
+      status: buildFailoverStatusPayload(),
+      ...(report.error ? { error: report.error } : {}),
+    });
+  });
+
+  app.post("/api/admin/db-failover/mode", requireAdminAuth, (req, res) => {
+    const mode = String(req.body?.mode || "").trim() as DbSwitchMode;
+    if (mode !== "auto" && mode !== "primary" && mode !== "fallback") {
+      return res.status(400).json({
+        success: false,
+        error: "Chế độ chuyển đổi không hợp lệ (chỉ chấp nhận auto, primary, fallback).",
+      });
+    }
+    if (mode === "primary" && !getExternalDatabaseUrl()) {
+      return res.status(400).json({
+        success: false,
+        error: "Chưa cấu hình EXTERNAL_DATABASE_URL (Neon).",
+      });
+    }
+    if (mode === "fallback" && !getFallbackDatabaseUrl()) {
+      return res.status(400).json({
+        success: false,
+        error: "Chưa cấu hình SUPABASE_DATABASE_URL (Supabase).",
+      });
+    }
+    dbSwitchMode = mode;
+    if (mode === "fallback") {
+      activateFallbackRole("admin_manual_switch");
+      stopPrimaryProbeTimer();
+    } else if (mode === "primary") {
+      activeDbRole = "primary";
+      stopPrimaryProbeTimer();
+      notifyPoolSwitched();
+    } else {
+      getPool();
+    }
+    return res.json({
+      success: true,
+      status: buildFailoverStatusPayload(),
+    });
+  });
 }
 
 // ==========================================
 // SERVER-SIDE HELPERS FOR SCHEDULED ALERTS
 // ==========================================
 
+export { isPostgresQuotaCircuitOpen, POSTGRES_QUOTA_EXCEEDED_MESSAGE_VI };
+
 export function isPostgresConfigured(): boolean {
   return Boolean(getPool());
 }
 
 async function withServerDbRetry<T>(fn: () => Promise<T>, attempts = 2, delayMs = 1200): Promise<T> {
+  if (isActiveDbQuotaBlocked()) {
+    throw createPostgresQuotaError();
+  }
   let lastErr: unknown;
   for (let i = 0; i < attempts; i++) {
     try {
       return await fn();
     } catch (err) {
       lastErr = err;
+      if (isPostgresQuotaExceededError(err)) {
+        const quota = recordPrimaryOrFallbackQuota(err);
+        if (quota.failedOver && i + 1 < attempts) {
+          continue;
+        }
+        throw err;
+      }
       if (i + 1 < attempts) {
         await new Promise((r) => setTimeout(r, delayMs));
       }

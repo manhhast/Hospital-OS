@@ -4,7 +4,7 @@ import {
   Archive, Users, Award, Calendar, BookOpen, CheckCircle2, Clock, AlertCircle, 
   Search, Check, X, Edit3, Building2, Grid, Layers, History, Plus, Briefcase, ChevronRight, UserCheck, Phone, Mail,
   Trash2, AlertTriangle, ShieldCheck, Filter, FileText, FileSpreadsheet, Download, Upload, FileUp, Sparkles, CheckSquare, PlusCircle,
-  Shield, KeyRound, Lock, User as UserIcon, Camera, RotateCcw, Smile, GraduationCap, Save
+  Shield, KeyRound, Lock, User as UserIcon, Camera, RotateCcw, Smile, GraduationCap, Save, RefreshCw
 } from 'lucide-react';
 import { storageService } from '../../services/storageService';
 import { attendanceService } from '../../services/attendanceService';
@@ -22,6 +22,10 @@ import {
   mapCalendarLeaveCategoryToAttendance,
   normalizeLinkText,
 } from '../../utils/entityLinking';
+import {
+  deduplicateCalendarLeaveRequests,
+  detectExactOrOverlappingLeave,
+} from '../../utils/leaveDeduplication';
 import { 
   StaffProfile, LeaveRequest, TrainingCourse, EmploymentStatus, WorkStatusHistoryItem, CLSTitle, UserRole,
   MedicalCertificate, DepartmentUnit, ParaclinicalRoom, User, ManagementTier, UserPermissionOverrides, AppSettings
@@ -206,6 +210,9 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({ onShow
   const [substituteUser, setSubstituteUser] = useState('');
   const [editSyncGoogleSheet, setEditSyncGoogleSheet] = useState(true);
   const [confirmDeleteInModal, setConfirmDeleteInModal] = useState(false);
+  const [isSavingLeave, setIsSavingLeave] = useState(false);
+  const savingLeaveRef = useRef(false);
+  const draftLeaveIdRef = useRef<string | null>(null);
   const [isSyncingLeaveGoogleSheet, setIsSyncingLeaveGoogleSheet] = useState(false);
   const [googleAuthState, setGoogleAuthState] = useState<GoogleDriveAuthState>(() =>
     googleDriveService.getState()
@@ -655,9 +662,7 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({ onShow
         map.set(lr.id, lr);
       }
     }
-    return Array.from(map.values()).sort((a, b) =>
-      (b.startDate || '').localeCompare(a.startDate || '')
-    );
+    return deduplicateCalendarLeaveRequests(Array.from(map.values()));
   }, [attendanceLeaveRequests, leaveRequests, profiles]);
 
   const activeLeaveRequests = useMemo(
@@ -714,6 +719,7 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({ onShow
   const openCreateLeaveModal = (prefillDate?: string) => {
     const baseDate = prefillDate || getLocalTodayISO();
     setEditingLeave(null);
+    draftLeaveIdRef.current = `LR-${Date.now().toString(36).toUpperCase()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
     setConfirmDeleteInModal(false);
     if (isStrictLeaveAdmin) {
       const isCurrentActive = activeProfiles.some(p => p.userId === currentUser.id);
@@ -732,6 +738,7 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({ onShow
 
   const openEditLeaveModal = (leave: LeaveRequest) => {
     setEditingLeave(leave);
+    draftLeaveIdRef.current = null;
     setConfirmDeleteInModal(false);
     const matchedProfile = activeProfiles.find(
       p =>
@@ -1044,6 +1051,7 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({ onShow
 
   const handleSaveLeaveRequest = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (savingLeaveRef.current) return;
     const currUser = storageService.getCurrentUser();
     const ownProfile = profiles.find(
       p =>
@@ -1083,143 +1091,182 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({ onShow
           ? ' (nửa chiều)'
           : '';
 
+    const dupCheck = detectExactOrOverlappingLeave({
+      userId: applicantId,
+      userName: applicantName,
+      leaveCategory: mappedCat.category,
+      dates: dateEntries,
+      reason: leaveReason.trim(),
+      existingRequests: attendanceLeaveRequests,
+      excludeRequestId: editingLeave?.id,
+    });
+    if (!editingLeave && dupCheck.exactDuplicate) {
+      showLeavePopupToast(
+        'Đơn nghỉ phép đã tồn tại',
+        `Nhân viên ${applicantName} đã có đơn giống hệt cho ngày đã chọn.`,
+        'warning'
+      );
+      return;
+    }
+    if (dupCheck.overlappingDates.length > 0) {
+      const uniqueDates = Array.from(new Set(dupCheck.overlappingDates.map(o => o.date))).join(', ');
+      showLeavePopupToast(
+        'Trùng lịch nghỉ phép',
+        `Nhân viên ${applicantName} đã có đơn nghỉ trùng ngày (${uniqueDates}). Vui lòng chỉnh sửa đơn hiện có thay vì tạo mới.`,
+        'warning'
+      );
+      return;
+    }
+
     const isLegacyLocalOnlyEdit = Boolean(
       editingLeave &&
         !attendanceLeaveRequests.some(r => r.id === editingLeave.id) &&
         leaveRequests.some(r => r.id === editingLeave.id)
     );
 
-    if (isLegacyLocalOnlyEdit && editingLeave) {
-      const updatedLegacy: LeaveRequest = {
-        ...editingLeave,
-        userId: applicantId,
-        userName: applicantName,
-        userRole: selectedStaff?.title || editingLeave.userRole || 'Nhân viên',
-        leaveType,
-        startDate: normalizedStart,
-        endDate: normalizedEnd,
-        totalDays,
-        durationType: leaveDuration,
-        dates: dateEntries,
-        reason: leaveReason.trim(),
-        substituteUserId: subProfile?.userId,
-        substituteUserName: substituteUser.trim() || undefined,
-      };
-      storageService.saveLeaveRequest(updatedLegacy);
-      const nextHrList = leaveRequests.map(r => (r.id === updatedLegacy.id ? updatedLegacy : r));
-      setLeaveRequests(nextHrList);
-      setShowLeaveModal(false);
-      setEditingLeave(null);
-      setLeaveReason('');
-      if (updatedLegacy.status === 'Đã phê duyệt' && editSyncGoogleSheet) {
-        if (!googleLeaveSheetService.hasAnySyncChannelReady()) {
-          await googleLeaveSheetService.fetchAppsScriptConfig().catch(() => null);
-        }
-        if (googleLeaveSheetService.hasAnySyncChannelReady()) {
-          const { year: targetYear, month: targetMonth } = resolveMonthYearForLeave(updatedLegacy);
-          await runSyncLeaveScheduleToGoogleSheet({
-            year: targetYear,
-            month: targetMonth,
-            nextAttendanceLeaves: attendanceLeaveRequests,
-            nextHrLeaves: nextHrList,
-            prefixMessage: `Đã cập nhật đơn nghỉ (${totalDays} ngày${durationLabel})`,
-          });
-          return;
-        }
-      }
-      showLeavePopupToast(
-        'Đã cập nhật đơn nghỉ',
-        `Đã cập nhật đơn nghỉ (${totalDays} ngày${durationLabel}) cho ${updatedLegacy.userName}.`,
-        'success'
-      );
-      return;
-    }
-
+    savingLeaveRef.current = true;
+    setIsSavingLeave(true);
     try {
-      const saved = await attendanceService.saveLeaveRequest({
-        id: editingLeave?.id,
-        userId: applicantId,
-        userName: applicantName,
-        department: applicantDept,
-        room: selectedStaff?.room,
-        year: Number(normalizedStart.slice(0, 4)) || new Date().getFullYear(),
-        leaveCategory: mappedCat.category,
-        symbolCode: mappedCat.symbolCode,
-        dates: dateEntries,
-        totalDays,
-        reason: leaveReason.trim(),
-        substituteUserId: subProfile?.userId,
-        substituteUserName: substituteUser.trim() || undefined,
-        status: editingLeave?.status === 'Đã phê duyệt' ? 'Approved' : 'Submitted',
-      });
-      const nextAttendanceList = [saved, ...attendanceLeaveRequests.filter(r => r.id !== saved.id)];
-      setAttendanceLeaveRequests(nextAttendanceList);
-      const wasEditing = Boolean(editingLeave);
-      const wasApproved = editingLeave?.status === 'Đã phê duyệt';
-      setShowLeaveModal(false);
-      setEditingLeave(null);
-      setLeaveReason('');
-
-      if (wasEditing && wasApproved && editSyncGoogleSheet) {
-        if (!googleLeaveSheetService.hasAnySyncChannelReady()) {
-          await googleLeaveSheetService.fetchAppsScriptConfig().catch(() => null);
+      if (isLegacyLocalOnlyEdit && editingLeave) {
+        const updatedLegacy: LeaveRequest = {
+          ...editingLeave,
+          userId: applicantId,
+          userName: applicantName,
+          userRole: selectedStaff?.title || editingLeave.userRole || 'Nhân viên',
+          leaveType,
+          startDate: normalizedStart,
+          endDate: normalizedEnd,
+          totalDays,
+          durationType: leaveDuration,
+          dates: dateEntries,
+          reason: leaveReason.trim(),
+          substituteUserId: subProfile?.userId,
+          substituteUserName: substituteUser.trim() || undefined,
+        };
+        storageService.saveLeaveRequest(updatedLegacy);
+        const nextHrList = leaveRequests.map(r => (r.id === updatedLegacy.id ? updatedLegacy : r));
+        setLeaveRequests(nextHrList);
+        setShowLeaveModal(false);
+        setEditingLeave(null);
+        setLeaveReason('');
+        if (updatedLegacy.status === 'Đã phê duyệt' && editSyncGoogleSheet) {
+          if (!googleLeaveSheetService.hasAnySyncChannelReady()) {
+            await googleLeaveSheetService.fetchAppsScriptConfig().catch(() => null);
+          }
+          if (googleLeaveSheetService.hasAnySyncChannelReady()) {
+            const { year: targetYear, month: targetMonth } = resolveMonthYearForLeave(updatedLegacy);
+            await runSyncLeaveScheduleToGoogleSheet({
+              year: targetYear,
+              month: targetMonth,
+              nextAttendanceLeaves: attendanceLeaveRequests,
+              nextHrLeaves: nextHrList,
+              prefixMessage: `Đã cập nhật đơn nghỉ (${totalDays} ngày${durationLabel})`,
+            });
+            return;
+          }
         }
-        if (googleLeaveSheetService.hasAnySyncChannelReady()) {
-          const mappedSaved = mapAttendanceLeaveToCalendarItem(saved, profiles);
-          const { year: targetYear, month: targetMonth } = resolveMonthYearForLeave(mappedSaved);
-          await runSyncLeaveScheduleToGoogleSheet({
-            year: targetYear,
-            month: targetMonth,
-            nextAttendanceLeaves: nextAttendanceList,
-            nextHrLeaves: leaveRequests,
-            prefixMessage: `Đã cập nhật đơn nghỉ (${totalDays} ngày${durationLabel}) cho ${saved.userName}`,
-          });
-          return;
-        }
-      }
-
-      showLeavePopupToast(
-        wasEditing ? 'Đã cập nhật đơn nghỉ' : 'Đã đăng ký lịch nghỉ',
-        wasEditing
-          ? `Đã cập nhật đơn nghỉ (${totalDays} ngày${durationLabel}) cho ${saved.userName}${wasApproved ? ' và đồng bộ lại bảng chấm công' : ''}.`
-          : `Đã đăng ký lịch nghỉ (${totalDays} ngày${durationLabel}) cho ${saved.userName} và đồng bộ sang mục Đăng ký nghỉ phép năm.`,
-        'success'
-      );
-    } catch (err: any) {
-      if (editingLeave) {
         showLeavePopupToast(
-          'Lỗi cập nhật đơn nghỉ phép',
-          err?.message || 'Không thể cập nhật đơn đăng ký nghỉ phép.',
-          'error'
+          'Đã cập nhật đơn nghỉ',
+          `Đã cập nhật đơn nghỉ (${totalDays} ngày${durationLabel}) cho ${updatedLegacy.userName}.`,
+          'success'
         );
         return;
       }
-      // Fallback to localStorage only if backend endpoint unreachable
-      const newReq: LeaveRequest = {
-        id: `LR-${Date.now()}`,
-        userId: applicantId,
-        userName: applicantName,
-        userRole: selectedStaff?.title || currUser.title || 'Nhân viên',
-        leaveType,
-        startDate: normalizedStart,
-        endDate: normalizedEnd,
-        totalDays,
-        durationType: leaveDuration,
-        dates: dateEntries,
-        reason: leaveReason.trim(),
-        substituteUserId: subProfile?.userId,
-        substituteUserName: substituteUser.trim() || undefined,
-        status: 'Chờ duyệt',
-        createdAt: new Date().toLocaleString('vi-VN')
-      };
-      storageService.saveLeaveRequest(newReq);
-      setShowLeaveModal(false);
-      setLeaveReason('');
-      showLeavePopupToast(
-        'Đã đăng ký lịch nghỉ',
-        `Đã đăng ký lịch nghỉ (${totalDays} ngày${durationLabel}) cho ${newReq.userName}. Đơn đang chờ phê duyệt.`,
-        'success'
-      );
+
+      const clientRequestId = editingLeave?.id || draftLeaveIdRef.current || undefined;
+      try {
+        const saved = await attendanceService.saveLeaveRequest({
+          id: clientRequestId,
+          userId: applicantId,
+          userName: applicantName,
+          department: applicantDept,
+          room: selectedStaff?.room,
+          year: Number(normalizedStart.slice(0, 4)) || new Date().getFullYear(),
+          leaveCategory: mappedCat.category,
+          symbolCode: mappedCat.symbolCode,
+          dates: dateEntries,
+          totalDays,
+          reason: leaveReason.trim(),
+          substituteUserId: subProfile?.userId,
+          substituteUserName: substituteUser.trim() || undefined,
+          status: editingLeave?.status === 'Đã phê duyệt' ? 'Approved' : 'Submitted',
+        });
+        const nextAttendanceList = [saved, ...attendanceLeaveRequests.filter(r => r.id !== saved.id)];
+        setAttendanceLeaveRequests(nextAttendanceList);
+        const wasEditing = Boolean(editingLeave);
+        const wasApproved = editingLeave?.status === 'Đã phê duyệt';
+        setShowLeaveModal(false);
+        setEditingLeave(null);
+        draftLeaveIdRef.current = null;
+        setLeaveReason('');
+
+        if (wasEditing && wasApproved && editSyncGoogleSheet) {
+          if (!googleLeaveSheetService.hasAnySyncChannelReady()) {
+            await googleLeaveSheetService.fetchAppsScriptConfig().catch(() => null);
+          }
+          if (googleLeaveSheetService.hasAnySyncChannelReady()) {
+            const mappedSaved = mapAttendanceLeaveToCalendarItem(saved, profiles);
+            const { year: targetYear, month: targetMonth } = resolveMonthYearForLeave(mappedSaved);
+            await runSyncLeaveScheduleToGoogleSheet({
+              year: targetYear,
+              month: targetMonth,
+              nextAttendanceLeaves: nextAttendanceList,
+              nextHrLeaves: leaveRequests,
+              prefixMessage: `Đã cập nhật đơn nghỉ (${totalDays} ngày${durationLabel}) cho ${saved.userName}`,
+            });
+            return;
+          }
+        }
+
+        showLeavePopupToast(
+          wasEditing ? 'Đã cập nhật đơn nghỉ' : 'Đã đăng ký lịch nghỉ',
+          wasEditing
+            ? `Đã cập nhật đơn nghỉ (${totalDays} ngày${durationLabel}) cho ${saved.userName}${wasApproved ? ' và đồng bộ lại bảng chấm công' : ''}.`
+            : `Đã đăng ký lịch nghỉ (${totalDays} ngày${durationLabel}) cho ${saved.userName} và đồng bộ sang mục Đăng ký nghỉ phép năm.`,
+          'success'
+        );
+      } catch (err: any) {
+        const msg = err?.message || '';
+        // Do NOT create local fallback duplicates on validation / conflict / auth errors (4xx)
+        if (editingLeave || msg.includes('trùng ngày') || msg.includes('đã có đơn') || msg.includes('quyền')) {
+          showLeavePopupToast(
+            editingLeave ? 'Lỗi cập nhật đơn nghỉ phép' : 'Không thể đăng ký lịch nghỉ',
+            msg || 'Không thể lưu đơn đăng ký nghỉ phép.',
+            'error'
+          );
+          return;
+        }
+        // Fallback to localStorage only if backend endpoint unreachable
+        const newReq: LeaveRequest = {
+          id: clientRequestId || `LR-${Date.now()}`,
+          userId: applicantId,
+          userName: applicantName,
+          userRole: selectedStaff?.title || currUser.title || 'Nhân viên',
+          leaveType,
+          startDate: normalizedStart,
+          endDate: normalizedEnd,
+          totalDays,
+          durationType: leaveDuration,
+          dates: dateEntries,
+          reason: leaveReason.trim(),
+          substituteUserId: subProfile?.userId,
+          substituteUserName: substituteUser.trim() || undefined,
+          status: 'Chờ duyệt',
+          createdAt: new Date().toLocaleString('vi-VN')
+        };
+        storageService.saveLeaveRequest(newReq);
+        setShowLeaveModal(false);
+        draftLeaveIdRef.current = null;
+        setLeaveReason('');
+        showLeavePopupToast(
+          'Đã đăng ký lịch nghỉ',
+          `Đã đăng ký lịch nghỉ (${totalDays} ngày${durationLabel}) cho ${newReq.userName}. Đơn đang chờ phê duyệt.`,
+          'success'
+        );
+      }
+    } finally {
+      savingLeaveRef.current = false;
+      setIsSavingLeave(false);
     }
   };
 
@@ -6554,9 +6601,11 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({ onShow
                   </button>
                   <button
                     type="submit"
-                    className="px-4 py-2 bg-[#1976D2] text-white rounded-lg font-semibold hover:bg-[#155A9C] transition-all cursor-pointer"
+                    disabled={isSavingLeave}
+                    className="px-4 py-2 bg-[#1976D2] text-white rounded-lg font-semibold hover:bg-[#155A9C] transition-all cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed inline-flex items-center gap-1.5"
                   >
-                    {editingLeave ? 'Lưu Thay Đổi' : 'Xác Nhận Đăng Ký'}
+                    {isSavingLeave && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
+                    <span>{isSavingLeave ? 'Đang lưu...' : editingLeave ? 'Lưu Thay Đổi' : 'Xác Nhận Đăng Ký'}</span>
                   </button>
                 </div>
               </div>
