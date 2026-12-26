@@ -12,10 +12,13 @@ import type {
 import {
   applyOverridesToParsedSheet,
   buildWeeklyRosterGvizUrl,
+  buildWeeklyRosterSheetNameCandidates,
   formatWeeklyRosterSheetName,
+  matchActualSheetTabName,
   normalizeRosterNameKey,
   normalizeRosterShiftCode,
   parseGvizResponseText,
+  WEEKLY_ROSTER_SPREADSHEET_ID,
 } from "../src/utils/weeklyRosterEngine";
 import {
   getSharedPgPool,
@@ -323,7 +326,60 @@ function validateSubmitPayload(
   };
 }
 
-async function postToAppsScriptSafely(
+function formatSafeAppsScriptError(
+  err: unknown,
+  fallback = "Không thể đồng bộ trực tiếp lên Google Sheet qua Apps Script."
+): string {
+  const errName = typeof (err as { name?: unknown })?.name === "string" ? (err as { name: string }).name : "";
+  const rawMsg =
+    typeof (err as { message?: unknown })?.message === "string"
+      ? (err as { message: string }).message.trim()
+      : String(err || "").trim();
+  const lower = rawMsg.toLowerCase();
+
+  if (errName === "TimeoutError" || errName === "AbortError" || lower.includes("aborted") || lower.includes("timeout")) {
+    return "Quá thời gian chờ Google Apps Script phản hồi (timeout). Vui lòng thử lại hoặc lưu ít nhân sự hơn mỗi lần.";
+  }
+  if (lower.includes("fetch failed") || lower.includes("enotfound") || lower.includes("econnreset") || lower.includes("etimedout")) {
+    return "Không thể kết nối mạng tới Google Apps Script. Vui lòng thử lại sau ít giây.";
+  }
+
+  // Never expose Apps Script deployment URLs or tokens back to client
+  const scrubbed = rawMsg.replace(/https?:\/\/\S+/gi, "[URL]").trim();
+  if (!scrubbed) return fallback;
+
+  if (
+    scrubbed.startsWith("Apps Script") ||
+    scrubbed.startsWith("Google Apps Script") ||
+    scrubbed.startsWith("Chưa cấu hình URL Apps Script") ||
+    scrubbed.startsWith("URL Apps Script") ||
+    scrubbed.includes("Không tìm thấy") ||
+    scrubbed.includes("Bất kỳ ai") ||
+    scrubbed.includes("cột ngày")
+  ) {
+    return scrubbed.slice(0, 260);
+  }
+
+  return `${fallback} (${scrubbed.slice(0, 160)})`;
+}
+
+function isRetryableAppsScriptError(err: unknown): boolean {
+  const errName = typeof (err as { name?: unknown })?.name === "string" ? (err as { name: string }).name : "";
+  const msg =
+    typeof (err as { message?: unknown })?.message === "string"
+      ? (err as { message: string }).message.toLowerCase()
+      : "";
+  if (errName === "TimeoutError" || errName === "AbortError") return true;
+  if (msg.includes("http 429") || msg.includes("http 500") || msg.includes("http 502") || msg.includes("http 503") || msg.includes("http 504")) {
+    return true;
+  }
+  if (msg.includes("fetch failed") || msg.includes("econnreset") || msg.includes("timeout")) {
+    return true;
+  }
+  return false;
+}
+
+async function postToAppsScriptSafelyOnce(
   appsScriptUrl: string,
   payload: WeeklyRosterSubmitPayload
 ): Promise<{ success: boolean; message?: string; raw?: unknown }> {
@@ -348,7 +404,7 @@ async function postToAppsScriptSafely(
           : { Accept: "application/json, text/plain" },
       body: method === "POST" ? bodyJson : undefined,
       redirect: "manual",
-      signal: AbortSignal.timeout(12000),
+      signal: AbortSignal.timeout(25000),
     });
 
     if (res.status >= 300 && res.status < 400) {
@@ -410,6 +466,123 @@ async function postToAppsScriptSafely(
   }
 
   throw new Error("Google Apps Script chuyển hướng quá nhiều lần.");
+}
+
+const SHEET_TAB_CACHE_TTL_MS = 5 * 60 * 1000;
+let cachedSheetTabs: { tabs: string[]; fetchedAtMs: number } | null = null;
+
+async function fetchAvailableGoogleSheetTabs(forceRefresh = false): Promise<string[]> {
+  const now = Date.now();
+  if (!forceRefresh && cachedSheetTabs && now - cachedSheetTabs.fetchedAtMs < SHEET_TAB_CACHE_TTL_MS) {
+    return cachedSheetTabs.tabs;
+  }
+  try {
+    const htmlUrl = `https://docs.google.com/spreadsheets/d/${WEEKLY_ROSTER_SPREADSHEET_ID}/htmlview`;
+    const res = await fetch(htmlUrl, {
+      method: "GET",
+      signal: AbortSignal.timeout(5000),
+      headers: { Accept: "text/html" },
+    });
+    if (!res.ok) return cachedSheetTabs?.tabs || [];
+    const html = await res.text();
+    const tabs: string[] = [];
+    const seen = new Set<string>();
+    const re = /items\.push\(\{name:\s*"((?:\\.|[^"\\])*)"/g;
+    let match: RegExpExecArray | null;
+    while ((match = re.exec(html)) !== null) {
+      let decoded = match[1];
+      try {
+        decoded = JSON.parse(`"${match[1]}"`) as string;
+      } catch {
+        // keep raw matched string
+      }
+      if (decoded && !seen.has(decoded)) {
+        seen.add(decoded);
+        tabs.push(decoded);
+      }
+    }
+    if (tabs.length > 0) {
+      cachedSheetTabs = { tabs, fetchedAtMs: now };
+      return tabs;
+    }
+  } catch {
+    // Non-fatal: fallback to candidate matching
+  }
+  return cachedSheetTabs?.tabs || [];
+}
+
+async function resolveActualGoogleSheetTab(
+  requestedSheetName: string,
+  forceRefresh = false
+): Promise<{ actualTabName: string | null; availableTabs: string[] }> {
+  const tabs = await fetchAvailableGoogleSheetTabs(forceRefresh);
+  if (tabs.length === 0) {
+    return { actualTabName: requestedSheetName, availableTabs: [] };
+  }
+  const matched = matchActualSheetTabName(requestedSheetName, tabs);
+  return { actualTabName: matched, availableTabs: tabs };
+}
+
+function isSheetNotFoundError(err: unknown): boolean {
+  const msg =
+    typeof (err as { message?: unknown })?.message === "string"
+      ? (err as { message: string }).message.toLowerCase()
+      : "";
+  return msg.includes("không tìm thấy sheet");
+}
+
+async function postToAppsScriptSafely(
+  appsScriptUrl: string,
+  payload: WeeklyRosterSubmitPayload
+): Promise<{ success: boolean; message?: string; raw?: unknown }> {
+  const candidates: string[] = [];
+  const seen = new Set<string>();
+  const addCandidate = (name: string | null | undefined) => {
+    const clean = String(name || "").trim();
+    if (clean && !seen.has(clean)) {
+      seen.add(clean);
+      candidates.push(clean);
+    }
+  };
+
+  // Prefer the real Google Sheet tab name (e.g., "Tháng 1.2027" for "Tháng 01.2027")
+  const resolved = await resolveActualGoogleSheetTab(payload.sheetName);
+  addCandidate(resolved.actualTabName);
+  for (const c of buildWeeklyRosterSheetNameCandidates(payload.sheetName)) {
+    addCandidate(c);
+  }
+
+  let lastError: unknown;
+  for (let ci = 0; ci < candidates.length; ci++) {
+    const sheetNameCandidate = candidates[ci];
+    const effectivePayload: WeeklyRosterSubmitPayload =
+      sheetNameCandidate === payload.sheetName
+        ? payload
+        : { ...payload, sheetName: sheetNameCandidate };
+
+    const maxAttempts = 2;
+    let tryNextCandidate = false;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        return await postToAppsScriptSafelyOnce(appsScriptUrl, effectivePayload);
+      } catch (err) {
+        lastError = err;
+        if (isSheetNotFoundError(err) && ci + 1 < candidates.length) {
+          tryNextCandidate = true;
+          break;
+        }
+        if (attempt < maxAttempts && isRetryableAppsScriptError(err)) {
+          await new Promise((r) => setTimeout(r, 450 * attempt));
+          continue;
+        }
+        throw err;
+      }
+    }
+    if (!tryNextCandidate) {
+      break;
+    }
+  }
+  throw lastError;
 }
 
 async function resolveWeeklyRosterActor(req: Request): Promise<{
@@ -558,7 +731,19 @@ export function registerWeeklyRosterRoutes(app: Express): void {
       const year = Math.min(2100, Math.max(2020, Number(req.query.year) || derived.year));
       const month = Math.min(12, Math.max(1, Number(req.query.month) || derived.month));
 
-      const gvizUrl = buildWeeklyRosterGvizUrl(rawSheetName);
+      let { actualTabName, availableTabs } = await resolveActualGoogleSheetTab(rawSheetName);
+      if (!actualTabName && availableTabs.length > 0) {
+        // Retry once bypassing cache in case a new monthly tab was just created in Google Sheet
+        ({ actualTabName, availableTabs } = await resolveActualGoogleSheetTab(rawSheetName, true));
+      }
+      if (!actualTabName && availableTabs.length > 0) {
+        return res.status(404).json({
+          success: false,
+          error: `Không tìm thấy sheet "${rawSheetName}" trong bảng tính Google Sheet (Hiện có: ${availableTabs.join(", ")}).`,
+        });
+      }
+
+      const gvizUrl = buildWeeklyRosterGvizUrl(actualTabName || rawSheetName);
       const response = await fetch(gvizUrl, {
         method: "GET",
         signal: AbortSignal.timeout(12000),
@@ -622,9 +807,13 @@ export function registerWeeklyRosterRoutes(app: Express): void {
           await postToAppsScriptSafely(store.appsScriptUrl, payload);
           syncedToGoogleSheet = true;
         } catch (syncErr) {
+          console.error(
+            `[WeeklyRoster] Apps Script single sync failed (${payload.sheetName} / ${payload.employeeName}):`,
+            (syncErr as Error)?.message || syncErr
+          );
           return res.status(502).json({
             success: false,
-            error: sanitizePublicServerError(
+            error: formatSafeAppsScriptError(
               syncErr,
               "Không thể đồng bộ trực tiếp lên Google Sheet qua Apps Script."
             ),
@@ -705,60 +894,91 @@ export function registerWeeklyRosterRoutes(app: Express): void {
       const store = await loadStoreState(pool);
 
       let syncedToGoogleSheet = false;
+      const payloadsToPersist: WeeklyRosterSubmitPayload[] = [];
+      let batchSyncError: { message: string; failedEmployee: string; syncedCount: number } | null = null;
+
       if (store.appsScriptUrl) {
-        try {
-          for (const payload of validatedPayloads) {
+        for (let i = 0; i < validatedPayloads.length; i++) {
+          const payload = validatedPayloads[i];
+          try {
             await postToAppsScriptSafely(store.appsScriptUrl, payload);
-          }
-          syncedToGoogleSheet = true;
-        } catch (syncErr) {
-          return res.status(502).json({
-            success: false,
-            error: sanitizePublicServerError(
+            payloadsToPersist.push(payload);
+            if (i + 1 < validatedPayloads.length) {
+              await new Promise((r) => setTimeout(r, 120));
+            }
+          } catch (syncErr) {
+            const safeMsg = formatSafeAppsScriptError(
               syncErr,
               "Không thể đồng bộ hàng loạt lên Google Sheet qua Apps Script."
-            ),
-          });
+            );
+            console.error(
+              `[WeeklyRoster] Apps Script batch sync failed (${i + 1}/${validatedPayloads.length}, ${payload.sheetName} / ${payload.employeeName}):`,
+              (syncErr as Error)?.message || syncErr
+            );
+            batchSyncError = {
+              message: safeMsg,
+              failedEmployee: payload.employeeName,
+              syncedCount: payloadsToPersist.length,
+            };
+            break;
+          }
         }
+        syncedToGoogleSheet = !batchSyncError;
+      } else {
+        payloadsToPersist.push(...validatedPayloads);
       }
 
       const now = Date.now();
       const savedOverrides: WeeklyRosterOverrideEntry[] = [];
 
-      await saveStoreState(pool, (current) => {
-        const nextOverrides = { ...current.overrides };
-        for (const payload of validatedPayloads) {
-          const key = makeOverrideKey(payload.sheetName, payload.employeeName, payload.department);
-          const legacyKey = makeOverrideKey(payload.sheetName, payload.employeeName);
-          const prev = nextOverrides[key] || (legacyKey !== key ? nextOverrides[legacyKey] : undefined);
-          const nextDays: Record<string, string> = { ...(prev?.days || {}) };
-          for (const u of payload.updates) {
-            const dayKey = String(Number.parseInt(u.day, 10)).padStart(2, "0");
-            if (u.code) {
-              nextDays[dayKey] = u.code;
-            } else {
-              delete nextDays[dayKey];
+      if (payloadsToPersist.length > 0) {
+        await saveStoreState(pool, (current) => {
+          const nextOverrides = { ...current.overrides };
+          for (const payload of payloadsToPersist) {
+            const key = makeOverrideKey(payload.sheetName, payload.employeeName, payload.department);
+            const legacyKey = makeOverrideKey(payload.sheetName, payload.employeeName);
+            const prev = nextOverrides[key] || (legacyKey !== key ? nextOverrides[legacyKey] : undefined);
+            const nextDays: Record<string, string> = { ...(prev?.days || {}) };
+            for (const u of payload.updates) {
+              const dayKey = String(Number.parseInt(u.day, 10)).padStart(2, "0");
+              if (u.code) {
+                nextDays[dayKey] = u.code;
+              } else {
+                delete nextDays[dayKey];
+              }
             }
+            const entry: WeeklyRosterOverrideEntry = {
+              sheetName: payload.sheetName,
+              employeeName: payload.employeeName,
+              ...(payload.department ? { department: payload.department } : prev?.department ? { department: prev.department } : {}),
+              days: nextDays,
+              note: payload.note !== undefined ? payload.note : prev?.note,
+              updatedAtMs: now,
+              updatedById: actor.actorId,
+              updatedByName: actor.actorName,
+              syncedToGoogleSheet: Boolean(store.appsScriptUrl),
+            };
+            nextOverrides[key] = entry;
+            savedOverrides.push(entry);
           }
-          const entry: WeeklyRosterOverrideEntry = {
-            sheetName: payload.sheetName,
-            employeeName: payload.employeeName,
-            ...(payload.department ? { department: payload.department } : prev?.department ? { department: prev.department } : {}),
-            days: nextDays,
-            note: payload.note !== undefined ? payload.note : prev?.note,
-            updatedAtMs: now,
-            updatedById: actor.actorId,
-            updatedByName: actor.actorName,
-            syncedToGoogleSheet,
+          return {
+            ...current,
+            overrides: nextOverrides,
           };
-          nextOverrides[key] = entry;
-          savedOverrides.push(entry);
-        }
-        return {
-          ...current,
-          overrides: nextOverrides,
-        };
-      });
+        });
+      }
+
+      if (batchSyncError) {
+        const prefix =
+          batchSyncError.syncedCount > 0
+            ? `Đã đồng bộ ${batchSyncError.syncedCount}/${validatedPayloads.length} nhân sự. Lỗi tại ${batchSyncError.failedEmployee}: `
+            : `Lỗi tại ${batchSyncError.failedEmployee}: `;
+        return res.status(502).json({
+          success: false,
+          error: `${prefix}${batchSyncError.message}`,
+          partialSyncedCount: batchSyncError.syncedCount,
+        });
+      }
 
       res.json({
         success: true,
@@ -950,12 +1170,17 @@ export function registerWeeklyRosterRoutes(app: Express): void {
       }
 
       if (firstSyncError) {
+        const safeMsg = formatSafeAppsScriptError(
+          firstSyncError,
+          "Không thể đồng bộ lên Google Sheet qua Apps Script."
+        );
+        console.error(
+          `[WeeklyRoster] Apps Script sync-google failed (${succeededPayloads.length}/${validatedPayloads.length}, ${sheetName}):`,
+          (firstSyncError as Error)?.message || firstSyncError
+        );
         return res.status(502).json({
           success: false,
-          error: sanitizePublicServerError(
-            firstSyncError,
-            `Đồng bộ gián đoạn (${succeededPayloads.length}/${validatedPayloads.length} nhân sự đã ghi lên Google Sheet).`
-          ),
+          error: `Đồng bộ gián đoạn (${succeededPayloads.length}/${validatedPayloads.length} nhân sự đã ghi lên Google Sheet): ${safeMsg}`,
         });
       }
 

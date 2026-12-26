@@ -5,6 +5,7 @@ import {
   buildFillRemainingWeekXPayloads,
   buildGoogleSyncPayloads,
   buildWeeklyRosterGvizUrl,
+  buildWeeklyRosterSheetNameCandidates,
   computeDailyRosterHeadcounts,
   computeEmployeeRosterTotals,
   filterEmployeesForSyncDepartment,
@@ -12,6 +13,7 @@ import {
   formatWeeklyRosterSheetName,
   getDefaultWeekNumberForMonth,
   getRosterBadgeDisplay,
+  matchActualSheetTabName,
   parseGvizResponseText,
   RECOMMENDED_GOOGLE_APPS_SCRIPT_CODE,
   resolveDefaultClsDepartmentValue,
@@ -383,5 +385,25 @@ describe('weeklyRosterEngine', () => {
     assert.equal(clsWeekSync.payloads[0].updates[1].code, 'P');
     assert.ok(RECOMMENDED_GOOGLE_APPS_SCRIPT_CODE.includes('getDisplayValues()'));
     assert.ok(RECOMMENDED_GOOGLE_APPS_SCRIPT_CODE.includes('5 + d'));
+    assert.ok(RECOMMENDED_GOOGLE_APPS_SCRIPT_CODE.includes('findMatchingSheet'));
+  });
+
+  it('matches padded and unpadded monthly Google Sheet tab names accurately', () => {
+    assert.deepEqual(buildWeeklyRosterSheetNameCandidates('Tháng 01.2027'), [
+      'Tháng 01.2027',
+      'Tháng 1.2027',
+    ]);
+    assert.deepEqual(buildWeeklyRosterSheetNameCandidates('Tháng 1.2027'), [
+      'Tháng 1.2027',
+      'Tháng 01.2027',
+    ]);
+    assert.deepEqual(buildWeeklyRosterSheetNameCandidates('Tháng 12.2026'), ['Tháng 12.2026']);
+
+    const realTabs = ['Tháng 1.2027', 'Tháng 12.2026', 'Tháng 11.2026', 'Tuần 53'];
+    assert.equal(matchActualSheetTabName('Tháng 01.2027', realTabs), 'Tháng 1.2027');
+    assert.equal(matchActualSheetTabName('Tháng 1.2027', realTabs), 'Tháng 1.2027');
+    assert.equal(matchActualSheetTabName('thang 01.2027', realTabs), 'Tháng 1.2027');
+    assert.equal(matchActualSheetTabName('Tháng 12.2026', realTabs), 'Tháng 12.2026');
+    assert.equal(matchActualSheetTabName('Tháng 02.2027', realTabs), null);
   });
 });

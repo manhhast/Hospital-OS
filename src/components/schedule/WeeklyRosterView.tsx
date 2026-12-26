@@ -213,6 +213,7 @@ export const WeeklyRosterView: React.FC<WeeklyRosterViewProps> = ({ onShowToast 
   const exportMenuRef = useRef<HTMLDivElement>(null);
   const gridContainerRef = useRef<HTMLDivElement>(null);
   const autoSaveTimerRef = useRef<number | null>(null);
+  const isSavingRef = useRef<boolean>(false);
   const skipNoteBlurRef = useRef<boolean>(false);
   const dragStartPointRef = useRef<{ x: number; y: number } | null>(null);
 
@@ -621,6 +622,7 @@ export const WeeklyRosterView: React.FC<WeeklyRosterViewProps> = ({ onShowToast 
 
   // Flush staged drafts (cell edits + note edits) via batch endpoint
   const flushSaveDrafts = useCallback(async () => {
+    if (isSavingRef.current) return;
     const cellEntries = Object.values(draftEdits) as PendingRosterCellChange[];
     const noteEntries = Object.values(draftNotes) as PendingRosterNoteChange[];
     if (cellEntries.length === 0 && noteEntries.length === 0) return;
@@ -666,6 +668,7 @@ export const WeeklyRosterView: React.FC<WeeklyRosterViewProps> = ({ onShowToast 
       ...(g.note !== undefined ? { note: g.note } : {}),
     }));
 
+    isSavingRef.current = true;
     setSaveState('saving');
     try {
       await weeklyRosterService.submitBatchRegistrations(payloads);
@@ -680,6 +683,8 @@ export const WeeklyRosterView: React.FC<WeeklyRosterViewProps> = ({ onShowToast 
         (err as Error)?.message || 'Không thể lưu các ô vừa chỉnh sửa.',
         'error'
       );
+    } finally {
+      isSavingRef.current = false;
     }
   }, [
     draftEdits,
@@ -693,7 +698,7 @@ export const WeeklyRosterView: React.FC<WeeklyRosterViewProps> = ({ onShowToast 
 
   // Auto-save inline edits after short debounce (like Bảng chấm công)
   useEffect(() => {
-    if (draftCount === 0) return;
+    if (draftCount === 0 || saveState === 'error' || saveState === 'saving') return;
     if (autoSaveTimerRef.current) {
       window.clearTimeout(autoSaveTimerRef.current);
     }
@@ -703,7 +708,7 @@ export const WeeklyRosterView: React.FC<WeeklyRosterViewProps> = ({ onShowToast 
     return () => {
       if (autoSaveTimerRef.current) window.clearTimeout(autoSaveTimerRef.current);
     };
-  }, [draftCount, flushSaveDrafts]);
+  }, [draftCount, saveState, flushSaveDrafts]);
 
   // Stage cell changes into draft state + undo stack
   const stageCellChanges = useCallback(

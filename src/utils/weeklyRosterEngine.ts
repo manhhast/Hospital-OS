@@ -32,6 +32,75 @@ export function formatWeeklyRosterSheetName(year: number, month: number): string
   return `Tháng ${String(month).padStart(2, '0')}.${year}`;
 }
 
+export function buildWeeklyRosterSheetNameCandidates(sheetName: string): string[] {
+  const trimmed = String(sheetName || '').trim();
+  if (!trimmed) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const push = (val: string) => {
+    const clean = val.trim();
+    if (clean && !seen.has(clean)) {
+      seen.add(clean);
+      out.push(clean);
+    }
+  };
+
+  push(trimmed);
+  // Match "Tháng 01.2027" <-> "Tháng 1.2027" (padded vs unpadded month)
+  const m = trimmed.match(/^(th[aá]ng)\s+0?(\d{1,2})\s*([./-])\s*(\d{4})$/i);
+  if (m) {
+    const prefix = m[1];
+    const monthNum = Number.parseInt(m[2], 10);
+    const sep = m[3];
+    const year = m[4];
+    if (monthNum >= 1 && monthNum <= 12) {
+      push(`${prefix} ${String(monthNum).padStart(2, '0')}${sep}${year}`);
+      push(`${prefix} ${monthNum}${sep}${year}`);
+    }
+  }
+  return out;
+}
+
+function normalizeSheetTabKey(name: string): string {
+  const basic = normalizeRosterNameKey(name);
+  const m = basic.match(/^thang\s+0?(\d{1,2})\s*[./-]\s*(\d{4})$/);
+  if (m) {
+    const monthNum = Number.parseInt(m[1], 10);
+    if (monthNum >= 1 && monthNum <= 12) {
+      return `thang:${String(monthNum).padStart(2, '0')}.${m[2]}`;
+    }
+  }
+  return basic;
+}
+
+export function matchActualSheetTabName(
+  requestedSheetName: string,
+  availableTabs: string[]
+): string | null {
+  const trimmedReq = String(requestedSheetName || '').trim();
+  if (!trimmedReq || !Array.isArray(availableTabs) || availableTabs.length === 0) {
+    return null;
+  }
+
+  // 1. Exact match
+  for (const tab of availableTabs) {
+    if (tab === trimmedReq) return tab;
+  }
+  // 2. Candidate matches (e.g. "Tháng 01.2027" <-> "Tháng 1.2027")
+  const candidates = buildWeeklyRosterSheetNameCandidates(trimmedReq);
+  for (const candidate of candidates) {
+    const found = availableTabs.find((t) => t.trim() === candidate);
+    if (found) return found;
+  }
+  // 3. Normalized Vietnamese + padded/unpadded month match
+  const reqKey = normalizeSheetTabKey(trimmedReq);
+  if (reqKey) {
+    const found = availableTabs.find((t) => normalizeSheetTabKey(t) === reqKey);
+    if (found) return found;
+  }
+  return null;
+}
+
 export const WEEKLY_ROSTER_SYMBOLS: readonly WeeklyRosterSymbolDefinition[] = [
   {
     code: 'X',
@@ -997,9 +1066,13 @@ function doPost(e) {
     }
 
     var ss = SpreadsheetApp.getActiveSpreadsheet();
-    var sheet = ss.getSheetByName(sheetName);
+    var sheet = findMatchingSheet(ss, sheetName);
     if (!sheet) {
-      return jsonOut({ success: false, error: "Không tìm thấy sheet: " + sheetName });
+      var names = ss.getSheets().map(function(s) { return s.getName(); }).join(", ");
+      return jsonOut({
+        success: false,
+        error: "Không tìm thấy sheet: " + sheetName + (names ? " (Hiện có: " + names + ")" : "")
+      });
     }
 
     // Dò hàng tiêu đề ngày 01..31 (hàng 8..10, hỗ trợ cả ô số, text '01'..'31' và kiểu Date)
@@ -1107,6 +1180,36 @@ function normalizeVi(str) {
     .toLowerCase()
     .replace(/\\s+/g, " ")
     .trim();
+}
+
+function normalizeSheetKey(name) {
+  var basic = normalizeVi(name);
+  var m = basic.match(/^thang\\s+0?(\\d{1,2})\\s*[./-]\\s*(\\d{4})$/);
+  if (m) {
+    var mm = parseInt(m[1], 10);
+    if (mm >= 1 && mm <= 12) {
+      return "thang:" + ("0" + mm).slice(-2) + "." + m[2];
+    }
+  }
+  return basic;
+}
+
+function findMatchingSheet(ss, requestedName) {
+  var exact = ss.getSheetByName(requestedName);
+  if (exact) return exact;
+  var reqKey = normalizeSheetKey(requestedName);
+  var sheets = ss.getSheets();
+  for (var i = 0; i < sheets.length; i++) {
+    if (sheets[i].getName().trim() === String(requestedName || "").trim()) {
+      return sheets[i];
+    }
+  }
+  for (var j = 0; j < sheets.length; j++) {
+    if (normalizeSheetKey(sheets[j].getName()) === reqKey) {
+      return sheets[j];
+    }
+  }
+  return null;
 }
 
 function jsonOut(obj) {
