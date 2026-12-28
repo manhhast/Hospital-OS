@@ -24,6 +24,7 @@ export const ATTENDANCE_MODULE_IDS: AttendanceModuleId[] = [
   'attendance-monthly',
   'attendance-leave-balances',
   'attendance-leave-requests',
+  'attendance-holidays',
   'attendance-reports',
   'attendance-symbols',
   'attendance-settings',

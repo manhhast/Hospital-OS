@@ -1175,7 +1175,7 @@ export default function App() {
           </div>
         )}
 
-        <main className="flex-1 md:overflow-y-auto p-3 sm:p-3.5 md:p-4 pb-[calc(5.25rem+env(safe-area-inset-bottom))] md:pb-4 custom-scrollbar print:overflow-visible print:p-0">
+        <main className="flex-1 md:overflow-y-auto px-3 pt-3 sm:px-3.5 sm:pt-3.5 md:px-4 md:pt-4 pb-[calc(5.5rem+env(safe-area-inset-bottom))] md:pb-4 custom-scrollbar print:overflow-visible print:p-0">
           {activeModule === 'dashboard' && (
             <PWAInstallBanner
               onOpenInstallDialog={() => setIsPWAInstallOpen(true)}

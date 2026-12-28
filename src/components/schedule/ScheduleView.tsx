@@ -55,6 +55,9 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
   const [draggedShift, setDraggedShift] = useState<ShiftDuty | null>(null);
   const [activeDropCellKey, setActiveDropCellKey] = useState<string | null>(null);
   const [isTrashOver, setIsTrashOver] = useState<boolean>(false);
+  const activeDropCellRef = React.useRef<string | null>(null);
+  const isTrashOverRef = React.useRef<boolean>(false);
+  const isAnyDragging = Boolean(draggedUser || draggedShift);
   const [dragToast, setDragToast] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
   const [isStaffPopupOpen, setIsStaffPopupOpen] = useState<boolean>(false);
   const [popupFilterRoom, setPopupFilterRoom] = useState<string>('Tất cả');
@@ -523,20 +526,36 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
   const handleDragEnd = () => {
     setDraggedUser(null);
     setDraggedShift(null);
+    activeDropCellRef.current = null;
     setActiveDropCellKey(null);
+    isTrashOverRef.current = false;
     setIsTrashOver(false);
+  };
+
+  const handleDragEnterCell = (e: React.DragEvent, cellKey: string) => {
+    e.preventDefault();
+    if (activeDropCellRef.current !== cellKey) {
+      activeDropCellRef.current = cellKey;
+      setActiveDropCellKey(cellKey);
+    }
   };
 
   const handleDragOverCell = (e: React.DragEvent, cellKey: string) => {
     e.preventDefault();
     e.dataTransfer.dropEffect = draggedShift ? 'move' : 'copy';
-    if (activeDropCellKey !== cellKey) {
+    if (activeDropCellRef.current !== cellKey) {
+      activeDropCellRef.current = cellKey;
       setActiveDropCellKey(cellKey);
     }
   };
 
   const handleDragLeaveCell = (e: React.DragEvent, cellKey: string) => {
-    if (activeDropCellKey === cellKey) {
+    const related = e.relatedTarget as Node | null;
+    if (related && e.currentTarget.contains(related)) {
+      return;
+    }
+    if (activeDropCellRef.current === cellKey) {
+      activeDropCellRef.current = null;
       setActiveDropCellKey(null);
     }
   };
@@ -1429,16 +1448,24 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
                                 return (
                                   <td
                                     key={dateStr}
+                                    onDragEnter={(e) => handleDragEnterCell(e, cellKey)}
                                     onDragOver={(e) => handleDragOverCell(e, cellKey)}
                                     onDragLeave={(e) => handleDragLeaveCell(e, cellKey)}
-                                    onDrop={(e) => handleDropUserOnTaskRowCell(e, dateStr, row)}
-                                    className={`p-2 border-r last:border-r-0 border-slate-200 dark:border-slate-800 align-top space-y-1.5 min-w-[145px] transition-all relative ${
-                                      isTargetOver ? 'bg-indigo-100/90 dark:bg-indigo-950/90 ring-2 ring-indigo-500 ring-inset border-indigo-400' : 'hover:bg-indigo-50/20 dark:hover:bg-indigo-950/10'
+                                    onDrop={(e) => {
+                                      activeDropCellRef.current = null;
+                                      handleDropUserOnTaskRowCell(e, dateStr, row);
+                                    }}
+                                    className={`p-2 border-r last:border-r-0 border-slate-200 dark:border-slate-800 align-top space-y-1.5 min-w-[145px] transition-colors duration-100 relative ${
+                                      isTargetOver
+                                        ? 'bg-indigo-100/85 dark:bg-indigo-950/80 ring-2 ring-indigo-500 ring-inset'
+                                        : isAnyDragging
+                                          ? 'bg-slate-50/40 dark:bg-slate-900/40'
+                                          : 'hover:bg-indigo-50/20 dark:hover:bg-indigo-950/10'
                                     }`}
                                   >
                                     {isTargetOver && (
-                                      <div className="p-1.5 bg-indigo-600 text-white text-[10px] font-extrabold rounded-lg text-center animate-bounce shadow-md">
-                                        ✨ Thả nhân sự vào đây
+                                      <div className="pointer-events-none absolute inset-x-1.5 bottom-1.5 z-10 py-1 px-2 bg-indigo-600/95 text-white text-[10px] font-bold rounded-lg text-center shadow-sm">
+                                        Thả nhân sự vào đây
                                       </div>
                                     )}
 
@@ -1450,9 +1477,9 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
                                           draggable
                                           onDragStart={(e) => handleDragStartShift(e, shift)}
                                           onDragEnd={handleDragEnd}
-                                          className={`p-2 rounded-xl border text-xs shadow-2xs space-y-1 relative group transition-all cursor-grab active:cursor-grabbing ${
-                                            isShiftDragged ? 'opacity-40 border-dashed border-indigo-500 scale-95' : getColorClasses(shift.color, shift.workType)
-                                          }`}
+                                          className={`p-2 rounded-xl border text-xs shadow-2xs space-y-1 relative group transition-colors duration-100 cursor-grab active:cursor-grabbing ${
+                                            isShiftDragged ? 'opacity-40 border-dashed border-indigo-500' : getColorClasses(shift.color, shift.workType)
+                                          } ${draggedUser ? 'pointer-events-none' : ''}`}
                                         >
                                           <div className="flex items-start justify-between gap-1">
                                             <span className="font-bold text-slate-900 dark:text-slate-100 leading-tight whitespace-normal break-words">
@@ -1505,7 +1532,9 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
                                         e.stopPropagation();
                                         handleOpenCreateModalForTaskRow(dateStr, row);
                                       }}
-                                      className="w-full py-1 border border-dashed border-slate-300 dark:border-slate-700 hover:border-indigo-500 rounded-lg text-[10px] text-slate-400 hover:text-indigo-600 transition-all flex items-center justify-center space-x-1"
+                                      className={`w-full py-1 border border-dashed border-slate-300 dark:border-slate-700 hover:border-indigo-500 rounded-lg text-[10px] text-slate-400 hover:text-indigo-600 transition-colors duration-100 flex items-center justify-center space-x-1 ${
+                                        isAnyDragging ? 'pointer-events-none' : ''
+                                      } ${isTargetOver ? 'opacity-0' : ''}`}
                                     >
                                       <Plus className="w-3 h-3" />
                                       <span>Phân công</span>
@@ -1574,16 +1603,24 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
                   return (
                     <div
                       key={dateStr}
+                      onDragEnter={(e) => handleDragEnterCell(e, cellKey)}
                       onDragOver={(e) => handleDragOverCell(e, cellKey)}
                       onDragLeave={(e) => handleDragLeaveCell(e, cellKey)}
-                      onDrop={(e) => handleDropUserOnDate(e, dateStr)}
-                      className={`p-2 space-y-2 transition-all relative ${
-                        isTargetOver ? 'bg-indigo-100/90 dark:bg-indigo-950/80 ring-2 ring-indigo-500 ring-inset' : isToday ? 'bg-indigo-50/30 dark:bg-indigo-950/20' : ''
+                      onDrop={(e) => {
+                        activeDropCellRef.current = null;
+                        handleDropUserOnDate(e, dateStr);
+                      }}
+                      className={`p-2 space-y-2 transition-colors duration-100 relative ${
+                        isTargetOver
+                          ? 'bg-indigo-100/85 dark:bg-indigo-950/80 ring-2 ring-indigo-500 ring-inset'
+                          : isToday
+                            ? 'bg-indigo-50/30 dark:bg-indigo-950/20'
+                            : ''
                       }`}
                     >
                       {isTargetOver && (
-                        <div className="p-1.5 bg-indigo-600 text-white text-[10px] font-extrabold rounded-lg text-center animate-bounce shadow-md">
-                          ✨ Thả nhân sự vào đây
+                        <div className="pointer-events-none absolute inset-x-2 bottom-2 z-10 py-1.5 px-2 bg-indigo-600/95 text-white text-[10px] font-bold rounded-lg text-center shadow-sm">
+                          Thả nhân sự vào đây
                         </div>
                       )}
 
@@ -1595,9 +1632,9 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
                             draggable
                             onDragStart={(e) => handleDragStartShift(e, shift)}
                             onDragEnd={handleDragEnd}
-                            className={`p-2.5 rounded-xl border text-xs shadow-2xs space-y-1.5 relative group transition-all cursor-grab active:cursor-grabbing ${
-                              isShiftDragged ? 'opacity-40 border-dashed border-indigo-500 scale-95' : getColorClasses(shift.color, shift.workType)
-                            }`}
+                            className={`p-2.5 rounded-xl border text-xs shadow-2xs space-y-1.5 relative group transition-colors duration-100 cursor-grab active:cursor-grabbing ${
+                              isShiftDragged ? 'opacity-40 border-dashed border-indigo-500' : getColorClasses(shift.color, shift.workType)
+                            } ${draggedUser ? 'pointer-events-none' : ''}`}
                           >
                             <div className="flex items-center justify-between">
                               <span className={`px-1.5 py-0.5 text-[10px] font-bold rounded ${getBadgeColor(shift.workType)}`}>
@@ -2429,12 +2466,23 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
             if (draggedShift) {
               e.preventDefault();
               e.dataTransfer.dropEffect = 'move';
-              if (!isTrashOver) setIsTrashOver(true);
+              if (!isTrashOverRef.current) {
+                isTrashOverRef.current = true;
+                setIsTrashOver(true);
+              }
             }
           }}
-          onDragLeave={() => setIsTrashOver(false)}
+          onDragLeave={(e) => {
+            const related = e.relatedTarget as Node | null;
+            if (related && e.currentTarget.contains(related)) return;
+            if (isTrashOverRef.current) {
+              isTrashOverRef.current = false;
+              setIsTrashOver(false);
+            }
+          }}
           onDrop={(e) => {
             if (draggedShift) {
+              isTrashOverRef.current = false;
               handleDropToDeleteShift(e);
             }
           }}
@@ -2513,8 +2561,8 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
                     onDragStart={(e) => handleDragStartUser(e, u)}
                     onDragEnd={handleDragEnd}
                     title={`Nhấn giữ & kéo ${u.name} vào ô công việc hoặc ngày lịch để phân công`}
-                    className={`px-3 py-2 bg-[#F4F7FB] dark:bg-slate-800/90 border rounded-lg text-xs font-semibold text-[#263445] dark:text-slate-200 cursor-grab active:cursor-grabbing hover:border-[#1976D2] hover:bg-[#EAF4FF] transition-all shrink-0 flex items-center space-x-2 select-none ${
-                      isBeingDragged ? 'ring-2 ring-[#1976D2] border-[#1976D2] scale-95 opacity-50 bg-[#EAF4FF] dark:bg-blue-950' : 'border-[#DFE7F0] dark:border-slate-700'
+                    className={`px-3 py-2 bg-[#F4F7FB] dark:bg-slate-800/90 border rounded-lg text-xs font-semibold text-[#263445] dark:text-slate-200 cursor-grab active:cursor-grabbing hover:border-[#1976D2] hover:bg-[#EAF4FF] transition-colors duration-100 shrink-0 flex items-center space-x-2 select-none ${
+                      isBeingDragged ? 'ring-2 ring-[#1976D2] border-[#1976D2] opacity-45 bg-[#EAF4FF] dark:bg-blue-950' : 'border-[#DFE7F0] dark:border-slate-700'
                     }`}
                   >
                     <GripVertical className="w-3.5 h-3.5 text-[#1976D2] shrink-0 opacity-60" />
@@ -2551,17 +2599,30 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
           onDragOver={(e) => {
             e.preventDefault();
             e.dataTransfer.dropEffect = 'move';
-            if (!isTrashOver) setIsTrashOver(true);
+            if (!isTrashOverRef.current) {
+              isTrashOverRef.current = true;
+              setIsTrashOver(true);
+            }
           }}
-          onDragLeave={() => setIsTrashOver(false)}
-          onDrop={handleDropToDeleteShift}
-          className={`fixed bottom-[calc(5rem+env(safe-area-inset-bottom))] md:bottom-6 left-1/2 -translate-x-1/2 z-50 w-[calc(100%-1.5rem)] sm:w-auto max-w-md px-5 py-3 rounded-2xl shadow-2xl border-2 transition-all flex items-center space-x-3 cursor-pointer print:hidden animate-in fade-in zoom-in-95 duration-200 ${
+          onDragLeave={(e) => {
+            const related = e.relatedTarget as Node | null;
+            if (related && e.currentTarget.contains(related)) return;
+            if (isTrashOverRef.current) {
+              isTrashOverRef.current = false;
+              setIsTrashOver(false);
+            }
+          }}
+          onDrop={(e) => {
+            isTrashOverRef.current = false;
+            handleDropToDeleteShift(e);
+          }}
+          className={`fixed bottom-[calc(5rem+env(safe-area-inset-bottom))] md:bottom-6 left-1/2 -translate-x-1/2 z-50 w-[calc(100%-1.5rem)] sm:w-auto max-w-md px-5 py-3 rounded-2xl shadow-2xl border-2 transition-colors duration-100 flex items-center space-x-3 cursor-pointer print:hidden ${
             isTrashOver
-              ? 'bg-rose-600 border-white text-white scale-110 shadow-rose-600/50 ring-4 ring-rose-400'
+              ? 'bg-rose-600 border-white text-white shadow-rose-600/50 ring-4 ring-rose-400'
               : 'bg-rose-950/90 border-rose-500 text-rose-100 backdrop-blur-md shadow-rose-950/50'
           }`}
         >
-          <Trash2 className={`w-5 h-5 ${isTrashOver ? 'animate-bounce text-white' : 'text-rose-400'}`} />
+          <Trash2 className={`w-5 h-5 pointer-events-none ${isTrashOver ? 'text-white' : 'text-rose-400'}`} />
           <div>
             <p className="text-xs font-extrabold uppercase tracking-wide">
               {isTrashOver ? 'THẢ RA ĐỂ XÓA PHÂN CÔNG NÀY!' : 'THÙNG RÁC: KÉO RA ĐÂY ĐỂ XÓA TÊN KHỎI BẢNG'}

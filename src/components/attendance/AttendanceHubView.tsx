@@ -6,6 +6,7 @@ import type {
   AttendanceLeaveRequest,
   AttendanceModuleId,
   AttendancePeriodMeta,
+  AttendancePublicHoliday,
   AttendanceRecordCell,
   AttendanceSettingsConfig,
   AttendanceSymbolRule,
@@ -32,6 +33,7 @@ import { AnnualLeaveBalanceTab } from './AnnualLeaveBalanceTab';
 import { AttendanceReportsTab } from './AttendanceReportsTab';
 import { AttendanceSymbolDictionaryTab } from './AttendanceSymbolDictionaryTab';
 import { AttendanceSettingsTab } from './AttendanceSettingsTab';
+import { HospitalHolidaysTab } from './HospitalHolidaysTab';
 import { StaffManagementView } from '../hr/StaffManagementView';
 
 import { ATTENDANCE_MODULE_IDS } from '../../utils/moduleIds';
@@ -383,6 +385,11 @@ export const AttendanceHubView: React.FC<AttendanceHubViewProps> = ({
     setSettings(saved);
   };
 
+  const handleSaveHolidays = async (holidays: AttendancePublicHoliday[]) => {
+    const saved = await attendanceService.saveHospitalHolidays(holidays);
+    setSettings(saved);
+  };
+
   const handleSaveStaffOrder = async (
     reorderedVisibleIds: string[],
     resetToDefault = false,
@@ -491,6 +498,19 @@ export const AttendanceHubView: React.FC<AttendanceHubViewProps> = ({
               settings={settings}
               permissions={effectiveAccess.permissions}
               onSaveBalances={handleSaveBalances}
+              onShowToast={onShowToast}
+            />
+          )}
+
+          {activeModule === 'attendance-holidays' && (
+            <HospitalHolidaysTab
+              year={year}
+              onChangeYear={(y) => setYear(y)}
+              settings={settings}
+              symbols={symbols}
+              permissions={effectiveAccess.permissions}
+              isSystemAdmin={effectiveAccess.isSystemAdmin}
+              onSaveHolidays={handleSaveHolidays}
               onShowToast={onShowToast}
             />
           )}

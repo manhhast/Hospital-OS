@@ -3477,6 +3477,196 @@ export function registerAttendanceRoutes(app: Express): void {
     }
   });
 
+  // 8c. HOSPITAL-WIDE HOLIDAYS / CLOSURES UPDATE (Holidays, power outages, maintenance, weather, other)
+  app.put("/api/attendance/holidays", requireAppAuth, async (req: Request, res: Response) => {
+    try {
+      const pool = getSharedPgPool();
+      const currentSettings = await loadAttendanceSettingsInternal(pool);
+      const actor = await resolveAttendanceActor(req, currentSettings);
+      if (
+        !actor.permissions.canEditAttendance &&
+        !actor.permissions.canConfigureAttendanceRules &&
+        !actor.access.isSystemAdmin
+      ) {
+        return res.status(403).json({
+          success: false,
+          error: "Bạn không có quyền cập nhật ngày nghỉ toàn viện.",
+        });
+      }
+
+      const rawList = (req.body || {}).holidays;
+      if (!Array.isArray(rawList) || rawList.length > 200) {
+        return res.status(400).json({
+          success: false,
+          error: "Danh sách ngày nghỉ toàn viện không hợp lệ (tối đa 200 mục).",
+        });
+      }
+
+      const ALLOWED_REASONS = new Set([
+        "public_holiday",
+        "power_outage",
+        "maintenance",
+        "weather",
+        "other",
+      ]);
+      const nowMs = Date.now();
+      const nowIso = new Date().toISOString();
+      const sanitized: AttendanceSettingsConfig["publicHolidays"] = [];
+      const seenIds = new Set<string>();
+
+      for (const item of rawList) {
+        if (!item || typeof item !== "object") {
+          return res.status(400).json({
+            success: false,
+            error: "Dữ liệu ngày nghỉ toàn viện không hợp lệ.",
+          });
+        }
+        const rec = item as Record<string, unknown>;
+        const isRecurring = Boolean(rec.isRecurring);
+        const rawDate = String(rec.date || "").trim();
+        const rawEndDate = String(rec.endDate || "").trim();
+        const name = String(rec.name || "")
+          .replace(/[\u0000-\u001F\u007F]/g, " ")
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, 140);
+        const note = String(rec.note || "")
+          .replace(/[\u0000-\u001F\u007F]/g, " ")
+          .trim()
+          .slice(0, 400);
+        const symbolCode = String(rec.symbolCode || "")
+          .replace(/[\u0000-\u001F\u007F]/g, "")
+          .trim()
+          .slice(0, 20);
+        const reasonCandidate = String(rec.reasonType || "public_holiday").trim();
+        const reasonType = ALLOWED_REASONS.has(reasonCandidate)
+          ? (reasonCandidate as NonNullable<AttendanceSettingsConfig["publicHolidays"][number]["reasonType"]>)
+          : "other";
+
+        if (!name) {
+          return res.status(400).json({
+            success: false,
+            error: "Vui lòng nhập tên / lý do cho tất cả ngày nghỉ toàn viện.",
+          });
+        }
+
+        const normalizedDate = isRecurring && /^\d{4}-\d{2}-\d{2}$/.test(rawDate)
+          ? rawDate.slice(5)
+          : rawDate;
+        const validDate = isRecurring
+          ? /^(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/.test(normalizedDate)
+          : /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/.test(normalizedDate);
+        if (!validDate) {
+          return res.status(400).json({
+            success: false,
+            error: `Ngày không hợp lệ ở mục "${name}".`,
+          });
+        }
+
+        let endDate: string | undefined;
+        if (!isRecurring && rawEndDate) {
+          if (!/^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/.test(rawEndDate)) {
+            return res.status(400).json({
+              success: false,
+              error: `Ngày kết thúc không hợp lệ ở mục "${name}".`,
+            });
+          }
+          if (rawEndDate < normalizedDate) {
+            return res.status(400).json({
+              success: false,
+              error: `Ngày kết thúc phải sau hoặc bằng ngày bắt đầu ở mục "${name}".`,
+            });
+          }
+          if (rawEndDate > normalizedDate) {
+            endDate = rawEndDate;
+          }
+        }
+
+        let id = String(rec.id || "")
+          .replace(/[^a-zA-Z0-9_-]/g, "")
+          .slice(0, 64);
+        if (!id || seenIds.has(id)) {
+          id = `HOL-${crypto.randomUUID().slice(0, 8)}`;
+        }
+        seenIds.add(id);
+
+        const prevItem = currentSettings.publicHolidays.find((h) => h.id === id);
+        sanitized.push({
+          id,
+          date: normalizedDate,
+          ...(endDate ? { endDate } : {}),
+          name,
+          reasonType,
+          ...(note ? { note } : {}),
+          ...(symbolCode ? { symbolCode } : {}),
+          isRecurring,
+          updatedByName: String(rec.updatedByName || prevItem?.updatedByName || actor.actorName).slice(0, 120),
+          updatedAtMs:
+            typeof rec.updatedAtMs === "number" && Number.isFinite(rec.updatedAtMs) && rec.updatedAtMs > 0
+              ? rec.updatedAtMs
+              : prevItem?.updatedAtMs || nowMs,
+        });
+      }
+
+      const nextSettings: AttendanceSettingsConfig = {
+        ...currentSettings,
+        publicHolidays: sanitized,
+        version: currentSettings.version + 1,
+        updatedById: actor.actorId,
+        updatedByName: actor.actorName,
+        updatedAtMs: nowMs,
+      };
+      const auditDetail = `Cập nhật danh sách ngày nghỉ toàn viện (${sanitized.length} mục)`;
+
+      if (!pool) {
+        await runSerializedFileTx((store) => {
+          store.settings = nextSettings;
+          store.auditLogs.unshift({
+            id: `AUD-${crypto.randomUUID().slice(0, 8)}`,
+            createdAt: nowIso,
+            createdAtMs: nowMs,
+            actorId: actor.actorId,
+            actorName: actor.actorName,
+            actionType: "SETTINGS_UPDATE",
+            detail: auditDetail,
+          });
+        });
+        return res.json({ success: true, data: nextSettings });
+      }
+
+      await ensureAttendancePgSchema(pool);
+      await pool.query(
+        `INSERT INTO his_attendance_settings (settings_key, payload, version, updated_by_id, updated_by_name, updated_at_ms)
+         VALUES ('default', $1::jsonb, $2, $3, $4, $5)
+         ON CONFLICT (settings_key) DO UPDATE SET
+           payload = EXCLUDED.payload,
+           version = EXCLUDED.version,
+           updated_by_id = EXCLUDED.updated_by_id,
+           updated_by_name = EXCLUDED.updated_by_name,
+           updated_at_ms = EXCLUDED.updated_at_ms`,
+        [JSON.stringify(nextSettings), nextSettings.version, actor.actorId, actor.actorName, nowMs]
+      );
+
+      await pool.query(
+        `INSERT INTO his_attendance_audit_logs (
+          id, created_at, created_at_ms, actor_id, actor_name, action_type, detail
+        ) VALUES ($1,$2,$3,$4,$5,'SETTINGS_UPDATE',$6)`,
+        [
+          `AUD-${crypto.randomUUID().slice(0, 8)}`,
+          nowIso,
+          nowMs,
+          actor.actorId,
+          actor.actorName,
+          auditDetail,
+        ]
+      );
+
+      return res.json({ success: true, data: nextSettings });
+    } catch (err) {
+      sendRouteError(res, err, "Không thể lưu danh sách ngày nghỉ toàn viện.");
+    }
+  });
+
   // 9. AUDIT LOGS & IMPORT HISTORY
   app.get("/api/attendance/audit-logs", requireAppAuth, async (req: Request, res: Response) => {
     try {

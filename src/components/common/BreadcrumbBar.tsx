@@ -50,6 +50,8 @@ const getBreadcrumbMeta = (mod: string, defaultConfigModule: string): Breadcrumb
       return { groupLabel: 'Chấm công & Phép năm', groupTarget: 'attendance-overview', moduleLabel: 'Quản lý phép năm' };
     case 'attendance-leave-requests':
       return { groupLabel: 'Chấm công & Phép năm', groupTarget: 'attendance-overview', moduleLabel: 'Lịch đăng ký nghỉ' };
+    case 'attendance-holidays':
+      return { groupLabel: 'Chấm công & Phép năm', groupTarget: 'attendance-overview', moduleLabel: 'Ngày nghỉ toàn viện' };
     case 'attendance-reports':
       return { groupLabel: 'Chấm công & Phép năm', groupTarget: 'attendance-overview', moduleLabel: 'Tổng hợp công – phép' };
     case 'attendance-symbols':

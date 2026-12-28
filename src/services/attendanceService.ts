@@ -4,6 +4,7 @@ import type {
   AttendanceImportHistoryItem,
   AttendanceLeaveRequest,
   AttendancePeriodMeta,
+  AttendancePublicHoliday,
   AttendanceRecordCell,
   AttendanceSettingsConfig,
   AttendanceSymbolRule,
@@ -254,6 +255,18 @@ export const attendanceService = {
         staffOrder,
         ...(excludedStaffIds !== undefined ? { excludedStaffIds } : {}),
       }),
+    });
+    return parseJsonOrThrow<AttendanceSettingsConfig>(res);
+  },
+
+  async saveHospitalHolidays(
+    holidays: AttendancePublicHoliday[]
+  ): Promise<AttendanceSettingsConfig> {
+    const res = await fetch('/api/attendance/holidays', {
+      method: 'PUT',
+      headers: buildAttendanceHeaders(),
+      credentials: 'include',
+      body: JSON.stringify({ holidays }),
     });
     return parseJsonOrThrow<AttendanceSettingsConfig>(res);
   },

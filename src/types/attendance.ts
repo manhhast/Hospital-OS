@@ -5,6 +5,7 @@ export type AttendanceModuleId =
   | 'attendance-monthly'
   | 'attendance-leave-balances'
   | 'attendance-leave-requests'
+  | 'attendance-holidays'
   | 'attendance-reports'
   | 'attendance-symbols'
   | 'attendance-settings';
@@ -185,11 +186,24 @@ export interface AttendanceLeaveRequest {
   updatedAtMs: number;
 }
 
+export type AttendanceHolidayReasonType =
+  | 'public_holiday'
+  | 'power_outage'
+  | 'maintenance'
+  | 'weather'
+  | 'other';
+
 export interface AttendancePublicHoliday {
   id: string;
   date: string; // YYYY-MM-DD or MM-DD when recurring
+  endDate?: string; // Optional YYYY-MM-DD inclusive end date for multi-day non-recurring closures
   name: string;
+  reasonType?: AttendanceHolidayReasonType;
+  note?: string;
+  symbolCode?: string; // Optional suggested attendance symbol code (e.g. 'LT', '0')
   isRecurring?: boolean;
+  updatedByName?: string;
+  updatedAtMs?: number;
 }
 
 export interface AttendanceSettingsConfig {

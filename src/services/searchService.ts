@@ -221,6 +221,13 @@ export class MedicalSearchEngine {
       module: 'attendance-leave-requests'
     },
     {
+      id: 'nav-attendance-holidays',
+      title: 'Ngày Nghỉ Toàn Viện',
+      description: 'Cập nhật các ngày nghỉ lễ, Tết, mất điện, bảo trì, thời tiết hoặc nguyên nhân khác áp dụng toàn viện',
+      keywords: ['ngay nghi toan vien', 'nghi le', 'tet', 'mat dien', 'cup dien', 'bao tri', 'thoi tiet', 'tam nghi'],
+      module: 'attendance-holidays'
+    },
+    {
       id: 'nav-attendance-reports',
       title: 'Tổng Hợp Công – Phép',
       description: '8 mẫu báo cáo chấm công, phép năm, nghỉ bù, không lương xuất Excel & PDF',

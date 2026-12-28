@@ -7,14 +7,18 @@ import {
   extractWeightsFromRule,
   formatAttendanceRoomAbbreviation,
   formatAttendanceSymbolTwoLine,
+  formatHolidayDateRangeLabel,
   getDaysInMonth,
+  getHolidayDayCount,
+  isHolidayMatchingYear,
+  matchPublicHoliday,
   normalizeAttendanceSymbolKey,
   parseExcelClipboardMatrix,
   resolveAttendanceSymbol,
   validateClipboardPaste,
 } from '../src/utils/attendanceEngine';
 import { DEFAULT_ATTENDANCE_SYMBOLS } from '../src/utils/attendanceSymbolsSeed';
-import type { AttendanceRecordCell } from '../src/types/attendance';
+import type { AttendancePublicHoliday, AttendanceRecordCell } from '../src/types/attendance';
 
 function buildCellsForRow(userId: string, year: number, month: number, dayCodes: string[]): AttendanceRecordCell[] {
   const rulesMap = buildSymbolLookupMap(DEFAULT_ATTENDANCE_SYMBOLS);
@@ -253,4 +257,30 @@ test('Non-retroactive ruleSnapshot keeps past months intact when live weights ch
     useRuleSnapshot: false,
   });
   assert.equal(recalcSum.workDays, 4);
+});
+
+test('matchPublicHoliday supports recurring dates, single-day closures, and multi-day ranges', () => {
+  const holidays: AttendancePublicHoliday[] = [
+    { id: 'H1', date: '01-01', name: 'Tết Dương lịch', reasonType: 'public_holiday', isRecurring: true },
+    {
+      id: 'H2',
+      date: '2026-12-28',
+      endDate: '2026-12-29',
+      name: 'Mất điện khu A',
+      reasonType: 'power_outage',
+      symbolCode: '0',
+      isRecurring: false,
+    },
+  ];
+  assert.equal(matchPublicHoliday(2027, 1, 1, holidays)?.name, 'Tết Dương lịch');
+  assert.equal(matchPublicHoliday(2026, 12, 27, holidays), null);
+  assert.equal(matchPublicHoliday(2026, 12, 28, holidays)?.name, 'Mất điện khu A');
+  assert.equal(matchPublicHoliday(2026, 12, 29, holidays)?.name, 'Mất điện khu A');
+  assert.equal(matchPublicHoliday(2026, 12, 30, holidays), null);
+  assert.equal(getHolidayDayCount(holidays[1]), 2);
+  assert.equal(formatHolidayDateRangeLabel(holidays[1]), '28/12/2026 → 29/12/2026');
+  assert.equal(formatHolidayDateRangeLabel(holidays[0]), '01/01 (hàng năm)');
+  assert.equal(isHolidayMatchingYear(holidays[1], 2026), true);
+  assert.equal(isHolidayMatchingYear(holidays[1], 2027), false);
+  assert.equal(isHolidayMatchingYear(holidays[0], 2027), true);
 });

@@ -35,6 +35,7 @@ import {
   X,
   Download,
   CalendarDays,
+  CalendarOff,
   CalendarPlus,
   Table2,
   BookOpen,
@@ -244,6 +245,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 { id: 'attendance-monthly', label: 'Bảng chấm công tháng', icon: Table2 },
                 { id: 'attendance-leave-balances', label: 'Quản lý phép năm', icon: CalendarDays },
                 { id: 'attendance-leave-requests', label: 'Lịch đăng ký nghỉ', icon: CalendarPlus },
+                { id: 'attendance-holidays', label: 'Ngày nghỉ toàn viện', icon: CalendarOff },
                 { id: 'attendance-reports', label: 'Tổng hợp công – phép', icon: BarChart3 },
                 { id: 'attendance-symbols', label: 'Danh mục ký hiệu chấm công', icon: BookOpen },
                 { id: 'attendance-settings', label: 'Cấu hình chấm công', icon: Settings }

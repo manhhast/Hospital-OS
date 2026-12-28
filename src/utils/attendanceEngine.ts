@@ -248,14 +248,56 @@ export function matchPublicHoliday(
   const iso = toIsoDateStr(year, month, day);
   const mmdd = `${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
   for (const h of holidays) {
+    if (!h || !h.date) continue;
     if (h.isRecurring) {
       const targetMmDd = h.date.length === 10 ? h.date.slice(5) : h.date;
       if (targetMmDd === mmdd) return h;
+    } else if (h.endDate && /^\d{4}-\d{2}-\d{2}$/.test(h.date) && /^\d{4}-\d{2}-\d{2}$/.test(h.endDate)) {
+      const start = h.date <= h.endDate ? h.date : h.endDate;
+      const end = h.date <= h.endDate ? h.endDate : h.date;
+      if (iso >= start && iso <= end) return h;
     } else if (h.date === iso) {
       return h;
     }
   }
   return null;
+}
+
+export function getHolidayDayCount(h: AttendancePublicHoliday): number {
+  if (h.isRecurring || !h.endDate) return 1;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(h.date) || !/^\d{4}-\d{2}-\d{2}$/.test(h.endDate)) return 1;
+  const start = new Date(`${h.date}T00:00:00Z`).getTime();
+  const end = new Date(`${h.endDate}T00:00:00Z`).getTime();
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return 1;
+  return Math.round((end - start) / 86400000) + 1;
+}
+
+export function formatHolidayDateRangeLabel(h: AttendancePublicHoliday): string {
+  const fmtIso = (iso: string): string => {
+    const m = iso.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (m) return `${m[3]}/${m[2]}/${m[1]}`;
+    const mmdd = iso.match(/^(\d{2})-(\d{2})$/);
+    if (mmdd) return `${mmdd[2]}/${mmdd[1]}`;
+    return iso;
+  };
+  if (h.isRecurring) {
+    const mmdd = h.date.length === 10 ? h.date.slice(5) : h.date;
+    return `${fmtIso(mmdd)} (hàng năm)`;
+  }
+  if (h.endDate && h.endDate > h.date) {
+    return `${fmtIso(h.date)} → ${fmtIso(h.endDate)}`;
+  }
+  return fmtIso(h.date);
+}
+
+export function isHolidayMatchingYear(h: AttendancePublicHoliday, year: number): boolean {
+  if (!h || !h.date) return false;
+  if (h.isRecurring) return true;
+  const startYear = Number.parseInt(h.date.slice(0, 4), 10);
+  const endYear = h.endDate ? Number.parseInt(h.endDate.slice(0, 4), 10) : startYear;
+  if (!Number.isFinite(startYear)) return true;
+  const effectiveEnd = Number.isFinite(endYear) ? endYear : startYear;
+  return year >= startYear && year <= effectiveEnd;
 }
 
 export function extractWeightsFromRule(rule: AttendanceSymbolWeights & { description?: string; category?: AttendanceSymbolRule['category'] }) {
