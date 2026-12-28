@@ -215,9 +215,9 @@ export class MedicalSearchEngine {
     },
     {
       id: 'nav-attendance-leave-requests',
-      title: 'Đăng Ký Nghỉ Phép',
-      description: 'Tạo và phê duyệt đơn nghỉ phép năm (cả ngày / nửa ngày), chống trùng lịch',
-      keywords: ['dang ky nghi phep', 'don nghi phep', 'xin nghi', 'duyet phep'],
+      title: 'Lịch Đăng Ký Nghỉ',
+      description: 'Lịch đăng ký nghỉ (Tháng/Tuần/Nhân sự), phê duyệt, chống trùng lịch và đồng bộ Google Sheet',
+      keywords: ['lich dang ky nghi', 'lich nghi', 'dang ky nghi phep', 'don nghi phep', 'xin nghi', 'duyet phep'],
       module: 'attendance-leave-requests'
     },
     {

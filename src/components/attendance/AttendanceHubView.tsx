@@ -29,10 +29,10 @@ import { DEFAULT_ATTENDANCE_SETTINGS, DEFAULT_ATTENDANCE_SYMBOLS } from '../../u
 import { AttendanceOverviewTab } from './AttendanceOverviewTab';
 import { AttendanceMonthlyGrid } from './AttendanceMonthlyGrid';
 import { AnnualLeaveBalanceTab } from './AnnualLeaveBalanceTab';
-import { AnnualLeaveRequestTab } from './AnnualLeaveRequestTab';
 import { AttendanceReportsTab } from './AttendanceReportsTab';
 import { AttendanceSymbolDictionaryTab } from './AttendanceSymbolDictionaryTab';
 import { AttendanceSettingsTab } from './AttendanceSettingsTab';
+import { StaffManagementView } from '../hr/StaffManagementView';
 
 import { ATTENDANCE_MODULE_IDS } from '../../utils/moduleIds';
 export { ATTENDANCE_MODULE_IDS };
@@ -40,7 +40,12 @@ export { ATTENDANCE_MODULE_IDS };
 interface AttendanceHubViewProps {
   activeModule: AttendanceModuleId;
   onSelectModule: (moduleId: string) => void;
-  onShowToast: (title: string, message: string, type?: 'success' | 'error' | 'warning' | 'info') => void;
+  onShowToast: (
+    title: string,
+    message: string,
+    type?: 'success' | 'error' | 'warning' | 'info',
+    options?: { actionLabel?: string; actionUrl?: string; durationMs?: number }
+  ) => void;
 }
 
 export const AttendanceHubView: React.FC<AttendanceHubViewProps> = ({
@@ -423,7 +428,13 @@ export const AttendanceHubView: React.FC<AttendanceHubViewProps> = ({
         </div>
       )}
 
-      {loading && monthCells.length === 0 && yearRecords.length === 0 ? (
+      {activeModule === 'attendance-leave-requests' ? (
+        <StaffManagementView
+          viewModeSection="leave-only"
+          onShowToast={onShowToast}
+          onLeaveDataChanged={() => void loadBootstrap(year, month)}
+        />
+      ) : loading && monthCells.length === 0 && yearRecords.length === 0 ? (
         <div className="bg-white dark:bg-[#162033] border border-[#DFE7F0] dark:border-slate-700/80 rounded-xl p-12 flex items-center justify-center gap-3 text-sm text-[#718096]">
           <Loader2 className="w-5 h-5 animate-spin text-[#1976D2]" />
           <span>Đang tải dữ liệu Chấm công &amp; Phép năm T{month}/{year}...</span>
@@ -480,27 +491,6 @@ export const AttendanceHubView: React.FC<AttendanceHubViewProps> = ({
               settings={settings}
               permissions={effectiveAccess.permissions}
               onSaveBalances={handleSaveBalances}
-              onShowToast={onShowToast}
-            />
-          )}
-
-          {activeModule === 'attendance-leave-requests' && (
-            <AnnualLeaveRequestTab
-              year={year}
-              onChangeYear={(y) => setYear(y)}
-              currentUser={currentUser}
-              staffList={scopedStaffList}
-              allActiveStaff={activeStaffDirectory}
-              yearRecords={yearRecords}
-              balances={balances}
-              leaveRequests={leaveRequests}
-              symbols={symbols}
-              settings={settings}
-              permissions={effectiveAccess.permissions}
-              isDepartmentWide={effectiveAccess.isDepartmentWide}
-              onSaveLeaveRequest={handleSaveLeaveRequest}
-              onTransitionStatus={handleTransitionLeaveStatus}
-              onDeleteLeaveRequest={handleDeleteLeaveRequest}
               onShowToast={onShowToast}
             />
           )}

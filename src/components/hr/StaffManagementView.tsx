@@ -176,6 +176,8 @@ const createEmojiSvgDataUri = (emoji: string, bg: string): string => {
 };
 
 interface StaffManagementViewProps {
+  viewModeSection?: 'hr' | 'leave-only';
+  onLeaveDataChanged?: () => void;
   onShowToast?: (
     title: string,
     message: string,
@@ -184,14 +186,20 @@ interface StaffManagementViewProps {
   ) => void;
 }
 
-export const StaffManagementView: React.FC<StaffManagementViewProps> = ({ onShowToast }) => {
+export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
+  viewModeSection = 'hr',
+  onLeaveDataChanged,
+  onShowToast,
+}) => {
+  const isLeaveOnly = viewModeSection === 'leave-only';
   const [profiles, setProfiles] = useState<StaffProfile[]>([]);
   const [leaveRequests, setLeaveRequests] = useState<LeaveRequest[]>([]);
   const [attendanceLeaveRequests, setAttendanceLeaveRequests] = useState<AttendanceLeaveRequest[]>([]);
   const [trainingCourses, setTrainingCourses] = useState<TrainingCourse[]>([]);
   
-  // Tab 1 (Lịch nghỉ phép) is now moved to the far left!
-  const [activeTab, setActiveTab] = useState<'leave' | 'profiles' | 'certificates' | 'training'>('leave');
+  const [activeTab, setActiveTab] = useState<'leave' | 'profiles' | 'certificates' | 'training'>(
+    isLeaveOnly ? 'leave' : 'profiles'
+  );
   
   // Filtering & View mode
   const [searchTerm, setSearchTerm] = useState('');
@@ -983,11 +991,13 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({ onShow
           nextHrLeaves: nextHrList,
           prefixMessage: approvedBaseMsg || 'Đã phê duyệt đơn nghỉ',
         });
+        onLeaveDataChanged?.();
         return;
       }
     }
 
     if (approvedBaseMsg) {
+      onLeaveDataChanged?.();
       showLeavePopupToast(
         status === 'Đã phê duyệt' ? 'Đã phê duyệt đơn nghỉ' : 'Đã từ chối đơn nghỉ',
         shouldSyncGoogle
@@ -1038,10 +1048,12 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({ onShow
           nextHrLeaves: nextHrList,
           prefixMessage: 'Đã xóa đơn nghỉ',
         });
+        onLeaveDataChanged?.();
         return;
       }
     }
 
+    onLeaveDataChanged?.();
     showLeavePopupToast(
       'Đã xóa đơn nghỉ',
       'Đã xóa đơn đăng ký nghỉ khỏi lịch và hệ thống chấm công.',
@@ -1214,10 +1226,12 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({ onShow
               nextHrLeaves: leaveRequests,
               prefixMessage: `Đã cập nhật đơn nghỉ (${totalDays} ngày${durationLabel}) cho ${saved.userName}`,
             });
+            onLeaveDataChanged?.();
             return;
           }
         }
 
+        onLeaveDataChanged?.();
         showLeavePopupToast(
           wasEditing ? 'Đã cập nhật đơn nghỉ' : 'Đã đăng ký lịch nghỉ',
           wasEditing
@@ -2539,7 +2553,8 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({ onShow
 
   return (
     <div className="space-y-4 w-full pb-8">
-      {/* HIS Module Header */}
+      {/* HIS Module Header (hidden when embedded as Lịch đăng ký nghỉ inside Chấm công & Phép năm) */}
+      {!isLeaveOnly && (
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 bg-white dark:bg-slate-900 p-4 rounded-xl border border-[#DFE7F0] dark:border-slate-800 shadow-xs">
         <div>
           <div className="flex items-center gap-1.5 text-[#1976D2] dark:text-blue-400 text-[11px] font-bold uppercase tracking-wider mb-0.5">
@@ -2590,15 +2605,9 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({ onShow
               </button>
             </>
           )}
-          <button
-            onClick={() => openCreateLeaveModal()}
-            className="inline-flex items-center gap-1.5 px-3 py-2 bg-white hover:bg-[#EAF4FF] dark:bg-slate-800 dark:hover:bg-slate-700 text-[#155A9C] dark:text-blue-300 border border-[#DFE7F0] dark:border-slate-700 rounded-lg font-semibold text-xs transition-colors cursor-pointer"
-          >
-            <Calendar className="w-3.5 h-3.5 text-[#1976D2]" />
-            <span>Đăng Ký Nghỉ</span>
-          </button>
         </div>
       </div>
+      )}
 
       {/* Inline Feedback Banner */}
       {staffBannerMsg && (
@@ -2631,32 +2640,11 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({ onShow
       {/* Main Container */}
       <div className="bg-white dark:bg-slate-900 rounded-xl border border-[#DFE7F0] dark:border-slate-800 shadow-xs overflow-x-clip">
         <div className="rounded-t-xl bg-white dark:bg-slate-900">
-          {/* Dòng 1: Thanh Menu / Tabs Chuyên Mục */}
+          {/* Dòng 1: Thanh Menu / Tabs Chuyên Mục (chỉ hiển thị trong Nhân sự & Đào tạo) */}
+          {!isLeaveOnly && (
           <div className="px-3.5 py-2.5 border-b border-[#DFE7F0] dark:border-slate-800 bg-[#F4F7FB] dark:bg-slate-800/95 rounded-t-xl">
             <div className="flex items-center gap-1.5 overflow-x-auto custom-scrollbar">
-            {/* 1. Lịch Đăng Ký Nghỉ (Far Left) */}
-            <button
-              onClick={() => setActiveTab('leave')}
-              className={`px-3.5 py-2 rounded-lg text-xs font-bold whitespace-nowrap transition-colors flex items-center gap-2 cursor-pointer ${
-                activeTab === 'leave' 
-                  ? 'bg-[#1976D2] text-white shadow-xs' 
-                  : 'bg-white dark:bg-slate-800 text-[#263445] dark:text-slate-300 hover:bg-[#EAF4FF] hover:text-[#155A9C] dark:hover:bg-slate-700 border border-[#DFE7F0] dark:border-slate-700/80'
-              }`}
-            >
-              <Calendar className="w-4 h-4" />
-              <span>Lịch Đăng Ký Nghỉ</span>
-              {activeLeaveRequests.filter(l => l.status === 'Chờ duyệt').length > 0 && (
-                <span className={`px-1.5 py-0.5 rounded text-[11px] font-bold tabular-nums ${
-                  activeTab === 'leave'
-                    ? 'bg-[#155A9C] text-amber-200'
-                    : 'bg-amber-100 dark:bg-amber-950/70 text-amber-700 dark:text-amber-300'
-                }`}>
-                  {activeLeaveRequests.filter(l => l.status === 'Chờ duyệt').length}
-                </span>
-              )}
-            </button>
-
-            {/* 2. Hồ Sơ Nhân Viên */}
+            {/* 1. Hồ Sơ Nhân Viên */}
             <button
               onClick={() => setActiveTab('profiles')}
               className={`px-3.5 py-2 rounded-lg text-xs font-bold whitespace-nowrap transition-colors flex items-center gap-2 cursor-pointer ${
@@ -2674,7 +2662,7 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({ onShow
               </span>
             </button>
 
-            {/* 3. Quản Lý Chứng Chỉ CCHN/ATBX */}
+            {/* 2. Quản Lý Chứng Chỉ CCHN/ATBX */}
             <button
               onClick={() => setActiveTab('certificates')}
               className={`px-3.5 py-2 rounded-lg text-xs font-bold whitespace-nowrap transition-colors flex items-center gap-2 cursor-pointer ${
@@ -2687,7 +2675,7 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({ onShow
               <span>Quản Lý Chứng Chỉ CCHN/ATBX</span>
             </button>
 
-            {/* 4. Lịch Đào Tạo CME & ISO */}
+            {/* 3. Lịch Đào Tạo CME & ISO */}
             <button
               onClick={() => setActiveTab('training')}
               className={`px-3.5 py-2 rounded-lg text-xs font-bold whitespace-nowrap transition-colors flex items-center gap-2 cursor-pointer ${
@@ -2701,9 +2689,10 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({ onShow
             </button>
           </div>
         </div>
+          )}
 
         {/* Dòng 2: Thanh Tìm Kiếm và Bộ Lọc */}
-        <div className="p-3 md:px-4 border-b border-[#DFE7F0] dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-col md:flex-row md:items-center justify-between gap-2.5">
+        <div className={`p-3 md:px-4 border-b border-[#DFE7F0] dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-col md:flex-row md:items-center justify-between gap-2.5 ${isLeaveOnly ? 'rounded-t-xl' : ''}`}>
           {/* Ô Tìm Kiếm */}
           <div className="relative flex-1 max-w-lg">
             <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-[#718096] dark:text-slate-500" />

@@ -354,7 +354,7 @@ export const AttendanceOverviewTab: React.FC<AttendanceOverviewTabProps> = ({
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#DFE7F0] dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-xs font-semibold text-[#263445] dark:text-slate-200 transition-colors cursor-pointer"
             >
               <ClipboardList className="w-3.5 h-3.5 text-[#1976D2]" />
-              <span>Đơn nghỉ phép ({kpis.pendingLeaveRequestsCount})</span>
+              <span>Lịch đăng ký nghỉ ({kpis.pendingLeaveRequestsCount})</span>
             </button>
           </div>
         </div>
