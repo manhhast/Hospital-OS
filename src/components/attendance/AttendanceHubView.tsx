@@ -440,6 +440,7 @@ export const AttendanceHubView: React.FC<AttendanceHubViewProps> = ({
           viewModeSection="leave-only"
           onShowToast={onShowToast}
           onLeaveDataChanged={() => void loadBootstrap(year, month)}
+          hospitalHolidays={settings.publicHolidays}
         />
       ) : loading && monthCells.length === 0 && yearRecords.length === 0 ? (
         <div className="bg-white dark:bg-[#162033] border border-[#DFE7F0] dark:border-slate-700/80 rounded-xl p-12 flex items-center justify-center gap-3 text-sm text-[#718096]">

@@ -25,9 +25,17 @@ import {
   Loader2,
   Link2,
   Code2,
-  Pencil
+  Pencil,
+  Sparkles,
+  ZapOff,
+  Wrench,
+  CloudRain,
+  Info,
+  CalendarOff
 } from 'lucide-react';
 import { LeaveRequest, StaffProfile } from '../../types/hospital';
+import type { AttendanceHolidayReasonType, AttendancePublicHoliday } from '../../types/attendance';
+import { formatHolidayDateRangeLabel, matchPublicHoliday } from '../../utils/attendanceEngine';
 import { removeVietnameseTones } from '../../services/searchService';
 import { filterActiveStaffDisplayName, filterActiveStaffProfiles, getInactiveStaffMatchers } from '../../utils/staffStatus';
 import { formatUniqueUnitLabel } from '../../utils/roomDisplay';
@@ -46,6 +54,7 @@ import { MobileLeaveCalendarView } from './MobileLeaveCalendarView';
 interface LeaveCalendarTabProps {
   leaveRequests: LeaveRequest[];
   profiles: StaffProfile[];
+  hospitalHolidays?: AttendancePublicHoliday[];
   searchTerm: string;
   isAdmin: boolean;
   canApproveLeave: boolean;
@@ -95,7 +104,7 @@ interface WeekSpanSegment {
   continuesRight: boolean;
 }
 
-const WEEKDAY_LABELS = ['Thứ 2', 'Thứ 3', 'Thứ 4', 'Thứ 5', 'Thứ 6', 'Thứ 7', 'Chủ Nhật'];
+const WEEKDAY_LABELS = ['Thứ Hai', 'Thứ Ba', 'Thứ Tư', 'Thứ Năm', 'Thứ Sáu', 'Thứ Bảy', 'Chủ Nhật'];
 const WEEKDAY_SHORT = ['T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'CN'];
 const LEAVE_TYPE_OPTIONS: LeaveRequest['leaveType'][] = [
   'Phép năm',
@@ -104,6 +113,114 @@ const LEAVE_TYPE_OPTIONS: LeaveRequest['leaveType'][] = [
   'Học tập',
   'Nghỉ không lương'
 ];
+
+export interface HolidayVisualMeta {
+  label: string;
+  shortLabel: string;
+  icon: React.ComponentType<{ className?: string }>;
+  cellBg: string;
+  cellBgMuted: string;
+  headerBg: string;
+  headerTopBorder: string;
+  headerBottomBorder: string;
+  dayText: string;
+  pillBg: string;
+  bannerBg: string;
+  dotBg: string;
+  rosterHeaderBg: string;
+  rosterCellBg: string;
+}
+
+const getHolidayVisualMeta = (reasonType?: AttendanceHolidayReasonType): HolidayVisualMeta => {
+  switch (reasonType) {
+    case 'power_outage':
+      return {
+        label: 'Mất điện / sự cố điện nước',
+        shortLabel: 'Mất điện',
+        icon: ZapOff,
+        cellBg: 'bg-amber-50/90 dark:bg-amber-950/35 hover:bg-amber-100/80 dark:hover:bg-amber-900/45',
+        cellBgMuted: 'bg-amber-50/75 dark:bg-amber-950/30 hover:bg-amber-100/70 dark:hover:bg-amber-900/40',
+        headerBg: 'bg-amber-100/95 dark:bg-amber-900/60',
+        headerTopBorder: 'border-t-amber-500',
+        headerBottomBorder: 'border-b-amber-300/90 dark:border-b-amber-700/80',
+        dayText: 'text-amber-900 dark:text-amber-200',
+        pillBg: 'bg-amber-100 dark:bg-amber-900/70 border border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-100',
+        bannerBg: 'bg-amber-50 dark:bg-amber-950/50 border border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-100',
+        dotBg: 'bg-amber-500',
+        rosterHeaderBg: 'bg-amber-100 dark:bg-amber-900/65 text-amber-900 dark:text-amber-100',
+        rosterCellBg: 'bg-amber-50/90 dark:bg-amber-950/30',
+      };
+    case 'maintenance':
+      return {
+        label: 'Bảo trì / kiểm định / khử khuẩn',
+        shortLabel: 'Bảo trì',
+        icon: Wrench,
+        cellBg: 'bg-orange-50/90 dark:bg-orange-950/35 hover:bg-orange-100/80 dark:hover:bg-orange-900/45',
+        cellBgMuted: 'bg-orange-50/75 dark:bg-orange-950/30 hover:bg-orange-100/70 dark:hover:bg-orange-900/40',
+        headerBg: 'bg-orange-100/95 dark:bg-orange-900/60',
+        headerTopBorder: 'border-t-orange-500',
+        headerBottomBorder: 'border-b-orange-300/90 dark:border-b-orange-700/80',
+        dayText: 'text-orange-900 dark:text-orange-200',
+        pillBg: 'bg-orange-100 dark:bg-orange-900/70 border border-orange-300 dark:border-orange-700 text-orange-900 dark:text-orange-100',
+        bannerBg: 'bg-orange-50 dark:bg-orange-950/50 border border-orange-300 dark:border-orange-700 text-orange-900 dark:text-orange-100',
+        dotBg: 'bg-orange-500',
+        rosterHeaderBg: 'bg-orange-100 dark:bg-orange-900/65 text-orange-900 dark:text-orange-100',
+        rosterCellBg: 'bg-orange-50/90 dark:bg-orange-950/30',
+      };
+    case 'weather':
+      return {
+        label: 'Thời tiết / thiên tai',
+        shortLabel: 'Thời tiết',
+        icon: CloudRain,
+        cellBg: 'bg-violet-50/90 dark:bg-violet-950/35 hover:bg-violet-100/80 dark:hover:bg-violet-900/45',
+        cellBgMuted: 'bg-violet-50/75 dark:bg-violet-950/30 hover:bg-violet-100/70 dark:hover:bg-violet-900/40',
+        headerBg: 'bg-violet-100/95 dark:bg-violet-900/60',
+        headerTopBorder: 'border-t-violet-500',
+        headerBottomBorder: 'border-b-violet-300/90 dark:border-b-violet-700/80',
+        dayText: 'text-violet-900 dark:text-violet-200',
+        pillBg: 'bg-violet-100 dark:bg-violet-900/70 border border-violet-300 dark:border-violet-700 text-violet-900 dark:text-violet-100',
+        bannerBg: 'bg-violet-50 dark:bg-violet-950/50 border border-violet-300 dark:border-violet-700 text-violet-900 dark:text-violet-100',
+        dotBg: 'bg-violet-500',
+        rosterHeaderBg: 'bg-violet-100 dark:bg-violet-900/65 text-violet-900 dark:text-violet-100',
+        rosterCellBg: 'bg-violet-50/90 dark:bg-violet-950/30',
+      };
+    case 'other':
+      return {
+        label: 'Nguyên nhân khác',
+        shortLabel: 'Nghỉ toàn viện',
+        icon: Info,
+        cellBg: 'bg-rose-50/80 dark:bg-rose-950/30 hover:bg-rose-100/75 dark:hover:bg-rose-900/40',
+        cellBgMuted: 'bg-rose-50/65 dark:bg-rose-950/25 hover:bg-rose-100/65 dark:hover:bg-rose-900/35',
+        headerBg: 'bg-rose-100/85 dark:bg-rose-900/55',
+        headerTopBorder: 'border-t-rose-400',
+        headerBottomBorder: 'border-b-rose-300/85 dark:border-b-rose-700/80',
+        dayText: 'text-rose-800 dark:text-rose-200',
+        pillBg: 'bg-rose-100/90 dark:bg-rose-900/65 border border-rose-300/90 dark:border-rose-700 text-rose-800 dark:text-rose-100',
+        bannerBg: 'bg-rose-50 dark:bg-rose-950/45 border border-rose-300/90 dark:border-rose-700 text-rose-900 dark:text-rose-100',
+        dotBg: 'bg-rose-400',
+        rosterHeaderBg: 'bg-rose-100/90 dark:bg-rose-900/60 text-rose-800 dark:text-rose-100',
+        rosterCellBg: 'bg-rose-50/80 dark:bg-rose-950/25',
+      };
+    case 'public_holiday':
+    default:
+      return {
+        label: 'Nghỉ lễ, Tết',
+        shortLabel: 'Lễ / Tết',
+        icon: Sparkles,
+        cellBg: 'bg-rose-50/90 dark:bg-rose-950/35 hover:bg-rose-100/80 dark:hover:bg-rose-900/45',
+        cellBgMuted: 'bg-rose-50/75 dark:bg-rose-950/30 hover:bg-rose-100/70 dark:hover:bg-rose-900/40',
+        headerBg: 'bg-rose-100/95 dark:bg-rose-900/60',
+        headerTopBorder: 'border-t-rose-500',
+        headerBottomBorder: 'border-b-rose-300/90 dark:border-b-rose-700/80',
+        dayText: 'text-rose-800 dark:text-rose-200',
+        pillBg: 'bg-rose-100 dark:bg-rose-900/70 border border-rose-300 dark:border-rose-700 text-rose-800 dark:text-rose-100',
+        bannerBg: 'bg-rose-50 dark:bg-rose-950/50 border border-rose-300 dark:border-rose-700 text-rose-900 dark:text-rose-100',
+        dotBg: 'bg-rose-500',
+        rosterHeaderBg: 'bg-rose-100 dark:bg-rose-900/65 text-rose-800 dark:text-rose-100',
+        rosterCellBg: 'bg-rose-50/90 dark:bg-rose-950/30',
+      };
+  }
+};
 
 const MAX_MONTH_LANES = 3;
 
@@ -170,6 +287,14 @@ const getMondayOfWeek = (anchor: Date): Date => {
   const diff = day === 0 ? -6 : 1 - day;
   d.setDate(d.getDate() + diff);
   return d;
+};
+
+const getISOWeekNumber = (date: Date): number => {
+  const d = new Date(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()));
+  const dayNum = d.getUTCDay() || 7;
+  d.setUTCDate(d.getUTCDate() + 4 - dayNum);
+  const yearStart = new Date(Date.UTC(d.getUTCFullYear(), 0, 1));
+  return Math.ceil((((d.getTime() - yearStart.getTime()) / 86400000) + 1) / 7);
 };
 
 const addDays = (date: Date, days: number): Date => {
@@ -384,6 +509,7 @@ const getLeaveVisualStyle = (leave: LeaveRequest) => {
 export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
   leaveRequests,
   profiles,
+  hospitalHolidays = [],
   searchTerm,
   isAdmin,
   canApproveLeave,
@@ -406,6 +532,24 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
   onSyncGoogleSheetNow
 }) => {
   const todayIso = useMemo(() => toISODateLocal(new Date()), []);
+
+  const getHolidayForIso = useMemo(() => {
+    const cache = new Map<string, AttendancePublicHoliday | null>();
+    return (iso: string): AttendancePublicHoliday | null => {
+      if (!hospitalHolidays || hospitalHolidays.length === 0) return null;
+      if (cache.has(iso)) return cache.get(iso) ?? null;
+      const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso);
+      if (!m) return null;
+      const found = matchPublicHoliday(
+        Number(m[1]),
+        Number(m[2]),
+        Number(m[3]),
+        hospitalHolidays
+      );
+      cache.set(iso, found);
+      return found;
+    };
+  }, [hospitalHolidays]);
 
   const [calendarView, setCalendarView] = useState<CalendarViewMode>('month');
   const [anchorDate, setAnchorDate] = useState<Date>(() => {
@@ -963,6 +1107,8 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
         getWeekdayLabelVN={getWeekdayLabelVN}
         getInitials={getInitials}
         getLeaveVisualStyle={getLeaveVisualStyle}
+        getHolidayForIso={getHolidayForIso}
+        getHolidayVisualMeta={getHolidayVisualMeta}
       />
 
       {/* Desktop & Tablet Calendar Workspace (>= md) — 100% preserved */}
@@ -1322,96 +1468,257 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
       </div>
 
       {/* 2. Master-Detail Workspace: Primary Calendar Canvas (Left) + Day & Approval Inspector (Right) */}
-      <div className="grid grid-cols-1 xl:grid-cols-[1fr_330px] gap-4 items-start">
+      <div
+        className={
+          calendarView === 'week'
+            ? 'grid grid-cols-1 gap-4 items-start'
+            : 'grid grid-cols-1 xl:grid-cols-[1fr_330px] gap-4 items-start'
+        }
+      >
         {/* LEFT: CALENDAR VIEWPORT */}
         <div className="min-w-0 space-y-3">
-          {/* VIEW 1: MONTH VIEW WITH CONTINUOUS MULTI-DAY SPANNING BARS */}
+          {/* VIEW 1: MONTH VIEW WITH DISTINCT SEPARATED WEEK CARDS */}
           {calendarView === 'month' && (
-            <div className="border border-[#CBD5E1] dark:border-slate-700 rounded-xl overflow-hidden bg-white dark:bg-[#162033]">
-              {/* Weekday Header */}
-              <div className="grid grid-cols-7 border-b border-[#CBD5E1] dark:border-slate-700 bg-[#EAF2FA] dark:bg-slate-800">
-                {WEEKDAY_LABELS.map((dayName, idx) => (
-                  <div
-                    key={dayName}
-                    className={`py-2 px-2 text-center text-xs font-bold border-r last:border-r-0 border-[#DFE7F0] dark:border-slate-700 ${
-                      idx >= 5
-                        ? 'text-[#475569] dark:text-slate-300'
-                        : 'text-[#155A9C] dark:text-sky-200'
-                    }`}
-                  >
-                    <span className="hidden sm:inline">{dayName}</span>
-                    <span className="sm:hidden">{WEEKDAY_SHORT[idx]}</span>
-                  </div>
-                ))}
+            <div className="p-2 space-y-2.5 rounded-xl border border-[#C8D8E8] dark:border-slate-700 bg-[#EBF2F9] dark:bg-slate-900/70">
+              {/* Weekday Header Row (pixel-aligned with each week card below) */}
+              <div className="grid grid-cols-7 rounded-lg border border-[#B8CCE0] dark:border-slate-600 bg-[#EAF3FC] dark:bg-slate-800 overflow-hidden shadow-[0_1px_2px_rgba(21,90,156,0.05)]">
+                {WEEKDAY_LABELS.map((dayName, idx) => {
+                  const isSaturday = idx === 5;
+                  const isSunday = idx === 6;
+                  return (
+                    <div
+                      key={dayName}
+                      className={`h-10 px-1.5 flex items-center justify-center text-center text-xs font-bold tracking-tight border-r last:border-r-0 border-[#D5E1ED] dark:border-slate-700 ${
+                        isSunday
+                          ? 'bg-[#D4E5F7] dark:bg-sky-900/55 text-[#0F4680] dark:text-sky-100 border-t-[3px] border-t-[#1976D2]'
+                          : isSaturday
+                          ? 'bg-[#DFECFA] dark:bg-slate-700/75 text-[#155A9C] dark:text-sky-200 border-t-[3px] border-t-[#64B5F6]'
+                          : 'bg-[#EAF3FC] dark:bg-slate-800 text-[#155A9C] dark:text-sky-200 border-t-[3px] border-t-transparent'
+                      }`}
+                    >
+                      <span className="hidden sm:inline">{dayName}</span>
+                      <span className="sm:hidden">{WEEKDAY_SHORT[idx]}</span>
+                    </div>
+                  );
+                })}
               </div>
 
-              {/* Week-by-week Rows */}
+              {/* Week-by-week Separated Cards */}
               <div
-                className="divide-y divide-[#DFE7F0] dark:divide-slate-700"
+                className="space-y-2.5"
                 onMouseLeave={() => setHoveredDayIso(null)}
               >
                 {monthWeekLayouts.map((weekLayout, weekIdx) => {
+                  const weekStartCell = weekLayout.week[0];
+                  const weekEndCell = weekLayout.week[6];
+                  const isoWeekNum = weekStartCell ? getISOWeekNumber(weekStartCell.date) : weekIdx + 1;
+                  const isCurrentWeek = weekLayout.week.some((c) => c.iso === todayIso);
+                  const hasSelectedDay = weekLayout.week.some((c) => c.iso === selectedDayIso);
+                  const weekLeaveIds = new Set<string>();
+                  weekLayout.week.forEach((cell) => {
+                    (leavesByDayIso.get(cell.iso) || []).forEach((req) => {
+                      weekLeaveIds.add(req.id);
+                    });
+                  });
+                  const weekLeaveCount = weekLeaveIds.size;
+
                   return (
-                    <div key={`week-${weekIdx}`} className="relative">
+                    <div
+                      key={`week-${weekIdx}`}
+                      className={`rounded-lg border overflow-hidden bg-white dark:bg-[#162033] transition-shadow ${
+                        isCurrentWeek
+                          ? 'border-[#1976D2]/60 dark:border-sky-500/70 shadow-[0_2px_6px_rgba(25,118,210,0.10)]'
+                          : hasSelectedDay
+                          ? 'border-[#7FB4E8] dark:border-sky-600/70 shadow-[0_2px_6px_rgba(25,118,210,0.08)]'
+                          : 'border-[#B8CCE0] dark:border-slate-700 shadow-[0_1px_3px_rgba(21,90,156,0.05)]'
+                      }`}
+                    >
+                      {/* Slim Week Identifier Bar (zero width taken from day columns) */}
+                      <div
+                        className={`h-7 px-2.5 flex items-center justify-between gap-2 text-[11px] border-b ${
+                          isCurrentWeek
+                            ? 'bg-[#DCEEFF] dark:bg-sky-900/60 border-b-[#9CC7F2] dark:border-b-sky-700 text-[#0F4680] dark:text-sky-100'
+                            : 'bg-[#F0F5FB] dark:bg-slate-800/90 border-b-[#D5E1ED] dark:border-b-slate-700 text-[#475569] dark:text-slate-300'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span
+                            className={`font-bold whitespace-nowrap tabular-nums ${
+                              isCurrentWeek
+                                ? 'text-[#155A9C] dark:text-sky-200'
+                                : 'text-[#243447] dark:text-slate-100'
+                            }`}
+                          >
+                            Tuần {isoWeekNum}
+                          </span>
+                          <span className="opacity-45" aria-hidden="true">·</span>
+                          <span className="tabular-nums whitespace-nowrap font-medium text-[#66788A] dark:text-slate-300">
+                            {weekStartCell ? formatDateCompactVN(weekStartCell.iso) : ''}
+                            {' – '}
+                            {weekEndCell ? formatDateCompactVN(weekEndCell.iso) : ''}
+                          </span>
+                          {isCurrentWeek && (
+                            <span className="px-1.5 py-0.5 rounded bg-[#1976D2] text-white text-[10px] font-semibold leading-none whitespace-nowrap">
+                              Tuần này
+                            </span>
+                          )}
+                        </div>
+                        <span
+                          className={`text-[10.5px] font-semibold tabular-nums whitespace-nowrap shrink-0 ${
+                            weekLeaveCount > 0
+                              ? 'text-[#155A9C] dark:text-sky-300'
+                              : 'text-[#7E91A6] dark:text-slate-400'
+                          }`}
+                        >
+                          {weekLeaveCount > 0 ? `${weekLeaveCount} lượt nghỉ` : 'Đủ quân số'}
+                        </span>
+                      </div>
+
+                      {/* 7-Column Week Body */}
+                      <div className="relative">
                       {/* Layer 1: Full-height Background 7-Column Day Grid */}
                       <div className="absolute inset-0 grid grid-cols-7 z-0">
                         {weekLayout.week.map((cell) => {
+                          const dow = cell.date.getDay();
+                          const isSaturday = dow === 6;
+                          const isSunday = dow === 0;
+                          const isToday = cell.iso === todayIso;
                           const isSelected = cell.iso === selectedDayIso;
+                          const dayHoliday = getHolidayForIso(cell.iso);
+                          const holMeta = dayHoliday ? getHolidayVisualMeta(dayHoliday.reasonType) : null;
                           return (
                             <div
                               key={`bg-${cell.iso}`}
                               onClick={() => handleSelectDay(cell.iso)}
                               onDoubleClick={() => onOpenCreateModal(cell.iso)}
                               onMouseEnter={() => setHoveredDayIso(cell.iso)}
-                              className={`border-r last:border-r-0 border-[#DFE7F0] dark:border-slate-700/90 transition-colors cursor-pointer ${
-                                isSelected
-                                  ? 'bg-[#FFF3E0] dark:bg-orange-950/35 ring-2 ring-inset ring-[#EA580C] dark:ring-orange-400'
+                              title={
+                                dayHoliday
+                                  ? `Nghỉ toàn viện (${holMeta?.shortLabel}): ${dayHoliday.name}${dayHoliday.note ? ` — ${dayHoliday.note}` : ''}`
+                                  : undefined
+                              }
+                              className={`border-r last:border-r-0 border-[#D5E1ED] dark:border-slate-700 transition-colors cursor-pointer ${
+                                dayHoliday && holMeta
+                                  ? isSelected && isToday
+                                    ? `${holMeta.cellBg} ring-2 ring-inset ring-[#155A9C] dark:ring-sky-300 shadow-[inset_0_0_12px_rgba(25,118,210,0.14)]`
+                                    : isSelected
+                                    ? `${holMeta.cellBg} ring-2 ring-inset ring-[#1976D2] dark:ring-sky-400 shadow-[inset_0_0_10px_rgba(25,118,210,0.10)]`
+                                    : isToday
+                                    ? `${holMeta.cellBg} ring-2 ring-inset ring-[#1976D2]/60 dark:ring-sky-500/70`
+                                    : !cell.isCurrentMonth
+                                    ? holMeta.cellBgMuted
+                                    : holMeta.cellBg
+                                  : isSelected && isToday
+                                  ? 'bg-[#E3F1FE] dark:bg-sky-950/50 ring-2 ring-inset ring-[#155A9C] dark:ring-sky-300 shadow-[inset_0_0_12px_rgba(25,118,210,0.12)]'
+                                  : isSelected
+                                  ? 'bg-[#E6F2FE] dark:bg-sky-950/45 ring-2 ring-inset ring-[#1976D2] dark:ring-sky-400 shadow-[inset_0_0_10px_rgba(25,118,210,0.10)]'
+                                  : isToday
+                                  ? 'bg-[#F0F7FF] dark:bg-sky-950/30 ring-2 ring-inset ring-[#1976D2]/60 dark:ring-sky-500/70'
                                   : !cell.isCurrentMonth
-                                  ? 'bg-[#EEF3F8] dark:bg-slate-900/95'
-                                  : cell.isWeekend
-                                  ? 'bg-[#F5F8FC] dark:bg-slate-800/50 hover:bg-[#EAF4FF]/70 dark:hover:bg-slate-700/50'
-                                  : 'bg-white dark:bg-[#162033] hover:bg-[#EAF4FF]/60 dark:hover:bg-slate-800/75'
+                                  ? isSunday
+                                    ? 'bg-[#EAEFF6] dark:bg-slate-900/95'
+                                    : isSaturday
+                                    ? 'bg-[#EEF2F7] dark:bg-slate-900/95'
+                                    : 'bg-[#F1F5F9] dark:bg-slate-900/95'
+                                  : isSunday
+                                  ? 'bg-[#E8F1FA] dark:bg-sky-950/35 hover:bg-[#DCEAF8] dark:hover:bg-sky-900/45'
+                                  : isSaturday
+                                  ? 'bg-[#EFF6FC] dark:bg-slate-800/55 hover:bg-[#E2EFFA] dark:hover:bg-slate-700/55'
+                                  : 'bg-[#FFFFFF] dark:bg-[#162033] hover:bg-[#F5FAFF] dark:hover:bg-slate-800/75'
                               }`}
                             />
                           );
                         })}
                       </div>
 
-                      {/* Layer 2: Flow Foreground (Day Headers + Auto-expanding Event Lanes + Overflow) */}
-                      <div className="relative z-10 pointer-events-none flex flex-col min-h-[88px] pb-1.5">
-                        {/* Day Header Row */}
+                      {/* Layer 2: Flow Foreground (Dedicated Day Headers + Full-Name Event Lanes + Overflow) */}
+                      <div className="relative z-10 pointer-events-none flex flex-col min-h-[92px] pb-2">
+                        {/* Dedicated Day Header Strip */}
                         <div className="grid grid-cols-7">
                           {weekLayout.week.map((cell) => {
                             const dayLeaves = leavesByDayIso.get(cell.iso) || [];
+                            const dow = cell.date.getDay();
+                            const isSaturday = dow === 6;
+                            const isSunday = dow === 0;
                             const isToday = cell.iso === todayIso;
                             const isSelected = cell.iso === selectedDayIso;
                             const isHovered = hoveredDayIso === cell.iso;
+                            const dayHoliday = getHolidayForIso(cell.iso);
+                            const holMeta = dayHoliday ? getHolidayVisualMeta(dayHoliday.reasonType) : null;
+                            const HolIcon = holMeta?.icon;
 
                             return (
                               <div
                                 key={`hdr-${cell.iso}`}
-                                className="h-8 px-2 pt-1.5 flex items-center justify-between gap-1"
+                                className={`h-9 px-2 flex items-center justify-between gap-1 border-r last:border-r-0 border-b border-t-2 ${
+                                  isToday && isSelected
+                                    ? `bg-[#155A9C] dark:bg-sky-800 ${dayHoliday && holMeta ? holMeta.headerTopBorder : 'border-t-[#155A9C]'} border-r-[#155A9C] border-b-[#0F4680]`
+                                    : isToday
+                                    ? `bg-[#1976D2] dark:bg-[#155A9C] ${dayHoliday && holMeta ? holMeta.headerTopBorder : 'border-t-[#1976D2]'} border-r-[#155A9C]/50 border-b-[#155A9C]`
+                                    : dayHoliday && holMeta
+                                    ? `${holMeta.headerBg} ${holMeta.headerTopBorder} ${isSelected ? 'border-r-[#1976D2]/60 ring-1 ring-inset ring-[#1976D2]/50' : 'border-r-[#D5E1ED] dark:border-slate-700'} ${holMeta.headerBottomBorder}`
+                                    : isSelected
+                                    ? 'bg-[#CBE4FF] dark:bg-sky-900/75 border-t-[#1976D2] border-r-[#1976D2]/60 border-b-[#90C2F7] dark:border-b-sky-700'
+                                    : !cell.isCurrentMonth
+                                    ? 'bg-[#E9EEF4]/85 dark:bg-slate-900/80 border-t-transparent border-r-[#D5E1ED] dark:border-slate-700 border-b-[#D5E1ED]/90 dark:border-b-slate-700/80'
+                                    : isSunday
+                                    ? 'bg-[#D6E7F7] dark:bg-sky-900/50 border-t-[#1976D2]/80 border-r-[#C6D8EC] dark:border-slate-700 border-b-[#C2D6EB] dark:border-b-slate-700'
+                                    : isSaturday
+                                    ? 'bg-[#E2EEF9] dark:bg-slate-800/85 border-t-[#64B5F6]/85 border-r-[#C6D8EC] dark:border-slate-700 border-b-[#C9DAEC] dark:border-b-slate-700'
+                                    : 'bg-[#F5F9FD] dark:bg-slate-800/50 border-t-transparent border-r-[#D5E1ED] dark:border-slate-700 border-b-[#D5E1ED]/90 dark:border-b-slate-700/80'
+                                }`}
                               >
-                                <span
-                                  className={`inline-flex items-center justify-center text-xs font-bold tabular-nums ${
-                                    isToday
-                                      ? isSelected
-                                        ? 'w-6 h-6 rounded-full bg-[#EA580C] text-white shadow-xs'
-                                        : 'w-6 h-6 rounded-full bg-[#1976D2] text-white shadow-xs'
-                                      : isSelected
-                                      ? 'text-[#C2410C] dark:text-orange-300 font-extrabold'
-                                      : cell.isCurrentMonth
-                                      ? 'text-[#1E293B] dark:text-slate-100'
-                                      : 'text-slate-500 dark:text-slate-400'
-                                  }`}
-                                >
-                                  {cell.date.getDate()}
-                                </span>
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  <span
+                                    className={`inline-flex items-center justify-center tabular-nums leading-none shrink-0 ${
+                                      isToday && isSelected
+                                        ? 'w-6 h-6 rounded-full bg-white text-[#155A9C] text-[13px] font-extrabold shadow-xs ring-2 ring-white/50'
+                                        : isToday
+                                        ? 'w-6 h-6 rounded-full bg-white text-[#1976D2] text-[13px] font-extrabold shadow-xs'
+                                        : isSelected
+                                        ? 'min-w-[24px] h-6 px-1.5 rounded-md bg-[#1976D2] text-white text-[13px] font-bold shadow-xs'
+                                        : dayHoliday && holMeta
+                                        ? `text-[13.5px] font-extrabold ${holMeta.dayText}`
+                                        : !cell.isCurrentMonth
+                                        ? 'text-[12.5px] font-semibold text-[#7E91A6] dark:text-slate-500'
+                                        : isSunday
+                                        ? 'text-[13.5px] font-bold text-[#0F4680] dark:text-sky-200'
+                                        : isSaturday
+                                        ? 'text-[13.5px] font-bold text-[#155A9C] dark:text-sky-300'
+                                        : 'text-[13px] font-bold text-[#243447] dark:text-slate-100'
+                                    }`}
+                                  >
+                                    {cell.date.getDate()}
+                                  </span>
+                                  {isToday ? (
+                                    <span className="hidden xl:inline text-[10px] font-semibold text-white/95 whitespace-nowrap">
+                                      Hôm nay
+                                    </span>
+                                  ) : dayHoliday && HolIcon && holMeta ? (
+                                    <span
+                                      className={`hidden xl:inline-flex items-center gap-0.5 text-[10px] font-bold whitespace-nowrap ${holMeta.dayText}`}
+                                      title={dayHoliday.name}
+                                    >
+                                      <HolIcon className="w-3 h-3 shrink-0" />
+                                      <span className="truncate max-w-[68px]">{holMeta.shortLabel}</span>
+                                    </span>
+                                  ) : null}
+                                </div>
 
-                                <div className="flex items-center gap-1">
+                                <div className="flex items-center gap-1 shrink-0">
                                   {dayLeaves.length > 0 && (
                                     <span
-                                      className="text-[10px] font-bold text-[#475569] dark:text-slate-300 tabular-nums"
+                                      className={`min-w-[20px] h-[18px] px-1.5 rounded-full text-[10.5px] font-bold tabular-nums inline-flex items-center justify-center ${
+                                        isToday
+                                          ? 'bg-white/25 text-white ring-1 ring-white/40'
+                                          : isSelected
+                                          ? 'bg-[#1976D2] text-white'
+                                          : isSunday
+                                          ? 'bg-[#1976D2]/18 dark:bg-sky-700/60 text-[#0F4680] dark:text-sky-100'
+                                          : isSaturday
+                                          ? 'bg-[#1976D2]/14 dark:bg-sky-800/60 text-[#155A9C] dark:text-sky-100'
+                                          : 'bg-[#EAF3FC] dark:bg-slate-700 text-[#155A9C] dark:text-sky-200 border border-[#C6DAEE] dark:border-slate-600'
+                                      }`}
                                       title={`${dayLeaves.length} cán bộ nghỉ`}
                                     >
                                       {dayLeaves.length}
@@ -1424,9 +1731,12 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
                                       onOpenCreateModal(cell.iso);
                                     }}
                                     title={`Đăng ký nghỉ ngày ${formatDateShortVN(cell.iso)}`}
-                                    className={`pointer-events-auto p-0.5 rounded bg-[#EAF4FF] dark:bg-sky-900/70 text-[#1976D2] dark:text-sky-200 hover:bg-blue-100 dark:hover:bg-sky-800 transition-opacity cursor-pointer focus-visible:opacity-100 ${
-                                      isHovered ? 'opacity-100' : 'opacity-0'
-                                    }`}
+                                    aria-label={`Đăng ký nghỉ ngày ${formatDateShortVN(cell.iso)}`}
+                                    className={`pointer-events-auto p-0.5 rounded transition-opacity cursor-pointer focus-visible:opacity-100 ${
+                                      isToday
+                                        ? 'bg-white/20 hover:bg-white/35 text-white'
+                                        : 'bg-white dark:bg-sky-900/70 border border-[#C6DAEE] dark:border-sky-700 text-[#1976D2] dark:text-sky-200 hover:bg-[#DCEEFF] dark:hover:bg-sky-800'
+                                    } ${isHovered ? 'opacity-100' : 'opacity-0'}`}
                                   >
                                     <Plus className="w-3.5 h-3.5" />
                                   </button>
@@ -1436,13 +1746,37 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
                           })}
                         </div>
 
-                        {/* Continuous Spanning Lanes (Auto-height so 2-line names never clip or overlap) */}
+                        {/* Slim Hospital-Wide Holiday Banner Strip (only rendered when this week contains >=1 holiday) */}
+                        {weekLayout.week.some((c) => Boolean(getHolidayForIso(c.iso))) && (
+                          <div className="grid grid-cols-7 gap-x-1 px-1 pt-1.5 items-start">
+                            {weekLayout.week.map((cell) => {
+                              const dayHoliday = getHolidayForIso(cell.iso);
+                              if (!dayHoliday) return <div key={`hol-empty-${cell.iso}`} />;
+                              const holMeta = getHolidayVisualMeta(dayHoliday.reasonType);
+                              const HolIcon = holMeta.icon;
+                              return (
+                                <div
+                                  key={`hol-pill-${cell.iso}`}
+                                  title={`Nghỉ toàn viện (${holMeta.label}): ${dayHoliday.name}${dayHoliday.note ? ` — ${dayHoliday.note}` : ''}${dayHoliday.symbolCode ? ` [Ký hiệu: ${dayHoliday.symbolCode}]` : ''}`}
+                                  className={`pointer-events-auto px-1.5 py-1 rounded-md text-[10.5px] font-bold leading-snug flex items-start gap-1 ${holMeta.pillBg}`}
+                                >
+                                  <HolIcon className="w-3 h-3 shrink-0 mt-0.5" />
+                                  <span className="break-normal [overflow-wrap:break-word] min-w-0">
+                                    {dayHoliday.name}
+                                  </span>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+
+                        {/* Continuous Spanning Lanes (items-start preserves full names without stretching adjacent bars) */}
                         {weekLayout.visibleLanes.length > 0 && (
-                          <div className="px-1 space-y-1 mt-0.5">
+                          <div className="px-1.5 space-y-1.5 pt-2">
                             {weekLayout.visibleLanes.map((lane, laneIdx) => (
                               <div
                                 key={`week-${weekIdx}-lane-${laneIdx}`}
-                                className="grid grid-cols-7 gap-x-1 items-stretch"
+                                className="grid grid-cols-7 gap-x-1.5 items-start"
                               >
                                 {lane.map((seg) => {
                                   const st = getLeaveVisualStyle(seg.leave);
@@ -1478,7 +1812,7 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
                                       }}
                                       onMouseEnter={() => setHoveredDayIso(weekLayout.week[seg.startCol].iso)}
                                       title={`${seg.leave.userName}${staff?.room ? ` (${staff.room})` : ''} · ${seg.leave.leaveType} · ${formatDateShortVN(seg.leave.startDate)} → ${formatDateShortVN(seg.leave.endDate)} (${seg.leave.totalDays} ngày · ${dur.periodFull}) · ${st.label}`}
-                                      className={`pointer-events-auto min-h-[26px] px-1.5 py-1 border text-[11px] leading-[1.25] flex items-start gap-1 text-left transition-colors cursor-pointer ${st.bar} ${roundedClasses}`}
+                                      className={`pointer-events-auto min-h-[28px] px-1.5 py-1 border shadow-[0_1px_2px_rgba(15,23,42,0.04)] text-[11px] leading-[1.25] flex items-start gap-1 text-left transition-colors cursor-pointer ${st.bar} ${roundedClasses}`}
                                     >
                                       <StatusIcon className={`w-3.5 h-3.5 shrink-0 mt-[1px] ${st.textClass}`} />
                                       {seg.spanCols === 1 ? (
@@ -1532,7 +1866,7 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
                                               {seg.leave.userName}
                                             </span>
                                             {seg.leave.leaveType !== 'Nghỉ không lương' && (
-                                              <span className={`font-medium truncate hidden sm:inline ${st.subText}`}>
+                                              <span className={`font-medium hidden sm:inline ${st.subText}`}>
                                                 · {seg.leave.leaveType} ({seg.leave.totalDays}N)
                                               </span>
                                             )}
@@ -1542,7 +1876,7 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
                                               </span>
                                             )}
                                             {seg.spanCols >= 3 && staff?.room && (
-                                              <span className={`font-medium truncate hidden md:inline ${st.subText}`}>
+                                              <span className={`font-medium hidden md:inline ${st.subText}`}>
                                                 · {staff.room}
                                               </span>
                                             )}
@@ -1573,7 +1907,7 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
 
                         {/* Overflow Row */}
                         {weekLayout.hasAnyOverflow && (
-                          <div className="grid grid-cols-7 px-1 pt-1">
+                          <div className="grid grid-cols-7 px-1.5 pt-1.5">
                             {weekLayout.week.map((cell, colIdx) => {
                               const hiddenCount = weekLayout.hiddenByCol[colIdx] || 0;
                               return (
@@ -1596,6 +1930,7 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
                           </div>
                         )}
                       </div>
+                      </div>
                     </div>
                   );
                 })}
@@ -1604,98 +1939,248 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
           )}
 
           {/* VIEW 2: WEEK SHIFT & COVERAGE VIEW */}
-          {calendarView === 'week' && (
-            <div className="border border-[#CBD5E1] dark:border-slate-700 rounded-xl overflow-x-auto bg-white dark:bg-[#162033]">
-              <div className="grid grid-cols-7 min-w-[820px]">
-                {weekDays.map((cell, idx) => {
-                  const dayLeaves = leavesByDayIso.get(cell.iso) || [];
-                  const isToday = cell.iso === todayIso;
-                  const isSelected = cell.iso === selectedDayIso;
+          {calendarView === 'week' && (() => {
+            const weekStartCell = weekDays[0];
+            const weekEndCell = weekDays[6];
+            const isoWeekNum = weekStartCell ? getISOWeekNumber(weekStartCell.date) : 1;
+            const isCurrentWeek = weekDays.some((c) => c.iso === todayIso);
+            const weekUniqueLeaves = new Map<string, LeaveRequest>();
+            weekDays.forEach((cell) => {
+              (leavesByDayIso.get(cell.iso) || []).forEach((req) => {
+                weekUniqueLeaves.set(req.id, req);
+              });
+            });
+            const weekUniqueCount = weekUniqueLeaves.size;
+            let weekPendingCount = 0;
+            weekUniqueLeaves.forEach((req) => {
+              if (req.status === 'Chờ duyệt') weekPendingCount += 1;
+            });
 
-                  return (
-                    <div
-                      key={cell.iso}
-                      onClick={() => handleSelectDay(cell.iso)}
-                      className={`border-r last:border-r-0 border-[#DFE7F0] dark:border-slate-700 flex flex-col min-h-[360px] cursor-pointer transition-colors ${
-                        isSelected
-                          ? 'bg-[#FFF3E0]/65 dark:bg-orange-950/25 ring-2 ring-inset ring-[#EA580C] dark:ring-orange-400'
-                          : cell.isWeekend
-                          ? 'bg-[#F5F8FC] dark:bg-slate-800/45'
-                          : 'bg-white dark:bg-[#162033]'
+            return (
+              <div className="border border-[#B8CCE0] dark:border-slate-700 rounded-xl overflow-hidden bg-white dark:bg-[#162033] shadow-xs">
+                {/* Week Summary Header Bar (harmonized with Month View week cards) */}
+                <div
+                  className={`px-3.5 py-2 border-b flex flex-wrap items-center justify-between gap-2 text-xs ${
+                    isCurrentWeek
+                      ? 'bg-[#DCEEFF] dark:bg-sky-900/60 border-b-[#9CC7F2] dark:border-b-sky-700 text-[#0F4680] dark:text-sky-100'
+                      : 'bg-[#F0F5FB] dark:bg-slate-800/90 border-b-[#D5E1ED] dark:border-b-slate-700 text-[#475569] dark:text-slate-300'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center gap-2 min-w-0">
+                    <span className="font-bold whitespace-nowrap tabular-nums text-[#155A9C] dark:text-sky-200">
+                      Tuần {isoWeekNum}
+                    </span>
+                    <span className="opacity-45" aria-hidden="true">·</span>
+                    <span className="tabular-nums whitespace-nowrap font-medium text-[#475569] dark:text-slate-300">
+                      {weekStartCell ? formatDateCompactVN(weekStartCell.iso) : ''}
+                      {' – '}
+                      {weekEndCell ? formatDateCompactVN(weekEndCell.iso) : ''}
+                    </span>
+                    {isCurrentWeek && (
+                      <span className="px-1.5 py-0.5 rounded bg-[#1976D2] text-white text-[10px] font-semibold leading-none whitespace-nowrap">
+                        Tuần này
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-3 text-[11px] font-semibold tabular-nums shrink-0">
+                    <span className="text-[#718096] dark:text-slate-400 font-normal hidden sm:inline xl:hidden">
+                      Cuộn ngang để xem đủ 7 ngày
+                    </span>
+                    {weekPendingCount > 0 && (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-100 dark:bg-amber-900/60 text-amber-800 dark:text-amber-200 whitespace-nowrap">
+                        <Clock className="w-3 h-3 shrink-0" />
+                        {weekPendingCount} chờ duyệt
+                      </span>
+                    )}
+                    <span
+                      className={`whitespace-nowrap ${
+                        weekUniqueCount > 0
+                          ? 'text-[#155A9C] dark:text-sky-300'
+                          : 'text-[#7E91A6] dark:text-slate-400'
                       }`}
                     >
-                      {/* Column Header */}
-                      <div
-                        className={`px-3 py-2 border-b border-[#DFE7F0] dark:border-slate-700 flex items-center justify-between gap-1 ${
-                          isSelected
-                            ? 'bg-[#FFE4C4] dark:bg-orange-950/50'
-                            : isToday
-                            ? 'bg-[#EAF4FF] dark:bg-sky-900/60'
-                            : 'bg-[#EAF2FA] dark:bg-slate-800/80'
-                        }`}
-                      >
-                        <div>
-                          <div
-                            className={`text-xs font-bold ${
-                              isSelected
-                                ? 'text-[#C2410C] dark:text-orange-300'
+                      {weekUniqueCount > 0 ? `${weekUniqueCount} lượt nghỉ` : 'Đủ quân số'}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Scrollable 7-Column Week Grid */}
+                <div className="overflow-x-auto overflow-y-auto max-h-[calc(100vh-14rem)] custom-scrollbar">
+                  <div className="grid grid-cols-7 min-w-[1120px]">
+                    {weekDays.map((cell, idx) => {
+                      const dayLeaves = leavesByDayIso.get(cell.iso) || [];
+                      const isToday = cell.iso === todayIso;
+                      const isSelected = cell.iso === selectedDayIso;
+                      const isSaturday = idx === 5;
+                      const isSunday = idx === 6;
+                      const dayHoliday = getHolidayForIso(cell.iso);
+                      const holMeta = dayHoliday ? getHolidayVisualMeta(dayHoliday.reasonType) : null;
+                      const HolIcon = holMeta?.icon;
+
+                      return (
+                        <div
+                          key={cell.iso}
+                          onClick={() => handleSelectDay(cell.iso)}
+                          className={`min-w-0 border-r last:border-r-0 border-[#D5E1ED] dark:border-slate-700 flex flex-col min-h-[340px] cursor-pointer transition-colors ${
+                            dayHoliday && holMeta
+                              ? isSelected
+                                ? `${holMeta.cellBg} ring-2 ring-inset ring-[#1976D2] dark:ring-sky-400`
                                 : isToday
-                                ? 'text-[#155A9C] dark:text-sky-200'
-                                : 'text-[#263445] dark:text-slate-100'
+                                ? `${holMeta.cellBg} ring-1 ring-inset ring-[#1976D2]/60`
+                                : holMeta.cellBg
+                              : isSelected
+                              ? 'bg-[#E6F2FE]/80 dark:bg-sky-950/35 ring-2 ring-inset ring-[#1976D2] dark:ring-sky-400'
+                              : isToday
+                              ? 'bg-[#F0F7FF] dark:bg-sky-950/25 ring-1 ring-inset ring-[#1976D2]/60'
+                              : isSunday
+                              ? 'bg-[#E8F1FA] dark:bg-sky-950/30'
+                              : isSaturday
+                              ? 'bg-[#EFF6FC] dark:bg-slate-800/50'
+                              : 'bg-white dark:bg-[#162033]'
+                          }`}
+                        >
+                          {/* Sticky Column Header */}
+                          <div
+                            className={`sticky top-0 z-10 px-2.5 py-2 border-b border-t-[3px] flex items-center justify-between gap-1.5 ${
+                              isToday && isSelected
+                                ? `bg-[#155A9C] text-white ${dayHoliday && holMeta ? holMeta.headerTopBorder : 'border-t-transparent'} border-b-[#0F4680]`
+                                : isToday
+                                ? `bg-[#1976D2] text-white ${dayHoliday && holMeta ? holMeta.headerTopBorder : 'border-t-transparent'} border-b-[#155A9C]`
+                                : dayHoliday && holMeta
+                                ? `${holMeta.headerBg} ${holMeta.headerTopBorder} ${holMeta.headerBottomBorder}`
+                                : isSelected
+                                ? 'bg-[#CBE4FF] dark:bg-sky-900/75 border-t-transparent border-b-[#90C2F7]'
+                                : isSunday
+                                ? 'bg-[#D6E7F7] dark:bg-sky-900/50 border-t-[#1976D2] border-b-[#D5E1ED] dark:border-b-slate-700'
+                                : isSaturday
+                                ? 'bg-[#E2EEF9] dark:bg-slate-700/70 border-t-[#64B5F6] border-b-[#D5E1ED] dark:border-b-slate-700'
+                                : 'bg-[#EAF3FC] dark:bg-slate-800/90 border-t-transparent border-b-[#D5E1ED] dark:border-b-slate-700'
                             }`}
                           >
-                            {WEEKDAY_LABELS[idx]}
-                          </div>
-                          <div className="text-[11px] text-slate-600 dark:text-slate-300 tabular-nums">
-                            {formatDateCompactVN(cell.iso)}
-                            {isToday ? ' · Hôm nay' : ''}
-                          </div>
-                        </div>
-                        <span className="text-[11px] font-bold text-slate-600 dark:text-slate-300 tabular-nums">
-                          {dayLeaves.length}
-                        </span>
-                      </div>
-
-                      {/* Cards */}
-                      <div className="flex-1 p-2 space-y-2">
-                        {dayLeaves.length === 0 ? (
-                          <div className="h-full min-h-[160px] flex items-center justify-center text-center px-2">
-                            <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                              Đủ quân số trực
+                            <div className="min-w-0">
+                              <div
+                                className={`text-xs font-bold leading-tight whitespace-nowrap ${
+                                  isToday
+                                    ? 'text-white'
+                                    : dayHoliday && holMeta
+                                    ? holMeta.dayText
+                                    : isSelected
+                                    ? 'text-[#155A9C] dark:text-sky-200'
+                                    : isSunday
+                                    ? 'text-[#0F4680] dark:text-sky-200'
+                                    : isSaturday
+                                    ? 'text-[#155A9C] dark:text-sky-300'
+                                    : 'text-[#243447] dark:text-slate-100'
+                                }`}
+                              >
+                                {WEEKDAY_LABELS[idx]}
+                              </div>
+                              <div
+                                className={`text-[11px] tabular-nums whitespace-nowrap flex items-center gap-1 mt-0.5 ${
+                                  isToday
+                                    ? 'text-white/95'
+                                    : dayHoliday && holMeta
+                                    ? `${holMeta.dayText} opacity-85`
+                                    : 'text-[#66788A] dark:text-slate-300'
+                                }`}
+                              >
+                                <span>{formatDateCompactVN(cell.iso)}</span>
+                                {isToday && (
+                                  <span className="px-1 py-0 rounded bg-white/20 text-white text-[9.5px] font-semibold leading-tight">
+                                    Hôm nay
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                            <span
+                              className={`min-w-[20px] h-[19px] px-1.5 rounded-full text-[10.5px] font-bold tabular-nums inline-flex items-center justify-center shrink-0 ${
+                                isToday
+                                  ? 'bg-white/25 text-white'
+                                  : isSelected
+                                  ? 'bg-[#1976D2] text-white'
+                                  : 'bg-white/85 dark:bg-slate-700 text-[#155A9C] dark:text-sky-200'
+                              }`}
+                            >
+                              {dayLeaves.length}
                             </span>
                           </div>
-                        ) : (
-                          dayLeaves.map((leave) => {
-                            const st = getLeaveVisualStyle(leave);
-                            const dur = st.durationMeta;
-                            const StatusIcon = st.icon;
-                            const staff = profileByUserId.get(leave.userId);
-                            const canEdit = canEditLeave(leave);
-                            const activeSub = filterActiveStaffDisplayName(
-                              leave.substituteUserName,
-                              inactiveStaff.names
-                            );
 
-                            return (
+                          {/* Cards */}
+                          <div className="flex-1 p-1.5 space-y-2 min-w-0">
+                            {dayHoliday && holMeta && HolIcon && (
                               <div
-                                key={`${cell.iso}-${leave.id}`}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  handleOpenDetailLeave(leave);
-                                }}
-                                className={`p-2.5 rounded-lg border text-xs space-y-1.5 cursor-pointer transition-colors ${st.bar}`}
+                                title={`Nghỉ toàn viện (${holMeta.label}): ${dayHoliday.name}${dayHoliday.note ? ` — ${dayHoliday.note}` : ''}`}
+                                className={`px-2 py-1.5 rounded-lg text-[11px] space-y-0.5 ${holMeta.bannerBg}`}
                               >
-                                <div className="flex items-start gap-2">
-                                  <span
-                                    className={`w-6 h-6 rounded-full text-[10px] font-bold flex items-center justify-center shrink-0 mt-0.5 ${st.avatar}`}
-                                  >
-                                    {getInitials(leave.userName)}
+                                <div className="flex items-start gap-1.5 font-bold leading-snug">
+                                  <HolIcon className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                                  <span className="break-normal [overflow-wrap:break-word] min-w-0">
+                                    {dayHoliday.name}
                                   </span>
-                                  <div className="min-w-0 flex-1">
-                                    <div className="flex items-start justify-between gap-1">
-                                      <div className={`font-bold leading-snug break-words min-w-0 flex-1 ${st.isRejected ? 'line-through' : ''}`}>
-                                        {leave.userName}
+                                </div>
+                                <div className="text-[10px] opacity-80 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                                  <span>{holMeta.shortLabel}</span>
+                                  {dayHoliday.symbolCode && (
+                                    <span className="font-semibold">· {dayHoliday.symbolCode}</span>
+                                  )}
+                                </div>
+                                {dayHoliday.note && (
+                                  <div className="text-[10px] opacity-80 leading-snug break-normal [overflow-wrap:break-word]">
+                                    {dayHoliday.note}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                            {dayLeaves.length === 0 ? (
+                              <div className="h-full min-h-[120px] flex items-center justify-center px-2">
+                                <div className="w-full py-5 px-2 rounded-lg border border-dashed border-[#D5E1ED] dark:border-slate-700/80 text-center">
+                                  <span className="text-[11px] font-medium text-[#7E91A6] dark:text-slate-400">
+                                    {dayHoliday ? 'Ngày nghỉ toàn viện' : 'Đủ quân số trực'}
+                                  </span>
+                                </div>
+                              </div>
+                            ) : (
+                              dayLeaves.map((leave) => {
+                                const st = getLeaveVisualStyle(leave);
+                                const dur = st.durationMeta;
+                                const StatusIcon = st.icon;
+                                const staff = profileByUserId.get(leave.userId);
+                                const canEdit = canEditLeave(leave);
+                                const activeSub = filterActiveStaffDisplayName(
+                                  leave.substituteUserName,
+                                  inactiveStaff.names
+                                );
+                                const range = toRangeIso(leave);
+                                const isMultiDay = Boolean(range && range.startIso !== range.endIso);
+                                const deptLabel =
+                                  staff?.room || staff?.departmentSection || leave.userRole;
+
+                                return (
+                                  <div
+                                    key={`${cell.iso}-${leave.id}`}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleOpenDetailLeave(leave);
+                                    }}
+                                    className={`px-2.5 py-2 rounded-lg border text-xs space-y-1.5 cursor-pointer transition-all hover:shadow-xs min-w-0 ${st.bar}`}
+                                  >
+                                    {/* Row 1: Avatar + Status + Quick Edit Pencil */}
+                                    <div className="flex items-center justify-between gap-1.5 min-w-0">
+                                      <div className="flex items-center gap-1.5 min-w-0">
+                                        <span
+                                          className={`w-6 h-6 rounded-full text-[10px] font-bold flex items-center justify-center shrink-0 ${st.avatar}`}
+                                        >
+                                          {getInitials(leave.userName)}
+                                        </span>
+                                        <span
+                                          className={`inline-flex items-center gap-1 text-[10.5px] font-semibold min-w-0 whitespace-nowrap ${st.textClass}`}
+                                        >
+                                          <StatusIcon className="w-3 h-3 shrink-0" />
+                                          <span className="truncate">{st.label}</span>
+                                        </span>
                                       </div>
+
                                       {canEdit && (
                                         <button
                                           type="button"
@@ -1705,88 +2190,114 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
                                           }}
                                           title={`Chỉnh sửa đơn nghỉ của ${leave.userName}`}
                                           aria-label={`Chỉnh sửa đơn nghỉ của ${leave.userName}`}
-                                          className="shrink-0 p-1 rounded hover:bg-black/10 dark:hover:bg-white/15 opacity-75 hover:opacity-100 transition-opacity cursor-pointer"
+                                          className="shrink-0 w-6 h-6 rounded-md flex items-center justify-center hover:bg-black/10 dark:hover:bg-white/15 opacity-75 hover:opacity-100 transition-opacity cursor-pointer"
                                         >
                                           <Pencil className="w-3 h-3" />
                                         </button>
                                       )}
                                     </div>
-                                    <div className="text-[11px] opacity-80 truncate">
-                                      {staff?.room || staff?.departmentSection || leave.userRole}
+
+                                    {/* Row 2: Full Horizontal Employee Name (100% card width — zero vertical letter wrapping) */}
+                                    <div className="space-y-0.5 min-w-0">
+                                      <div
+                                        className={`text-[12.5px] font-bold leading-snug break-normal [overflow-wrap:break-word] ${
+                                          st.isRejected ? 'line-through opacity-75' : ''
+                                        }`}
+                                      >
+                                        {leave.userName}
+                                      </div>
+                                      {deptLabel && (
+                                        <div className="text-[11px] opacity-80 leading-tight break-normal [overflow-wrap:break-word]">
+                                          {deptLabel}
+                                        </div>
+                                      )}
                                     </div>
+
+                                    {/* Row 3: Leave Type + Duration + Half-Day Badge */}
+                                    <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[11px] font-medium opacity-95 pt-1 border-t border-black/5 dark:border-white/10">
+                                      <span className="leading-tight">
+                                        {leave.leaveType !== 'Nghỉ không lương' ? `${leave.leaveType} · ` : ''}
+                                        <span className="tabular-nums font-semibold">
+                                          {leave.totalDays || 1} ngày
+                                        </span>
+                                      </span>
+                                      {dur.isHalfDay && (
+                                        <span
+                                          className={`px-1.5 py-0.5 rounded font-bold text-[10px] leading-none whitespace-nowrap ${dur.badgeClass}`}
+                                        >
+                                          {dur.periodShort}
+                                        </span>
+                                      )}
+                                    </div>
+
+                                    {/* Row 4: Multi-Day Date Range */}
+                                    {isMultiDay && (
+                                      <div className="text-[10.5px] opacity-75 tabular-nums leading-tight">
+                                        {formatDateCompactVN(leave.startDate)} → {formatDateCompactVN(leave.endDate)}
+                                      </div>
+                                    )}
+
+                                    {/* Row 5: Substitute Staff */}
+                                    {activeSub && (
+                                      <div
+                                        className="text-[11px] opacity-85 leading-snug break-normal [overflow-wrap:break-word]"
+                                        title={`Trực thay: ${activeSub}`}
+                                      >
+                                        <span className="opacity-75">Thay:</span>{' '}
+                                        <span className="font-medium">{activeSub}</span>
+                                      </div>
+                                    )}
+
+                                    {/* Row 6: Quick Approve/Reject Actions */}
+                                    {canApproveLeave && leave.status === 'Chờ duyệt' && (
+                                      <div
+                                        className="flex items-center gap-1 pt-1.5 border-t border-amber-300/60 dark:border-amber-800/60"
+                                        onClick={(e) => e.stopPropagation()}
+                                      >
+                                        <button
+                                          type="button"
+                                          onClick={() => triggerQuickApprove(leave)}
+                                          className="flex-1 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded text-[11px] font-semibold transition-colors cursor-pointer"
+                                        >
+                                          Duyệt
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => onApproveLeave(leave.id, 'Từ chối')}
+                                          className="flex-1 py-1 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 rounded text-[11px] font-semibold transition-colors cursor-pointer"
+                                        >
+                                          Từ chối
+                                        </button>
+                                      </div>
+                                    )}
                                   </div>
-                                </div>
+                                );
+                              })
+                            )}
+                          </div>
 
-                                <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-medium opacity-95 pt-0.5">
-                                  <span>
-                                    {leave.leaveType !== 'Nghỉ không lương' ? `${leave.leaveType} · ` : ''}
-                                    <span className="tabular-nums">{leave.totalDays || 1} ngày</span>
-                                  </span>
-                                  {dur.isHalfDay && (
-                                    <span className={`px-1.5 py-0 rounded font-bold text-[10px] ${dur.badgeClass}`}>
-                                      {dur.periodShort}
-                                    </span>
-                                  )}
-                                </div>
-
-                                <div className={`flex items-center gap-1 text-[11px] font-semibold ${st.textClass}`}>
-                                  <StatusIcon className="w-3 h-3 shrink-0" />
-                                  <span>{st.label}</span>
-                                </div>
-
-                                {activeSub && (
-                                  <div className="text-[11px] opacity-80 truncate" title={`Trực thay: ${activeSub}`}>
-                                    Thay: {activeSub}
-                                  </div>
-                                )}
-
-                                {canApproveLeave && leave.status === 'Chờ duyệt' && (
-                                  <div
-                                    className="flex items-center gap-1 pt-1.5 border-t border-amber-300/60 dark:border-amber-800/60"
-                                    onClick={(e) => e.stopPropagation()}
-                                  >
-                                    <button
-                                      type="button"
-                                      onClick={() => triggerQuickApprove(leave)}
-                                      className="flex-1 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded text-[11px] font-semibold transition-colors cursor-pointer"
-                                    >
-                                      Duyệt
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => onApproveLeave(leave.id, 'Từ chối')}
-                                      className="flex-1 py-1 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 rounded text-[11px] font-semibold transition-colors cursor-pointer"
-                                    >
-                                      Từ chối
-                                    </button>
-                                  </div>
-                                )}
-                              </div>
-                            );
-                          })
-                        )}
-                      </div>
-
-                      {/* Quick Add Footer */}
-                      <div className="p-2 border-t border-slate-100 dark:border-slate-800">
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onOpenCreateModal(cell.iso);
-                          }}
-                          className="w-full py-1.5 rounded-lg text-[11px] font-semibold text-[#718096] dark:text-slate-400 hover:text-[#1976D2] dark:hover:text-blue-400 hover:bg-[#EAF4FF] dark:hover:bg-blue-950/40 flex items-center justify-center gap-1 transition-colors cursor-pointer"
-                        >
-                          <Plus className="w-3 h-3" />
-                          <span>Đăng ký</span>
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
+                          {/* Quick Add Footer */}
+                          <div className="p-1.5 border-t border-[#E6EEF6] dark:border-slate-800">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onOpenCreateModal(cell.iso);
+                              }}
+                              className="w-full py-1.5 rounded-lg text-[11px] font-semibold text-[#718096] dark:text-slate-400 hover:text-[#1976D2] dark:hover:text-blue-400 hover:bg-[#EAF4FF] dark:hover:bg-blue-950/40 flex items-center justify-center gap-1 transition-colors cursor-pointer"
+                            >
+                              <Plus className="w-3 h-3" />
+                              <span>Đăng ký</span>
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
               </div>
-            </div>
-          )}
+            );
+          })()}
 
           {/* VIEW 3: STAFF ROSTER TIMELINE MATRIX (MONTHLY) */}
           {calendarView === 'roster' && (
@@ -1816,20 +2327,35 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
                       {currentMonthDays.map((cell) => {
                         const jsDay = cell.date.getDay();
                         const shortIdx = jsDay === 0 ? 6 : jsDay - 1;
+                        const isSaturday = jsDay === 6;
+                        const isSunday = jsDay === 0;
                         const isToday = cell.iso === todayIso;
                         const isSelected = cell.iso === selectedDayIso;
+                        const dayHoliday = getHolidayForIso(cell.iso);
+                        const holMeta = dayHoliday ? getHolidayVisualMeta(dayHoliday.reasonType) : null;
                         return (
                           <th
                             key={`roster-h-${cell.iso}`}
                             onClick={() => handleSelectDay(cell.iso)}
-                            className={`min-w-[30px] py-1.5 px-0.5 text-center border-r last:border-r-0 border-[#DFE7F0] dark:border-slate-700 cursor-pointer tabular-nums ${
-                              isSelected
-                                ? 'bg-[#EA580C] text-white'
+                            title={
+                              dayHoliday && holMeta
+                                ? `Nghỉ toàn viện (${holMeta.label}): ${dayHoliday.name}${dayHoliday.note ? ` — ${dayHoliday.note}` : ''}`
+                                : undefined
+                            }
+                            className={`min-w-[30px] py-1.5 px-0.5 text-center border-r last:border-r-0 border-[#D5E1ED] dark:border-slate-700 cursor-pointer tabular-nums ${
+                              isToday && isSelected
+                                ? 'bg-[#155A9C] text-white'
+                                : dayHoliday && holMeta
+                                ? `${holMeta.rosterHeaderBg} ${isSelected ? 'ring-1 ring-inset ring-[#1976D2]' : ''}`
+                                : isSelected
+                                ? 'bg-[#CBE4FF] text-[#155A9C] ring-1 ring-inset ring-[#1976D2]'
                                 : isToday
                                 ? 'bg-[#1976D2] text-white'
-                                : cell.isWeekend
-                                ? 'bg-slate-200/60 dark:bg-slate-900/70 text-[#475569] dark:text-slate-300'
-                                : 'text-[#263445] dark:text-slate-200'
+                                : isSunday
+                                ? 'bg-[#D4E5F7] dark:bg-sky-900/55 text-[#0F4680] dark:text-sky-200'
+                                : isSaturday
+                                ? 'bg-[#DFECFA] dark:bg-slate-700/75 text-[#155A9C] dark:text-sky-200'
+                                : 'text-[#243447] dark:text-slate-200'
                             }`}
                           >
                             <div className="text-[10px] font-medium opacity-90">{WEEKDAY_SHORT[shortIdx]}</div>
@@ -1889,19 +2415,29 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
                                   </td>
                                 );
                               }
+                              const dayHoliday = getHolidayForIso(cell.iso);
+                              const holMeta = dayHoliday ? getHolidayVisualMeta(dayHoliday.reasonType) : null;
                               return (
                                 <td
                                   key={`rc-${staff.userId}-${cell.iso}`}
                                   onClick={() => handleSelectDay(cell.iso)}
                                   onDoubleClick={() => onOpenCreateModal(cell.iso)}
-                                  title={`${staff.fullName} · Ngày ${formatDateShortVN(cell.iso)} (Nhấn đúp để đăng ký nghỉ)`}
-                                  className={`border-r last:border-r-0 border-[#DFE7F0] dark:border-slate-700 h-8 cursor-pointer ${
-                                    isSelected
-                                      ? 'bg-[#FFF3E0] dark:bg-orange-950/35'
+                                  title={
+                                    dayHoliday && holMeta
+                                      ? `${staff.fullName} · Ngày ${formatDateShortVN(cell.iso)} — Nghỉ toàn viện (${holMeta.shortLabel}): ${dayHoliday.name}`
+                                      : `${staff.fullName} · Ngày ${formatDateShortVN(cell.iso)} (Nhấn đúp để đăng ký nghỉ)`
+                                  }
+                                  className={`border-r last:border-r-0 border-[#D5E1ED] dark:border-slate-700 h-8 cursor-pointer ${
+                                    dayHoliday && holMeta
+                                      ? `${holMeta.rosterCellBg} ${isSelected ? 'ring-1 ring-inset ring-[#1976D2]' : ''}`
+                                      : isSelected
+                                      ? 'bg-[#DCEEFF] dark:bg-sky-900/50'
                                       : isToday
-                                      ? 'bg-[#EAF4FF] dark:bg-sky-900/35'
-                                      : cell.isWeekend
-                                      ? 'bg-[#F5F8FC] dark:bg-slate-800/50'
+                                      ? 'bg-[#EAF4FF] dark:bg-sky-950/40'
+                                      : cell.date.getDay() === 0
+                                      ? 'bg-[#E8F1FA] dark:bg-sky-950/30'
+                                      : cell.date.getDay() === 6
+                                      ? 'bg-[#EFF6FC] dark:bg-slate-800/55'
                                       : ''
                                   }`}
                                 />
@@ -1946,6 +2482,14 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
 
               <div className="flex flex-wrap items-center gap-3">
                 <span className="inline-flex items-center gap-1.5">
+                  <span className="w-3.5 h-2.5 rounded-xs bg-rose-100 border border-rose-500" />
+                  <span>Nghỉ lễ / Tết toàn viện</span>
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-3.5 h-2.5 rounded-xs bg-amber-100 border border-amber-500" />
+                  <span>Mất điện / sự cố toàn viện</span>
+                </span>
+                <span className="inline-flex items-center gap-1.5">
                   <span className="w-3.5 h-2.5 rounded-xs bg-emerald-100 border border-emerald-500" />
                   <span>Cả ngày (viền liền)</span>
                 </span>
@@ -1980,11 +2524,15 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
         </div>
 
         {/* RIGHT: DOCKED DAY COVERAGE & APPROVAL INSPECTOR PANEL */}
-        <aside className="border border-[#CBD5E1] dark:border-slate-700 rounded-xl bg-white dark:bg-[#162033] overflow-hidden">
+        <aside
+          className={`border border-[#D5E1ED] dark:border-slate-700 rounded-xl bg-white dark:bg-[#162033] overflow-hidden shadow-xs flex flex-col ${
+            calendarView === 'week' ? '' : 'xl:sticky xl:top-3 xl:max-h-[calc(100vh-6rem)]'
+          }`}
+        >
           {/* Selected Date Header */}
-          <div className="px-4 py-3 bg-[#EAF2FA] dark:bg-slate-800 border-b border-[#DFE7F0] dark:border-slate-700 flex items-center justify-between gap-2">
-            <div>
-              <div className="text-[11px] font-medium text-[#475569] dark:text-slate-300">
+          <div className="shrink-0 px-4 py-3 bg-[#EAF3FC] dark:bg-slate-800 border-b border-[#D5E1ED] dark:border-slate-700 flex items-center justify-between gap-2">
+            <div className="min-w-0">
+              <div className="text-[11px] font-medium text-[#66788A] dark:text-slate-300">
                 {getWeekdayLabelVN(selectedDayIso)}
                 {selectedDayIso === todayIso ? ' · Hôm nay' : ''}
               </div>
@@ -1996,13 +2544,44 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
             <button
               type="button"
               onClick={() => onOpenCreateModal(selectedDayIso)}
-              className="px-2.5 py-1.5 bg-[#1976D2] hover:bg-[#155A9C] text-white rounded-lg text-xs font-semibold flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+              className="px-3 py-1.5 bg-[#1976D2] hover:bg-[#155A9C] text-white rounded-lg text-xs font-semibold flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors cursor-pointer shadow-xs"
             >
               <Plus className="w-3.5 h-3.5" />
               <span>Đăng ký</span>
             </button>
           </div>
 
+          <div className="flex-1 overflow-y-auto custom-scrollbar">
+          {/* Hospital-Wide Holiday Banner for Selected Date */}
+          {(() => {
+            const selHol = getHolidayForIso(selectedDayIso);
+            if (!selHol) return null;
+            const selHolMeta = getHolidayVisualMeta(selHol.reasonType);
+            const SelHolIcon = selHolMeta.icon;
+            return (
+              <div className={`mx-3.5 mt-3.5 p-3 rounded-lg text-xs flex items-start gap-2.5 ${selHolMeta.bannerBg}`}>
+                <SelHolIcon className="w-4 h-4 shrink-0 mt-0.5" />
+                <div className="min-w-0 space-y-0.5 leading-snug">
+                  <div className="font-bold flex flex-wrap items-center gap-1.5">
+                    <span>{selHol.name}</span>
+                    <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-white/70 dark:bg-black/25">
+                      <CalendarOff className="w-3 h-3" />
+                      {selHolMeta.shortLabel}
+                    </span>
+                  </div>
+                  <div className="text-[11px] opacity-85 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                    <span>{formatHolidayDateRangeLabel(selHol)}</span>
+                    {selHol.symbolCode && (
+                      <span className="font-semibold">· Ký hiệu: {selHol.symbolCode}</span>
+                    )}
+                  </div>
+                  {selHol.note && (
+                    <div className="text-[11px] opacity-85 break-words">{selHol.note}</div>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
           {/* Room Overlap Clinical Warning */}
           {selectedDayRoomWarnings.length > 0 && (
             <div className="mx-3.5 mt-3.5 p-3 rounded-lg bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800/80 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2">
@@ -2019,17 +2598,17 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
           {/* Selected Day Absences List */}
           <div className="p-3.5 space-y-2.5">
             <div className="flex items-center justify-between text-xs">
-              <span className="font-semibold text-[#263445] dark:text-slate-200">
+              <span className="font-semibold text-[#243447] dark:text-slate-200">
                 Nhân sự nghỉ trong ngày
               </span>
-              <span className="font-bold text-[#263445] dark:text-white tabular-nums">
+              <span className="px-2 py-0.5 rounded-full bg-[#EAF3FC] dark:bg-sky-900/60 border border-[#C6DAEE] dark:border-sky-700 font-bold text-[#155A9C] dark:text-sky-200 text-[11px] tabular-nums">
                 {selectedDayLeaves.length} lượt
               </span>
             </div>
 
             {selectedDayLeaves.length === 0 ? (
-              <div className="py-6 px-3 rounded-lg border border-dashed border-[#DFE7F0] dark:border-slate-800 text-center space-y-2">
-                <p className="text-xs text-[#718096] dark:text-slate-400">
+              <div className="py-6 px-3 rounded-lg border border-dashed border-[#D5E1ED] dark:border-slate-700 bg-[#F5F8FC]/60 dark:bg-slate-800/30 text-center space-y-2">
+                <p className="text-xs text-[#66788A] dark:text-slate-400">
                   Không có cán bộ đăng ký nghỉ trong ngày {formatDateCompactVN(selectedDayIso)}. Toàn khoa đủ quân số trực.
                 </p>
                 <button
@@ -2041,7 +2620,13 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
                 </button>
               </div>
             ) : (
-              <div className="space-y-2 max-h-[380px] overflow-y-auto custom-scrollbar pr-0.5">
+              <div
+                className={
+                  calendarView === 'week'
+                    ? 'grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2.5 pr-0.5'
+                    : 'space-y-2.5 pr-0.5'
+                }
+              >
                 {selectedDayLeaves.map((leave) => {
                   const st = getLeaveVisualStyle(leave);
                   const dur = st.durationMeta;
@@ -2068,7 +2653,7 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
                           </span>
                           <div className="min-w-0">
                             <div className="flex items-center gap-1 min-w-0">
-                              <span className={`text-xs font-bold truncate ${st.isRejected ? 'line-through' : ''}`}>
+                              <span className={`text-xs font-bold whitespace-normal break-words ${st.isRejected ? 'line-through' : ''}`}>
                                 {leave.userName}
                               </span>
                               {canEdit && (
@@ -2242,6 +2827,7 @@ export const LeaveCalendarTab: React.FC<LeaveCalendarTabProps> = ({
               </div>
             </div>
           )}
+          </div>
         </aside>
       </div>
       </div>{/* End Desktop & Tablet Calendar Workspace */}

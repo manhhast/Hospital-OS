@@ -15,7 +15,7 @@ import {
   type LeaveSheetAppsScriptConfigState,
 } from '../../services/googleLeaveSheetService';
 import { normalizeUnifiedLeaveRequests } from '../../utils/leaveGoogleSheetFormatter';
-import type { AttendanceLeaveRequest } from '../../types/attendance';
+import type { AttendanceLeaveRequest, AttendancePublicHoliday } from '../../types/attendance';
 import {
   expandIsoRangeToDateEntries,
   mapAttendanceLeaveToCalendarItem,
@@ -178,6 +178,7 @@ const createEmojiSvgDataUri = (emoji: string, bg: string): string => {
 interface StaffManagementViewProps {
   viewModeSection?: 'hr' | 'leave-only';
   onLeaveDataChanged?: () => void;
+  hospitalHolidays?: AttendancePublicHoliday[];
   onShowToast?: (
     title: string,
     message: string,
@@ -189,12 +190,14 @@ interface StaffManagementViewProps {
 export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
   viewModeSection = 'hr',
   onLeaveDataChanged,
+  hospitalHolidays,
   onShowToast,
 }) => {
   const isLeaveOnly = viewModeSection === 'leave-only';
   const [profiles, setProfiles] = useState<StaffProfile[]>([]);
   const [leaveRequests, setLeaveRequests] = useState<LeaveRequest[]>([]);
   const [attendanceLeaveRequests, setAttendanceLeaveRequests] = useState<AttendanceLeaveRequest[]>([]);
+  const [fallbackHospitalHolidays, setFallbackHospitalHolidays] = useState<AttendancePublicHoliday[]>([]);
   const [trainingCourses, setTrainingCourses] = useState<TrainingCourse[]>([]);
   
   const [activeTab, setActiveTab] = useState<'leave' | 'profiles' | 'certificates' | 'training'>(
@@ -597,6 +600,26 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
       unsubAppsScript();
     };
   }, []);
+
+  const hasExternalHolidays = hospitalHolidays !== undefined;
+  useEffect(() => {
+    if (hasExternalHolidays) return;
+    let cancelled = false;
+    const now = new Date();
+    attendanceService
+      .fetchBootstrap(now.getFullYear(), now.getMonth() + 1)
+      .then((data) => {
+        if (!cancelled && Array.isArray(data?.settings?.publicHolidays)) {
+          setFallbackHospitalHolidays(data.settings.publicHolidays);
+        }
+      })
+      .catch(() => {
+        // Non-attendance role or offline fallback
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [hasExternalHolidays]);
 
   const getLocalTodayISO = (): string => {
     const now = new Date();
@@ -2826,6 +2849,7 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
             <LeaveCalendarTab
               leaveRequests={activeLeaveRequests}
               profiles={profiles}
+              hospitalHolidays={hospitalHolidays ?? fallbackHospitalHolidays}
               searchTerm={searchTerm}
               isAdmin={isStrictLeaveAdmin}
               canApproveLeave={canApproveLeave}

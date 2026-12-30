@@ -90,5 +90,121 @@ describe('Telegram & Assistant Briefing Command Routing', () => {
       assert.match(preview.telegramMarkdown, /NGƯỜI NGHỈ/);
     }
   });
-});
 
+  it('includes attendance leave requests (approved & pending) in 11:30 / 13:02 /tomtat reports', async () => {
+    const { generateCompactSummaryReport } = await import('../server/scheduledAlerts');
+
+    const report = await generateCompactSummaryReport({
+      explicitDateISO: '2026-12-30',
+      scheduleTimeHHmm: '11:30',
+      syncModeLabel: 'Đồng bộ Tự động 11:30',
+      dataOverride: {
+        settings: {},
+        tasks: [],
+        equipment: [],
+        documents: [],
+        rooms: [],
+        departments: [],
+        shifts: [],
+        leaveRequests: [
+          {
+            id: 'legacy-1',
+            userId: 'u2',
+            userName: 'Nguyễn Mạnh Hà',
+            userRole: 'Kỹ thuật viên',
+            leaveType: 'Học tập',
+            startDate: '2026-12-30',
+            endDate: '2026-12-30',
+            totalDays: 1,
+            reason: 'Đào tạo',
+            status: 'Đã phê duyệt',
+          } as any,
+        ],
+        attendanceLeaveRequests: [
+          {
+            id: 'alr-1',
+            userId: 'u1',
+            userName: 'Dương Ngọc Nến',
+            department: 'X-Quang',
+            leaveCategory: 'annual_leave',
+            symbolCode: 'P',
+            dates: [{ date: '2026-12-30', duration: 'full' }],
+            totalDays: 1,
+            reason: 'Việc riêng',
+            substituteUserName: 'Trần Văn Huấn',
+            status: 'Approved',
+          } as any,
+          {
+            id: 'alr-2',
+            userId: 'u2',
+            userName: 'Nguyễn Mạnh Hà',
+            department: 'X-Quang',
+            leaveCategory: 'study',
+            symbolCode: 'HT',
+            dates: [{ date: '2026-12-30', duration: 'half_afternoon' }],
+            totalDays: 0.5,
+            reason: 'CME',
+            status: 'Approved',
+          } as any,
+          {
+            id: 'alr-3',
+            userId: 'u3',
+            userName: 'Lê Thị Đã Từ Chối',
+            department: 'Siêu âm',
+            leaveCategory: 'annual_leave',
+            symbolCode: 'P',
+            dates: [{ date: '2026-12-30', duration: 'full' }],
+            totalDays: 1,
+            status: 'Rejected',
+          } as any,
+          {
+            id: 'alr-4',
+            userId: 'u4',
+            userName: 'Phạm Chờ Duyệt',
+            department: 'Nội soi',
+            leaveCategory: 'sick_leave',
+            symbolCode: 'Ô',
+            dates: [{ date: '2026-12-31', duration: 'full' }],
+            totalDays: 1,
+            status: 'Submitted',
+          } as any,
+          {
+            id: 'alr-5',
+            userId: 'u5',
+            userName: 'Trần Nghỉ Việc',
+            department: 'X-Quang',
+            leaveCategory: 'annual_leave',
+            symbolCode: 'P',
+            dates: [{ date: '2026-12-30', duration: 'full' }],
+            totalDays: 1,
+            status: 'Approved',
+          } as any,
+        ],
+        meetings: [],
+        meetingItems: [],
+        users: [],
+        staffProfiles: [
+          {
+            id: 'sp-5',
+            userId: 'u5',
+            fullName: 'Trần Nghỉ Việc',
+            currentStatus: 'Nghỉ việc',
+          } as any,
+        ],
+        liveContext: null,
+        dataSourceNotes: [],
+        dbConfigured: false,
+        dbReachable: false,
+      } as any,
+    });
+
+    assert.match(report.telegramMarkdown, /NGƯỜI NGHỈ \(.*30\/12\/2026: 2 người\)/);
+    assert.match(report.telegramMarkdown, /Dương Ngọc Nến/);
+    assert.match(report.telegramMarkdown, /Trần Văn Huấn/);
+    assert.match(report.telegramMarkdown, /Nguyễn Mạnh Hà/);
+    assert.match(report.telegramMarkdown, /nửa ca chiều/);
+    assert.doesNotMatch(report.telegramMarkdown, /Lê Thị Đã Từ Chối/);
+    assert.doesNotMatch(report.telegramMarkdown, /Trần Nghỉ Việc/);
+    assert.match(report.telegramMarkdown, /Có 1 đơn xin nghỉ đang chờ duyệt/);
+  });
+});

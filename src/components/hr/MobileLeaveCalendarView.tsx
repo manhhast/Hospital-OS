@@ -25,6 +25,8 @@ import {
   Users
 } from 'lucide-react';
 import type { LeaveRequest, StaffProfile } from '../../types/hospital';
+import type { AttendanceHolidayReasonType, AttendancePublicHoliday } from '../../types/attendance';
+import type { HolidayVisualMeta } from './LeaveCalendarTab';
 import { filterActiveStaffDisplayName } from '../../utils/staffStatus';
 import { formatUniqueUnitLabel } from '../../utils/roomDisplay';
 import type { GoogleDriveAuthState } from '../../services/googleDriveService';
@@ -106,6 +108,8 @@ interface MobileLeaveCalendarViewProps {
   formatDateCompactVN: (raw?: string) => string;
   getWeekdayLabelVN: (iso: string) => string;
   getInitials: (fullName?: string) => string;
+  getHolidayForIso?: (iso: string) => AttendancePublicHoliday | null;
+  getHolidayVisualMeta?: (reasonType?: AttendanceHolidayReasonType) => HolidayVisualMeta;
   getLeaveVisualStyle: (leave: LeaveRequest) => {
     label: string;
     icon: React.ComponentType<{ className?: string }>;
@@ -203,6 +207,8 @@ export const MobileLeaveCalendarView: React.FC<MobileLeaveCalendarViewProps> = (
   formatDateCompactVN,
   getWeekdayLabelVN,
   getInitials,
+  getHolidayForIso,
+  getHolidayVisualMeta,
   getLeaveVisualStyle
 }) => {
   const [mobileMode, setMobileMode] = useState<MobileCalendarMode>('agenda');
@@ -773,6 +779,8 @@ export const MobileLeaveCalendarView: React.FC<MobileLeaveCalendarViewProps> = (
             const bucket = weekLeavesMap.get(cell.iso);
             const count = bucket?.items.length || 0;
             const hasPending = Boolean(bucket?.hasPending);
+            const dayHoliday = getHolidayForIso?.(cell.iso) ?? null;
+            const holMeta = dayHoliday && getHolidayVisualMeta ? getHolidayVisualMeta(dayHoliday.reasonType) : null;
 
             return (
               <button
@@ -783,10 +791,13 @@ export const MobileLeaveCalendarView: React.FC<MobileLeaveCalendarViewProps> = (
                   if (mobileMode === 'agenda') setAgendaScope('day');
                 }}
                 aria-pressed={isSelected}
-                aria-label={`${WEEKDAY_LABELS[idx]} ngày ${formatDateShortVN(cell.iso)}, ${count} đơn nghỉ`}
+                aria-label={`${WEEKDAY_LABELS[idx]} ngày ${formatDateShortVN(cell.iso)}${dayHoliday ? `, nghỉ toàn viện: ${dayHoliday.name}` : ''}, ${count} đơn nghỉ`}
+                title={dayHoliday ? `Nghỉ toàn viện: ${dayHoliday.name}` : undefined}
                 className={`min-w-0 min-h-[64px] py-1.5 px-0.5 rounded-lg flex flex-col items-center justify-between transition-colors cursor-pointer ${
                   isSelected
-                    ? 'bg-[#1976D2] text-white shadow-xs ring-2 ring-[#1976D2]/25'
+                    ? `bg-[#1976D2] text-white shadow-xs ring-2 ring-[#1976D2]/25`
+                    : dayHoliday && holMeta
+                    ? `${holMeta.headerBg} ${holMeta.dayText} border border-t-2 ${holMeta.headerTopBorder} ${holMeta.headerBottomBorder}`
                     : isToday
                     ? 'bg-[#EAF4FF] dark:bg-sky-950/70 text-[#155A9C] dark:text-sky-200 border border-[#1976D2]/60 dark:border-sky-500'
                     : cell.isWeekend
@@ -806,7 +817,14 @@ export const MobileLeaveCalendarView: React.FC<MobileLeaveCalendarViewProps> = (
                   {cell.date.getDate()}
                 </span>
 
-                <div className="h-[16px] flex items-center justify-center">
+                <div className="h-[16px] flex items-center justify-center gap-0.5">
+                  {dayHoliday && holMeta && (
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                        isSelected ? 'bg-rose-200' : holMeta.dotBg
+                      }`}
+                    />
+                  )}
                   {count > 0 ? (
                     <span
                       className={`min-w-[18px] h-[16px] px-1 rounded-full text-[10px] font-bold flex items-center justify-center tabular-nums ${
@@ -820,11 +838,13 @@ export const MobileLeaveCalendarView: React.FC<MobileLeaveCalendarViewProps> = (
                       {count}
                     </span>
                   ) : (
-                    <span
-                      className={`w-1.5 h-1.5 rounded-full ${
-                        isToday && !isSelected ? 'bg-[#1976D2]' : 'bg-transparent'
-                      }`}
-                    />
+                    !dayHoliday && (
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full ${
+                          isToday && !isSelected ? 'bg-[#1976D2]' : 'bg-transparent'
+                        }`}
+                      />
+                    )
                   )}
                 </div>
               </button>
@@ -894,6 +914,26 @@ export const MobileLeaveCalendarView: React.FC<MobileLeaveCalendarViewProps> = (
                 </button>
               </div>
 
+              {(() => {
+                const selHol = getHolidayForIso?.(selectedDayIso) ?? null;
+                if (!selHol || !getHolidayVisualMeta) return null;
+                const holMeta = getHolidayVisualMeta(selHol.reasonType);
+                const HolIcon = holMeta.icon;
+                return (
+                  <div className={`mx-3 mt-3 p-3 rounded-lg text-xs flex items-start gap-2 ${holMeta.bannerBg}`}>
+                    <HolIcon className="w-4 h-4 shrink-0 mt-0.5" />
+                    <div className="min-w-0 space-y-0.5 leading-snug">
+                      <div className="font-bold">{selHol.name}</div>
+                      <div className="text-[11px] opacity-85">
+                        {holMeta.label}
+                        {selHol.symbolCode ? ` · Ký hiệu: ${selHol.symbolCode}` : ''}
+                      </div>
+                      {selHol.note && <div className="text-[11px] opacity-85 break-words">{selHol.note}</div>}
+                    </div>
+                  </div>
+                );
+              })()}
+
               {selectedDayRoomWarnings.length > 0 && (
                 <div className="mx-3 mt-3 p-3 rounded-lg bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2">
                   <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
@@ -944,6 +984,9 @@ export const MobileLeaveCalendarView: React.FC<MobileLeaveCalendarViewProps> = (
                 const isToday = cell.iso === todayIso;
                 const isSelected = cell.iso === selectedDayIso;
                 const roomWarnings = getRoomWarningsForLeaves(items);
+                const dayHoliday = getHolidayForIso?.(cell.iso) ?? null;
+                const holMeta = dayHoliday && getHolidayVisualMeta ? getHolidayVisualMeta(dayHoliday.reasonType) : null;
+                const HolIcon = holMeta?.icon;
 
                 return (
                   <section
@@ -958,7 +1001,9 @@ export const MobileLeaveCalendarView: React.FC<MobileLeaveCalendarViewProps> = (
                       type="button"
                       onClick={() => onSelectDay(cell.iso)}
                       className={`w-full px-3.5 py-2.5 flex items-center justify-between gap-2 text-left border-b border-[#DFE7F0] dark:border-slate-700 cursor-pointer ${
-                        isSelected
+                        dayHoliday && holMeta
+                          ? `${holMeta.headerBg} ${holMeta.headerBottomBorder}`
+                          : isSelected
                           ? 'bg-[#EAF4FF] dark:bg-sky-950/70'
                           : isToday
                           ? 'bg-sky-50 dark:bg-sky-950/40'
@@ -970,7 +1015,9 @@ export const MobileLeaveCalendarView: React.FC<MobileLeaveCalendarViewProps> = (
                       <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 min-w-0">
                         <span
                           className={`text-xs font-extrabold uppercase tracking-wide ${
-                            isSelected || isToday
+                            dayHoliday && holMeta
+                              ? holMeta.dayText
+                              : isSelected || isToday
                               ? 'text-[#155A9C] dark:text-sky-300'
                               : 'text-[#263445] dark:text-slate-100'
                           }`}
@@ -980,6 +1027,12 @@ export const MobileLeaveCalendarView: React.FC<MobileLeaveCalendarViewProps> = (
                         {isToday && (
                           <span className="px-1.5 py-0.5 rounded bg-[#1976D2] text-white text-[10px] font-bold">
                             Hôm nay
+                          </span>
+                        )}
+                        {dayHoliday && holMeta && HolIcon && (
+                          <span className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-bold ${holMeta.pillBg}`}>
+                            <HolIcon className="w-3 h-3 shrink-0" />
+                            <span>{dayHoliday.name}</span>
                           </span>
                         )}
                       </div>
@@ -1042,57 +1095,109 @@ export const MobileLeaveCalendarView: React.FC<MobileLeaveCalendarViewProps> = (
                 const items = weekLeavesMap.get(cell.iso)?.items || [];
                 const isToday = cell.iso === todayIso;
                 const isSelected = cell.iso === selectedDayIso;
+                const isSaturday = idx === 5;
+                const isSunday = idx === 6;
+                const dayHoliday = getHolidayForIso?.(cell.iso) ?? null;
+                const holMeta = dayHoliday && getHolidayVisualMeta ? getHolidayVisualMeta(dayHoliday.reasonType) : null;
+                const HolIcon = holMeta?.icon;
 
                 return (
                   <div
                     key={`mwg-${cell.iso}`}
                     onClick={() => onSelectDay(cell.iso)}
                     className={`min-w-[180px] snap-start flex flex-col min-h-[300px] ${
-                      isSelected
-                        ? 'bg-[#FFF8F1] dark:bg-orange-950/20'
-                        : cell.isWeekend
-                        ? 'bg-[#F5F8FC] dark:bg-slate-800/45'
+                      dayHoliday && holMeta
+                        ? `${holMeta.cellBg} ${isSelected ? 'ring-2 ring-inset ring-[#1976D2]' : ''}`
+                        : isSelected
+                        ? 'bg-[#E6F2FE]/80 dark:bg-sky-950/35'
+                        : isToday
+                        ? 'bg-[#F0F7FF] dark:bg-sky-950/25'
+                        : isSunday
+                        ? 'bg-[#E8F1FA] dark:bg-sky-950/30'
+                        : isSaturday
+                        ? 'bg-[#EFF6FC] dark:bg-slate-800/50'
                         : 'bg-white dark:bg-[#162033]'
                     }`}
                   >
                     {/* Column Header */}
                     <div
-                      className={`px-3 py-2.5 border-b border-[#DFE7F0] dark:border-slate-700 flex items-center justify-between gap-2 ${
-                        isSelected
-                          ? 'bg-[#FFE4C4] dark:bg-orange-950/60'
+                      className={`px-3 py-2.5 border-b border-t-[3px] flex items-center justify-between gap-2 ${
+                        isToday && isSelected
+                          ? `bg-[#155A9C] text-white ${dayHoliday && holMeta ? holMeta.headerTopBorder : 'border-t-transparent'} border-b-[#0F4680]`
                           : isToday
-                          ? 'bg-[#EAF4FF] dark:bg-sky-900/60'
-                          : 'bg-[#EAF2FA] dark:bg-slate-800/80'
+                          ? `bg-[#1976D2] text-white ${dayHoliday && holMeta ? holMeta.headerTopBorder : 'border-t-transparent'} border-b-[#155A9C]`
+                          : dayHoliday && holMeta
+                          ? `${holMeta.headerBg} ${holMeta.headerTopBorder} ${holMeta.headerBottomBorder}`
+                          : isSelected
+                          ? 'bg-[#CBE4FF] dark:bg-sky-900/75 border-t-transparent border-b-[#90C2F7]'
+                          : isSunday
+                          ? 'bg-[#D6E7F7] dark:bg-sky-900/50 border-t-[#1976D2] border-b-[#DFE7F0] dark:border-b-slate-700'
+                          : isSaturday
+                          ? 'bg-[#E2EEF9] dark:bg-slate-700/70 border-t-[#64B5F6] border-b-[#DFE7F0] dark:border-b-slate-700'
+                          : 'bg-[#EAF3FC] dark:bg-slate-800/80 border-t-transparent border-b-[#DFE7F0] dark:border-b-slate-700'
                       }`}
                     >
                       <div className="min-w-0">
                         <div
                           className={`text-xs font-bold truncate ${
-                            isSelected
-                              ? 'text-[#C2410C] dark:text-orange-300'
-                              : isToday
+                            isToday
+                              ? 'text-white'
+                              : dayHoliday && holMeta
+                              ? holMeta.dayText
+                              : isSelected
                               ? 'text-[#155A9C] dark:text-sky-200'
+                              : isSunday
+                              ? 'text-[#0F4680] dark:text-sky-200'
+                              : isSaturday
+                              ? 'text-[#155A9C] dark:text-sky-300'
                               : 'text-[#263445] dark:text-slate-100'
                           }`}
                         >
                           {WEEKDAY_LABELS[idx]}
                         </div>
-                        <div className="text-[11px] font-medium text-[#475569] dark:text-slate-300 tabular-nums">
+                        <div
+                          className={`text-[11px] font-medium tabular-nums whitespace-nowrap ${
+                            isToday
+                              ? 'text-white/95'
+                              : dayHoliday && holMeta
+                              ? `${holMeta.dayText} opacity-85`
+                              : 'text-[#475569] dark:text-slate-300'
+                          }`}
+                        >
                           {formatDateCompactVN(cell.iso)}
                           {isToday ? ' · Hôm nay' : ''}
                         </div>
                       </div>
-                      <span className="min-w-[22px] h-[22px] px-1.5 rounded-full bg-white/80 dark:bg-slate-900/70 text-[11px] font-bold text-[#1E293B] dark:text-white flex items-center justify-center tabular-nums shrink-0">
+                      <span
+                        className={`min-w-[22px] h-[22px] px-1.5 rounded-full text-[11px] font-bold flex items-center justify-center tabular-nums shrink-0 ${
+                          isToday
+                            ? 'bg-white/25 text-white'
+                            : isSelected
+                            ? 'bg-[#1976D2] text-white'
+                            : 'bg-white/85 dark:bg-slate-900/70 text-[#155A9C] dark:text-sky-200'
+                        }`}
+                      >
                         {items.length}
                       </span>
                     </div>
 
                     {/* Cards inside 180px-wide column */}
                     <div className="flex-1 p-2 space-y-2">
+                      {dayHoliday && holMeta && HolIcon && (
+                        <div className={`px-2 py-1.5 rounded-lg text-[11px] space-y-0.5 ${holMeta.bannerBg}`}>
+                          <div className="flex items-start gap-1.5 font-bold leading-snug">
+                            <HolIcon className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                            <span className="break-normal [overflow-wrap:break-word]">{dayHoliday.name}</span>
+                          </div>
+                          {dayHoliday.note && (
+                            <div className="text-[10px] opacity-80 leading-snug">{dayHoliday.note}</div>
+                          )}
+                        </div>
+                      )}
                       {items.length === 0 ? (
                         <div className="h-32 flex items-center justify-center text-center px-2">
                           <span className="text-xs text-[#64748B] dark:text-slate-400">
-                            Đủ quân số trực
+                            {dayHoliday ? 'Ngày nghỉ toàn viện' : 'Đủ quân số trực'}
                           </span>
                         </div>
                       ) : (
@@ -1106,6 +1211,8 @@ export const MobileLeaveCalendarView: React.FC<MobileLeaveCalendarViewProps> = (
                           const multiInfo = range
                             ? getMultiDayProgress(range.startIso, range.endIso, cell.iso)
                             : null;
+                          const deptLabel =
+                            staff?.room || staff?.departmentSection || leave.userRole;
 
                           return (
                             <div
@@ -1116,27 +1223,55 @@ export const MobileLeaveCalendarView: React.FC<MobileLeaveCalendarViewProps> = (
                               }}
                               className={`p-2.5 rounded-lg border space-y-1.5 cursor-pointer box-border min-w-0 ${st.bar}`}
                             >
-                              <div className="flex items-start gap-2 min-w-0">
-                                <span
-                                  className={`w-6 h-6 rounded-full text-[10px] font-bold flex items-center justify-center shrink-0 mt-0.5 ${st.avatar}`}
-                                >
-                                  {getInitials(leave.userName)}
-                                </span>
-                                <div className="min-w-0 flex-1">
-                                  <div
-                                    className={`text-[13px] font-bold leading-snug text-[#1E293B] dark:text-white break-words ${
-                                      st.isRejected ? 'line-through opacity-75' : ''
-                                    }`}
+                              {/* Row 1: Avatar + Status + Edit Button */}
+                              <div className="flex items-center justify-between gap-1.5 min-w-0">
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  <span
+                                    className={`w-6 h-6 rounded-full text-[10px] font-bold flex items-center justify-center shrink-0 ${st.avatar}`}
                                   >
-                                    {leave.userName}
-                                  </div>
-                                  <div className={`text-[11px] truncate ${st.subText}`}>
-                                    {staff?.room || staff?.departmentSection || leave.userRole}
-                                  </div>
+                                    {getInitials(leave.userName)}
+                                  </span>
+                                  <span
+                                    className={`inline-flex items-center gap-1 text-[10.5px] font-semibold min-w-0 whitespace-nowrap ${st.textClass}`}
+                                  >
+                                    <StatusIcon className="w-3.5 h-3.5 shrink-0" />
+                                    <span className="truncate">{st.label}</span>
+                                  </span>
                                 </div>
+
+                                {canEdit && (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      onOpenEditModal?.(leave);
+                                    }}
+                                    aria-label={`Chỉnh sửa đơn nghỉ của ${leave.userName}`}
+                                    className="min-w-[30px] min-h-[30px] rounded-md bg-white/80 dark:bg-slate-900/70 hover:bg-white dark:hover:bg-slate-800 border border-black/10 dark:border-white/15 flex items-center justify-center text-[#155A9C] dark:text-sky-300 cursor-pointer shrink-0"
+                                  >
+                                    <Pencil className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
                               </div>
 
-                              <div className="flex flex-wrap items-center gap-1 text-[11px]">
+                              {/* Row 2: Full-width horizontal employee name */}
+                              <div className="space-y-0.5 min-w-0">
+                                <div
+                                  className={`text-[13px] font-bold leading-snug text-[#1E293B] dark:text-white break-normal [overflow-wrap:break-word] ${
+                                    st.isRejected ? 'line-through opacity-75' : ''
+                                  }`}
+                                >
+                                  {leave.userName}
+                                </div>
+                                {deptLabel && (
+                                  <div className={`text-[11px] leading-tight break-normal [overflow-wrap:break-word] ${st.subText}`}>
+                                    {deptLabel}
+                                  </div>
+                                )}
+                              </div>
+
+                              {/* Row 3: Leave type & duration */}
+                              <div className="flex flex-wrap items-center gap-1 text-[11px] pt-1 border-t border-black/5 dark:border-white/10">
                                 <span className="font-semibold">{leave.leaveType}</span>
                                 <span className="tabular-nums opacity-80">({leave.totalDays || 1}N)</span>
                                 {dur.isHalfDay && (
@@ -1151,27 +1286,6 @@ export const MobileLeaveCalendarView: React.FC<MobileLeaveCalendarViewProps> = (
                                   {formatDateCompactVN(leave.startDate)} → {formatDateCompactVN(leave.endDate)} · N{multiInfo.dayIndex}/{multiInfo.spanDays}
                                 </div>
                               )}
-
-                              <div className="flex items-center justify-between gap-1 pt-0.5">
-                                <span className={`inline-flex items-center gap-1 text-[11px] font-semibold ${st.textClass}`}>
-                                  <StatusIcon className="w-3.5 h-3.5 shrink-0" />
-                                  <span>{st.label}</span>
-                                </span>
-
-                                {canEdit && (
-                                  <button
-                                    type="button"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      onOpenEditModal?.(leave);
-                                    }}
-                                    aria-label={`Chỉnh sửa đơn nghỉ của ${leave.userName}`}
-                                    className="min-w-[32px] min-h-[32px] rounded-md bg-white/80 dark:bg-slate-900/70 hover:bg-white dark:hover:bg-slate-800 border border-black/10 dark:border-white/15 flex items-center justify-center text-[#155A9C] dark:text-sky-300 cursor-pointer shrink-0"
-                                  >
-                                    <Pencil className="w-3.5 h-3.5" />
-                                  </button>
-                                )}
-                              </div>
                             </div>
                           );
                         })

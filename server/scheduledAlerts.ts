@@ -3365,7 +3365,56 @@ function getActiveStaffAndLeaves(data: ResolvedHospitalDataset) {
   const activeLeaveRequests = data.leaveRequests.filter(
     (l) => l && !inactiveNames.has(String(l.userName || "").trim().toLowerCase())
   );
-  return { activeStaff, activeLeaveRequests };
+  const activeAttendanceLeaveRequests = (data.attendanceLeaveRequests || []).filter(
+    (l) => l && !inactiveNames.has(String(l.userName || "").trim().toLowerCase())
+  );
+  return { activeStaff, activeLeaveRequests, activeAttendanceLeaveRequests };
+}
+
+function collectUnifiedPendingLeaves(
+  activeLeaveRequests: LeaveRequest[],
+  activeAttendanceLeaveRequests: AttendanceLeaveRequest[]
+): Array<{ userName: string; leaveType: string; startDate: string; endDate: string }> {
+  const seen = new Set<string>();
+  const out: Array<{ userName: string; leaveType: string; startDate: string; endDate: string }> = [];
+
+  for (const alr of activeAttendanceLeaveRequests) {
+    if (!alr || !alr.userName || alr.status !== "Submitted") continue;
+    const sortedDates = Array.isArray(alr.dates)
+      ? alr.dates
+          .map((d) => String(d?.date || "").trim().slice(0, 10))
+          .filter(Boolean)
+          .sort()
+      : [];
+    const startDate = sortedDates[0] || "";
+    const endDate = sortedDates[sortedDates.length - 1] || startDate;
+    const key = `${alr.userName.trim().toLowerCase()}|${startDate}|${endDate}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      userName: alr.userName.trim(),
+      leaveType: mapAttendanceCategoryLabel(alr.leaveCategory, alr.symbolCode || "P"),
+      startDate,
+      endDate,
+    });
+  }
+
+  for (const lr of activeLeaveRequests) {
+    if (!lr || !lr.userName || lr.status !== "Chờ duyệt") continue;
+    const startDate = String(lr.startDate || "").trim().slice(0, 10);
+    const endDate = String(lr.endDate || startDate).trim().slice(0, 10);
+    const key = `${lr.userName.trim().toLowerCase()}|${startDate}|${endDate}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      userName: lr.userName.trim(),
+      leaveType: lr.leaveType,
+      startDate,
+      endDate,
+    });
+  }
+
+  return out;
 }
 
 function scanStaffCertificateAlertsForDate(
@@ -3554,10 +3603,19 @@ export async function generateCompactSummaryReport(params: {
     isTaskInAdvanceNoticeWindow(t, opsDateISO)
   ).length;
 
-  // Compact leave summary
-  const { activeLeaveRequests } = getActiveStaffAndLeaves(data);
-  const leaveList = collectLeaveForDate(activeLeaveRequests, data.shifts, opsDateISO);
-  const pendingLeaveCount = activeLeaveRequests.filter((l) => l.status === "Chờ duyệt").length;
+  // Compact leave summary (unified: attendance leave requests + HR leave requests + shifts)
+  const { activeLeaveRequests, activeAttendanceLeaveRequests } = getActiveStaffAndLeaves(data);
+  const leaveList = collectLeaveForDate(
+    activeLeaveRequests,
+    data.shifts,
+    opsDateISO,
+    activeAttendanceLeaveRequests,
+    data.staffProfiles
+  );
+  const pendingLeaveCount = collectUnifiedPendingLeaves(
+    activeLeaveRequests,
+    activeAttendanceLeaveRequests
+  ).length;
 
   const extraLines: string[] = [];
 
@@ -3939,11 +3997,20 @@ export async function generateFullBriefingReport(params: {
   const opsIsToday = opsDateISO === vnNow.dateISO;
 
   // Operational data
-  const { activeStaff, activeLeaveRequests } = getActiveStaffAndLeaves(data);
+  const { activeStaff, activeLeaveRequests, activeAttendanceLeaveRequests } = getActiveStaffAndLeaves(data);
   const certAlerts = scanStaffCertificateAlertsForDate(activeStaff, opsDateISO, 30);
   const dutyList = collectOnDutyForDate(data.shifts, opsDateISO);
-  const leaveList = collectLeaveForDate(activeLeaveRequests, data.shifts, opsDateISO);
-  const pendingLeaves = activeLeaveRequests.filter((l) => l.status === "Chờ duyệt");
+  const leaveList = collectLeaveForDate(
+    activeLeaveRequests,
+    data.shifts,
+    opsDateISO,
+    activeAttendanceLeaveRequests,
+    data.staffProfiles
+  );
+  const pendingLeaves = collectUnifiedPendingLeaves(
+    activeLeaveRequests,
+    activeAttendanceLeaveRequests
+  );
 
   const eqScan = scanEquipmentAlertsForDate(data.equipment, opsDateISO, 30);
   const eqExpiredComplianceCount = eqScan.expiringAlerts.filter((e) => e.daysRemaining < 0).length;
