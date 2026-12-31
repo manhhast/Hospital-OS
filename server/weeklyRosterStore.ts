@@ -3,7 +3,6 @@ import os from "os";
 import path from "path";
 import type { Express, Request, Response } from "express";
 import type { Pool } from "pg";
-import { markFallbackWrite } from "./dbSyncSignal";
 import type {
   WeeklyRosterConfigState,
   WeeklyRosterDayUpdate,
@@ -122,11 +121,6 @@ async function ensurePgSchema(pool: Pool): Promise<void> {
   await pgSchemaReady;
 }
 
-export async function ensureWeeklyRosterSchemaOnPool(pool: Pool): Promise<void> {
-  pgSchemaReady = null;
-  await ensurePgSchema(pool);
-}
-
 async function loadStoreState(pool: Pool | null): Promise<WeeklyRosterStoreData> {
   if (!pool) {
     return loadFileStore();
@@ -196,7 +190,6 @@ async function saveStoreState(
       JSON.stringify(updated.overrides || {}),
     ]
   );
-  markFallbackWrite("weekly_roster", "his_weekly_roster_state");
   return updated;
 }
 

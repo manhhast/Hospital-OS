@@ -33,7 +33,7 @@ export interface DatabaseSyncReport {
   error?: string;
 }
 
-export interface SyncTableSpec {
+interface SyncTableSpec {
   table: string;
   primaryKeys: readonly string[];
   columns: readonly string[];
@@ -43,27 +43,7 @@ export interface SyncTableSpec {
   insertOnly?: boolean;
   batchSize?: number;
   excludeMetaPrefixes?: readonly string[];
-  protectedMetaKeys?: readonly string[];
 }
-
-/**
- * Ephemeral app_meta prefixes that must never be replicated across databases.
- */
-export const EXCLUDED_APP_META_PREFIXES: readonly string[] = [
-  "telegram_poll_lease_",
-  "tg_upd_",
-];
-
-/**
- * Security-sensitive / DB-local app_meta keys protected from automatic overwrite.
- * Overwriting session_secret or revocation/lock state would invalidate active user logins.
- */
-export const PROTECTED_APP_META_KEYS: readonly string[] = [
-  "session_secret",
-  "session_revocation_state_v1",
-  "session_lock_state_v1",
-  "normalized_migration_v1",
-];
 
 /**
  * Static allowlist of all application PostgreSQL tables synchronized between Neon & Supabase.
@@ -108,8 +88,7 @@ export const SYNC_TABLE_SPECS: readonly SyncTableSpec[] = [
     primaryKeys: ["meta_key"],
     columns: ["meta_key", "meta_value", "updated_at"],
     updatedAtTsColumn: "updated_at",
-    excludeMetaPrefixes: EXCLUDED_APP_META_PREFIXES,
-    protectedMetaKeys: PROTECTED_APP_META_KEYS,
+    excludeMetaPrefixes: ["telegram_poll_lease_"],
     batchSize: 50,
   },
   {
@@ -690,15 +669,9 @@ async function listTableColumns(pool: Pool, tableName: string): Promise<Set<stri
 }
 
 function shouldSkipRow(spec: SyncTableSpec, row: Record<string, unknown>): boolean {
-  if (spec.table !== "app_meta") return false;
+  if (!spec.excludeMetaPrefixes?.length || spec.table !== "app_meta") return false;
   const key = String(row.meta_key || "");
-  if (spec.excludeMetaPrefixes?.some((prefix) => key.startsWith(prefix))) {
-    return true;
-  }
-  if (spec.protectedMetaKeys?.includes(key)) {
-    return true;
-  }
-  return false;
+  return spec.excludeMetaPrefixes.some((prefix) => key.startsWith(prefix));
 }
 
 /**

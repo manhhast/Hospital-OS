@@ -5,13 +5,10 @@ import {
   ArrowRight,
   CheckCircle2,
   Database,
-  GitCompare,
-  History,
   RefreshCw,
   ShieldCheck,
 } from 'lucide-react';
 import { postgresSyncService } from '../../services/postgresSyncService';
-import { DatabaseSyncWizardModal, type DbSyncDirection } from './DatabaseSyncWizardModal';
 
 type DbProviderLabel = 'Neon' | 'Supabase' | 'PostgreSQL' | 'none';
 type DbActiveRole = 'primary' | 'fallback' | 'none';
@@ -54,10 +51,6 @@ interface FailoverStatusResponse {
   lastFailoverAtMs: number | null;
   lastFailoverReason: string | null;
   pendingSyncToPrimary: boolean;
-  primaryRecoveredAwaitingReview?: boolean;
-  lastFallbackWriteMs?: number | null;
-  lastFallbackWriteGroup?: string | null;
-  recoveredDetectedAtMs?: number | null;
   syncInProgress: boolean;
   lastSyncReport: DatabaseSyncReport | null;
 }
@@ -72,12 +65,6 @@ export const DualDatabaseFailoverCard: React.FC = () => {
   const [loading, setLoading] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [message, setMessage] = useState<{ type: 'ok' | 'warn' | 'err'; text: string } | null>(null);
-  const [wizardState, setWizardState] = useState<{
-    open: boolean;
-    direction: DbSyncDirection;
-    initialStep: number;
-    tab: 'wizard' | 'history';
-  }>({ open: false, direction: 'fallback_to_primary', initialStep: 1, tab: 'wizard' });
 
   const loadStatus = useCallback(async () => {
     setLoading(true);
@@ -111,15 +98,10 @@ export const DualDatabaseFailoverCard: React.FC = () => {
       });
       const data = await res.json().catch(() => null);
       if (data?.status) setStatus(data.status as FailoverStatusResponse);
-      if (data?.awaitingReview) {
-        setMessage({
-          type: 'warn',
-          text: 'Neon đã hoạt động lại! Hệ thống KHÔNG tự động ghi đè để bảo vệ dữ liệu đang có trên Supabase. Hãy mở Trình đối chiếu 9 bước để xem chênh lệch và xác nhận.',
-        });
-      } else if (data?.recovered) {
+      if (data?.recovered) {
         setMessage({
           type: 'ok',
-          text: 'Neon đã hoạt động lại (không có dữ liệu chờ đồng bộ từ Supabase) và đã chuyển về nguồn chính.',
+          text: 'Neon đã hoạt động lại! Hệ thống đã đồng bộ dữ liệu từ Supabase về Neon và chuyển lại nguồn chính.',
         });
       } else if (data?.primaryReachable) {
         setMessage({
@@ -134,6 +116,41 @@ export const DualDatabaseFailoverCard: React.FC = () => {
       }
     } catch {
       setMessage({ type: 'err', text: 'Không thể gửi yêu cầu kiểm tra Neon.' });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleSync = async (direction: 'fallback_to_primary' | 'primary_to_fallback') => {
+    setBusyAction(direction);
+    setMessage(null);
+    try {
+      const res = await fetch('/api/admin/db-failover/sync', {
+        method: 'POST',
+        headers: {
+          ...postgresSyncService.getAuthHeaders(),
+          'Content-Type': 'application/json',
+        },
+        credentials: 'include',
+        body: JSON.stringify({ direction }),
+      });
+      const data = await res.json().catch(() => null);
+      if (data?.status) setStatus(data.status as FailoverStatusResponse);
+      if (data?.success && data?.report) {
+        const label =
+          direction === 'fallback_to_primary' ? 'Supabase → Neon' : 'Neon → Supabase';
+        setMessage({
+          type: 'ok',
+          text: `Đồng bộ ${label} hoàn tất: quét ${data.report.totalScanned} bản ghi, cập nhật ${data.report.totalUpserted}, giữ nguyên ${data.report.totalSkipped}.`,
+        });
+      } else {
+        setMessage({
+          type: 'err',
+          text: data?.error || 'Đồng bộ chưa thành công. Vui lòng kiểm tra trạng thái 2 cơ sở dữ liệu.',
+        });
+      }
+    } catch {
+      setMessage({ type: 'err', text: 'Lỗi kết nối khi thực hiện đồng bộ.' });
     } finally {
       setBusyAction(null);
     }
@@ -161,7 +178,7 @@ export const DualDatabaseFailoverCard: React.FC = () => {
           type: 'ok',
           text:
             mode === 'auto'
-              ? 'Đã bật chế độ Tự động (ưu tiên Neon, tự chuyển Supabase khi hết hạn mức; khi Neon mở lại sẽ cảnh báo để bạn đối chiếu trước khi đồng bộ).'
+              ? 'Đã bật chế độ Tự động (ưu tiên Neon, tự chuyển Supabase khi hết hạn mức và tự đồng bộ lại).'
               : mode === 'fallback'
               ? 'Đã chuyển tạm sang dùng Supabase.'
               : 'Đã chuyển về ưu tiên Neon.',
@@ -270,37 +287,11 @@ export const DualDatabaseFailoverCard: React.FC = () => {
             </div>
           </div>
 
-          {status.primaryRecoveredAwaitingReview && (
-            <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/50 border border-amber-300 dark:border-amber-700 flex flex-wrap items-center justify-between gap-2.5 text-xs text-amber-900 dark:text-amber-100">
-              <div className="flex items-start gap-2 flex-1 min-w-[220px]">
-                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600" />
-                <div>
-                  <strong>Neon đã phục hồi — đang chờ Quản trị viên đối chiếu!</strong> Hệ thống tạm giữ Supabase để không làm mất dữ liệu phát sinh và <strong>không tự động ghi đè</strong>.
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() =>
-                  setWizardState({
-                    open: true,
-                    direction: 'fallback_to_primary',
-                    initialStep: 2,
-                    tab: 'wizard',
-                  })
-                }
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-bold"
-              >
-                <GitCompare className="w-3.5 h-3.5" />
-                Kiểm tra chênh lệch ngay
-              </button>
-            </div>
-          )}
-
-          {status.pendingSyncToPrimary && !status.primaryRecoveredAwaitingReview && (
+          {status.pendingSyncToPrimary && (
             <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 flex items-start gap-2 text-xs text-amber-800 dark:text-amber-200">
               <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
               <div>
-                <strong>Có dữ liệu mới đang lưu trên Supabase</strong>{status.lastFallbackWriteGroup ? ` (gần nhất: ${status.lastFallbackWriteGroup})` : ''} — khi Neon mở lại, hệ thống sẽ <strong>cảnh báo để bạn kiểm tra chênh lệch và xác nhận</strong> trước khi đồng bộ (không tự động ghi đè).
+                <strong>Có dữ liệu mới đang lưu tạm trên Supabase</strong> — ngay khi Neon mở lại hạn mức, hệ thống sẽ tự động gộp dữ liệu mới nhất từ Supabase về Neon trước khi chuyển lại nguồn chính.
               </div>
             </div>
           )}
@@ -313,7 +304,7 @@ export const DualDatabaseFailoverCard: React.FC = () => {
               <ol className="list-decimal list-inside space-y-0.5 leading-relaxed">
                 <li>Tạo dự án PostgreSQL miễn phí trên <strong>supabase.com</strong> và sao chép chuỗi kết nối Session/Transaction Pooler (<code className="font-mono">postgresql://...</code>).</li>
                 <li>Thêm biến môi trường <code className="px-1.5 py-0.5 rounded bg-white dark:bg-slate-800 font-mono font-bold border border-sky-200 dark:border-slate-700">SUPABASE_DATABASE_URL</code> vào mục <strong>Secrets</strong> trên máy chủ.</li>
-                <li>Khởi động lại ứng dụng: khi Neon hết hạn mức, hệ thống tự chuyển sang Supabase; khi Neon mở lại sẽ cảnh báo để bạn đối chiếu theo từng nhóm/tháng trước khi đồng bộ về Neon.</li>
+                <li>Khởi động lại ứng dụng: khi Neon hết hạn mức, hệ thống tự chuyển sang Supabase và khi Neon mở lại sẽ tự đồng bộ ngược dữ liệu mới nhất về Neon.</li>
               </ol>
             </div>
           )}
@@ -356,49 +347,20 @@ export const DualDatabaseFailoverCard: React.FC = () => {
               <button
                 type="button"
                 disabled={!status.primary.configured || !status.fallback.configured || Boolean(busyAction)}
-                onClick={() =>
-                  setWizardState({
-                    open: true,
-                    direction: 'fallback_to_primary',
-                    initialStep: 1,
-                    tab: 'wizard',
-                  })
-                }
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11.5px] font-bold rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white disabled:opacity-40"
+                onClick={() => void handleSync('fallback_to_primary')}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11.5px] font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white disabled:opacity-40"
               >
-                <GitCompare className="w-3.5 h-3.5" />
-                Đối chiếu &amp; Đồng bộ 9 bước (Supabase → Neon)
+                <ArrowRight className="w-3.5 h-3.5" />
+                {busyAction === 'fallback_to_primary' ? 'Đang đồng bộ...' : 'Đồng bộ Supabase → Neon'}
               </button>
               <button
                 type="button"
                 disabled={!status.primary.configured || !status.fallback.configured || Boolean(busyAction)}
-                onClick={() =>
-                  setWizardState({
-                    open: true,
-                    direction: 'primary_to_fallback',
-                    initialStep: 1,
-                    tab: 'wizard',
-                  })
-                }
+                onClick={() => void handleSync('primary_to_fallback')}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11.5px] font-semibold rounded-lg border border-sky-200 bg-sky-50 hover:bg-sky-100 text-sky-800 dark:border-sky-800 dark:bg-sky-950/60 dark:text-sky-200 disabled:opacity-40"
               >
                 <ArrowRight className="w-3.5 h-3.5" />
-                Sao lưu có kiểm soát (Neon → Supabase)
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  setWizardState({
-                    open: true,
-                    direction: 'fallback_to_primary',
-                    initialStep: 1,
-                    tab: 'history',
-                  })
-                }
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11.5px] font-semibold rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
-              >
-                <History className="w-3.5 h-3.5" />
-                Lịch sử &amp; Sao lưu
+                {busyAction === 'primary_to_fallback' ? 'Đang sao lưu...' : 'Sao lưu Neon → Supabase'}
               </button>
             </div>
           </div>
@@ -447,15 +409,6 @@ export const DualDatabaseFailoverCard: React.FC = () => {
           )}
         </>
       )}
-
-      <DatabaseSyncWizardModal
-        isOpen={wizardState.open}
-        initialDirection={wizardState.direction}
-        initialStep={wizardState.initialStep}
-        initialTab={wizardState.tab}
-        onClose={() => setWizardState((prev) => ({ ...prev, open: false }))}
-        onStatusUpdated={() => void loadStatus()}
-      />
     </div>
   );
 };

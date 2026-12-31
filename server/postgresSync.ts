@@ -59,26 +59,6 @@ import {
 } from "./normalizedStore";
 import { dataTransferMonitor, estimateJsonBytes } from "./dataTransferMonitor";
 import { serverReadCache } from "./serverReadCache";
-import { markFallbackWrite, registerFallbackWriteHandler } from "./dbSyncSignal";
-import {
-  buildDatabaseDiffReport,
-  createTargetSnapshot,
-  ensureSyncControlTables,
-  executeControlledDatabaseSync,
-  inspectDatabaseConnection,
-  listSnapshots,
-  listSyncHistory,
-  loadPersistedSyncState,
-  restoreFromSnapshot,
-  savePersistedSyncState,
-  SYNC_DATA_GROUPS,
-  withDbSyncAdvisoryLock,
-  type ConflictResolutionChoice,
-  type DbConnectionHealth,
-  type GroupSyncStrategy,
-  type SyncGroupExecutionOption,
-  type SyncGroupId,
-} from "./dbSyncEngine";
 
 export const ALLOWED_CLOUD_BUCKETS = new Set<string>([
   "tasks",
@@ -179,72 +159,10 @@ let cachedSessionSecret: string | null = null;
 let lastFailoverAtMs: number | null = null;
 let lastFailoverReason: string | null = null;
 let pendingFallbackSyncToPrimary = false;
-let lastFallbackWriteMs: number | null = null;
-let lastFallbackWriteGroup: string | null = null;
-let recoveredDetectedAtMs: number | null = null;
-let recoveredCheck: DbConnectionHealth | null = null;
-let recoveryDismissedAtMs: number | null = null;
-let hydratedSyncStatePoolRef: Pool | null = null;
-let persistStateTimer: NodeJS.Timeout | null = null;
 let lastSyncReport: DatabaseSyncReport | null = null;
 let activeSyncInProgress = false;
 let primaryProbeTimer: NodeJS.Timeout | null = null;
 const poolSwitchListeners = new Set<() => void>();
-
-function schedulePersistSyncState(targetPool?: Pool | null): void {
-  const pool = targetPool ?? (activeDbRole === "fallback" ? getFallbackPool() : getPrimaryPool());
-  if (!pool) return;
-  if (persistStateTimer) return;
-  persistStateTimer = setTimeout(() => {
-    persistStateTimer = null;
-    void savePersistedSyncState(pool, {
-      activeMode: dbSwitchMode,
-      pendingFallbackSync: pendingFallbackSyncToPrimary,
-      lastFallbackWriteMs,
-      lastFallbackWriteGroup,
-      lastFailoverAtMs,
-      lastFailoverReason,
-      recoveredDetectedAtMs,
-      recoveredCheck,
-      recoveryDismissedAtMs,
-    });
-  }, 500);
-  persistStateTimer.unref();
-}
-
-async function hydrateSyncStateFromPool(pool: Pool): Promise<void> {
-  if (hydratedSyncStatePoolRef === pool) return;
-  hydratedSyncStatePoolRef = pool;
-  const saved = await loadPersistedSyncState(pool);
-  if (!saved) return;
-  if (saved.pendingFallbackSync) {
-    pendingFallbackSyncToPrimary = true;
-  }
-  if (saved.lastFallbackWriteMs && (!lastFallbackWriteMs || saved.lastFallbackWriteMs > lastFallbackWriteMs)) {
-    lastFallbackWriteMs = saved.lastFallbackWriteMs;
-    lastFallbackWriteGroup = saved.lastFallbackWriteGroup;
-  }
-  if (saved.lastFailoverAtMs && !lastFailoverAtMs) {
-    lastFailoverAtMs = saved.lastFailoverAtMs;
-    lastFailoverReason = saved.lastFailoverReason;
-  }
-  if (saved.recoveredDetectedAtMs && !recoveredDetectedAtMs) {
-    recoveredDetectedAtMs = saved.recoveredDetectedAtMs;
-    recoveredCheck = saved.recoveredCheck;
-  }
-  if (saved.recoveryDismissedAtMs && !recoveryDismissedAtMs) {
-    recoveryDismissedAtMs = saved.recoveryDismissedAtMs;
-  }
-}
-
-registerFallbackWriteHandler((groupKey) => {
-  if (activeDbRole === "fallback" && getExternalDatabaseUrl()) {
-    pendingFallbackSyncToPrimary = true;
-    lastFallbackWriteMs = Date.now();
-    lastFallbackWriteGroup = groupKey;
-    schedulePersistSyncState(getFallbackPool());
-  }
-});
 
 export function onActivePoolSwitched(cb: () => void): () => void {
   poolSwitchListeners.add(cb);
@@ -465,9 +383,6 @@ function broadcastPostgresChange(pool: Pool, evt: PostgresLiveChangeEvent): void
     evt.type !== "telegram_takeover"
   ) {
     pendingFallbackSyncToPrimary = true;
-    lastFallbackWriteMs = Date.now();
-    lastFallbackWriteGroup = evt.key || evt.type;
-    schedulePersistSyncState(getFallbackPool());
   }
   if (evt.type !== "telegram_takeover") {
     invalidateCacheForChangeEvent(fullEvent);
@@ -593,8 +508,6 @@ function activateFallbackRole(reason: string): boolean {
     lastFailoverReason = reason;
     if (getExternalDatabaseUrl()) {
       pendingFallbackSyncToPrimary = true;
-      lastFallbackWriteMs = lastFallbackWriteMs || Date.now();
-      schedulePersistSyncState(fb);
     }
     notifyPoolSwitched();
     const ep = summarizeDbEndpoint(getFallbackDatabaseUrl());
@@ -716,8 +629,8 @@ async function runDatabaseSync(direction: DbSyncDirection): Promise<DatabaseSync
 
   activeSyncInProgress = true;
   try {
-    await ensureAll24DomainTablesOnPool(sourcePool);
-    await ensureAll24DomainTablesOnPool(targetPool);
+    await ensureCoreSchemaOnPool(sourcePool);
+    await ensureCoreSchemaOnPool(targetPool);
     const report = await mergePostgresDatabases(sourcePool, targetPool, direction);
     lastSyncReport = report;
     if (report.success && direction === "fallback_to_primary") {
@@ -730,288 +643,62 @@ async function runDatabaseSync(direction: DbSyncDirection): Promise<DatabaseSync
   }
 }
 
-async function ensureAll24DomainTablesOnPool(pool: Pool): Promise<void> {
-  await ensureCoreSchemaOnPool(pool);
-  await ensureSyncControlTables(pool);
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS his_attendance_symbols (
-      id TEXT PRIMARY KEY,
-      code TEXT NOT NULL UNIQUE,
-      description TEXT NOT NULL,
-      day_value_type TEXT NOT NULL DEFAULT 'full',
-      category TEXT NOT NULL DEFAULT 'working',
-      is_active BOOLEAN NOT NULL DEFAULT true,
-      is_system_default BOOLEAN NOT NULL DEFAULT false,
-      sort_order INTEGER NOT NULL DEFAULT 100,
-      color_token TEXT NOT NULL DEFAULT 'slate',
-      aliases JSONB NOT NULL DEFAULT '[]'::jsonb,
-      weights JSONB NOT NULL DEFAULT '{}'::jsonb,
-      updated_at_ms BIGINT NOT NULL DEFAULT 0
-    );
-    CREATE TABLE IF NOT EXISTS his_attendance_periods (
-      period_key TEXT PRIMARY KEY,
-      year INTEGER NOT NULL,
-      month INTEGER NOT NULL,
-      status TEXT NOT NULL DEFAULT 'open',
-      hospital_name TEXT NOT NULL,
-      department_title TEXT NOT NULL,
-      signers JSONB NOT NULL DEFAULT '{}'::jsonb,
-      version INTEGER NOT NULL DEFAULT 1,
-      updated_by_id TEXT,
-      updated_by_name TEXT,
-      updated_at_ms BIGINT NOT NULL DEFAULT 0
-    );
-    CREATE TABLE IF NOT EXISTS his_attendance_records (
-      id TEXT PRIMARY KEY,
-      year INTEGER NOT NULL,
-      month INTEGER NOT NULL,
-      user_id TEXT NOT NULL,
-      day_of_month INTEGER NOT NULL,
-      symbol_code TEXT NOT NULL,
-      raw_symbol TEXT,
-      note TEXT,
-      source TEXT NOT NULL DEFAULT 'manual',
-      linked_leave_request_id TEXT,
-      rule_snapshot JSONB,
-      version INTEGER NOT NULL DEFAULT 1,
-      updated_by_id TEXT,
-      updated_by_name TEXT,
-      updated_at_ms BIGINT NOT NULL DEFAULT 0
-    );
-    CREATE INDEX IF NOT EXISTS idx_his_att_rec_ym ON his_attendance_records (year, month);
-    CREATE INDEX IF NOT EXISTS idx_his_att_rec_uid_y ON his_attendance_records (user_id, year);
-    CREATE TABLE IF NOT EXISTS his_annual_leave_balances (
-      id TEXT PRIMARY KEY,
-      year INTEGER NOT NULL,
-      user_id TEXT NOT NULL,
-      opening_balance NUMERIC(6,2) NOT NULL DEFAULT 0,
-      annual_entitlement NUMERIC(6,2) NOT NULL DEFAULT 12,
-      seniority_bonus NUMERIC(6,2) NOT NULL DEFAULT 0,
-      occupational_bonus NUMERIC(6,2),
-      seniority_mode TEXT NOT NULL DEFAULT 'auto',
-      approved_adjustments NUMERIC(6,2) NOT NULL DEFAULT 0,
-      eligible_carry_over NUMERIC(6,2) NOT NULL DEFAULT 0,
-      manual_monthly_override JSONB,
-      note TEXT,
-      version INTEGER NOT NULL DEFAULT 1,
-      updated_by_id TEXT,
-      updated_by_name TEXT,
-      updated_at_ms BIGINT NOT NULL DEFAULT 0
-    );
-    CREATE INDEX IF NOT EXISTS idx_his_leave_bal_year ON his_annual_leave_balances (year);
-    CREATE TABLE IF NOT EXISTS his_attendance_leave_requests (
-      id TEXT PRIMARY KEY,
-      user_id TEXT NOT NULL,
-      user_name TEXT NOT NULL,
-      department TEXT NOT NULL,
-      room TEXT,
-      year INTEGER NOT NULL,
-      leave_category TEXT NOT NULL DEFAULT 'annual_leave',
-      symbol_code TEXT NOT NULL DEFAULT 'P',
-      dates JSONB NOT NULL DEFAULT '[]'::jsonb,
-      total_days NUMERIC(6,2) NOT NULL DEFAULT 0,
-      reason TEXT NOT NULL DEFAULT '',
-      substitute_user_id TEXT,
-      substitute_user_name TEXT,
-      status TEXT NOT NULL DEFAULT 'Draft',
-      submitted_at TEXT,
-      reviewed_by_id TEXT,
-      reviewed_by_name TEXT,
-      reviewed_at TEXT,
-      review_note TEXT,
-      synced_to_attendance BOOLEAN NOT NULL DEFAULT false,
-      audit_history JSONB NOT NULL DEFAULT '[]'::jsonb,
-      version INTEGER NOT NULL DEFAULT 1,
-      created_at TEXT NOT NULL,
-      updated_at_ms BIGINT NOT NULL DEFAULT 0
-    );
-    CREATE INDEX IF NOT EXISTS idx_his_leave_req_year ON his_attendance_leave_requests (year);
-    CREATE INDEX IF NOT EXISTS idx_his_leave_req_uid ON his_attendance_leave_requests (user_id);
-    CREATE TABLE IF NOT EXISTS his_attendance_import_history (
-      id TEXT PRIMARY KEY,
-      import_type TEXT NOT NULL,
-      file_name TEXT NOT NULL,
-      year INTEGER NOT NULL,
-      month INTEGER,
-      total_rows INTEGER NOT NULL DEFAULT 0,
-      imported_count INTEGER NOT NULL DEFAULT 0,
-      skipped_count INTEGER NOT NULL DEFAULT 0,
-      status TEXT NOT NULL DEFAULT 'completed',
-      actor_id TEXT NOT NULL,
-      actor_name TEXT NOT NULL,
-      created_at TEXT NOT NULL,
-      created_at_ms BIGINT NOT NULL DEFAULT 0,
-      summary_note TEXT
-    );
-    CREATE TABLE IF NOT EXISTS his_attendance_audit_logs (
-      id TEXT PRIMARY KEY,
-      created_at TEXT NOT NULL,
-      created_at_ms BIGINT NOT NULL DEFAULT 0,
-      actor_id TEXT NOT NULL,
-      actor_name TEXT NOT NULL,
-      action_type TEXT NOT NULL,
-      year INTEGER,
-      month INTEGER,
-      target_user_id TEXT,
-      target_user_name TEXT,
-      target_date TEXT,
-      previous_value TEXT,
-      new_value TEXT,
-      import_source TEXT,
-      detail TEXT
-    );
-    CREATE TABLE IF NOT EXISTS his_attendance_settings (
-      settings_key TEXT PRIMARY KEY,
-      payload JSONB NOT NULL,
-      version INTEGER NOT NULL DEFAULT 1,
-      updated_by_id TEXT,
-      updated_by_name TEXT,
-      updated_at_ms BIGINT NOT NULL DEFAULT 0
-    );
-    CREATE TABLE IF NOT EXISTS his_weekly_roster_state (
-      id TEXT PRIMARY KEY,
-      apps_script_url TEXT NOT NULL DEFAULT '',
-      updated_at_ms BIGINT NOT NULL DEFAULT 0,
-      updated_by_id TEXT,
-      updated_by_name TEXT,
-      overrides JSONB NOT NULL DEFAULT '{}'::jsonb
-    );
-    CREATE TABLE IF NOT EXISTS his_leave_sheet_config (
-      id TEXT PRIMARY KEY,
-      apps_script_url TEXT NOT NULL DEFAULT '',
-      last_synced_at TEXT,
-      last_sync_url TEXT,
-      updated_at_ms BIGINT NOT NULL DEFAULT 0,
-      updated_by_id TEXT,
-      updated_by_name TEXT,
-      auto_sync_enabled BOOLEAN,
-      auto_sync_interval_minutes INTEGER,
-      auto_sync_updated_at_ms BIGINT NOT NULL DEFAULT 0,
-      last_auto_sync_error TEXT,
-      last_auto_sync_attempt_ms BIGINT NOT NULL DEFAULT 0
-    );
-    CREATE TABLE IF NOT EXISTS his_ai_user_memory (
-      id TEXT PRIMARY KEY,
-      user_id TEXT NOT NULL,
-      scope TEXT NOT NULL DEFAULT 'personal',
-      category TEXT NOT NULL DEFAULT 'fact',
-      content TEXT NOT NULL,
-      source TEXT NOT NULL DEFAULT 'user',
-      verified_status TEXT,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL,
-      updated_at_ms BIGINT NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS idx_his_ai_user_memory_user ON his_ai_user_memory(user_id);
-    CREATE TABLE IF NOT EXISTS his_ai_user_preferences (
-      user_id TEXT PRIMARY KEY,
-      assistant_name TEXT NOT NULL,
-      communication_style TEXT NOT NULL,
-      detail_level TEXT NOT NULL,
-      date_format TEXT NOT NULL,
-      number_format TEXT NOT NULL,
-      proactive_alerts_enabled BOOLEAN NOT NULL DEFAULT TRUE,
-      custom_instructions TEXT NOT NULL DEFAULT '',
-      updated_at_ms BIGINT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS his_ai_feedback (
-      id TEXT PRIMARY KEY,
-      user_id TEXT NOT NULL,
-      user_name TEXT,
-      message_id TEXT NOT NULL,
-      question TEXT,
-      answer_excerpt TEXT,
-      rating TEXT NOT NULL,
-      comment TEXT,
-      correction_text TEXT,
-      verification_status TEXT NOT NULL,
-      verification_note TEXT NOT NULL,
-      created_at TEXT NOT NULL,
-      created_at_ms BIGINT NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS idx_his_ai_feedback_user ON his_ai_feedback(user_id);
-  `);
-}
-
-/**
- * Safely probes Neon primary connectivity, write privileges, and schema compatibility.
- * IMPORTANT: NEVER auto-merges or overwrites data when unsynced Supabase writes exist —
- * instead records recovery status and awaits explicit Admin confirmation via the 9-step Wizard.
- */
 async function probePrimaryAndRecoverIfReady(trigger: string): Promise<{
   primaryReachable: boolean;
   recovered: boolean;
-  awaitingReview: boolean;
-  primaryHealth?: DbConnectionHealth;
   syncReport: DatabaseSyncReport | null;
   error?: string;
 }> {
   const pPool = getPrimaryPool();
-  const primaryUrl = getExternalDatabaseUrl();
-  if (!pPool || !primaryUrl) {
+  if (!pPool) {
     return {
       primaryReachable: false,
       recovered: false,
-      awaitingReview: false,
       syncReport: null,
       error: "Chưa cấu hình EXTERNAL_DATABASE_URL (Neon).",
     };
   }
 
-  const fbPool = getFallbackPool();
-  if (fbPool) {
-    await hydrateSyncStateFromPool(fbPool);
-  }
-
-  const health = await inspectDatabaseConnection(pPool, "primary", primaryUrl);
-  if (!health.reachable || !health.canRead) {
-    if (health.quotaBlocked) {
-      recordPostgresQuotaExceeded(new Error("Neon quota exceeded during probe"));
+  try {
+    await pPool.query("SELECT 1");
+    clearPostgresQuotaCircuit();
+  } catch (err: unknown) {
+    const quota = recordPostgresQuotaExceeded(err);
+    if (quota.tripped && quota.shouldLog) {
+      console.warn(
+        `[PostgresSync] Neon probe (${trigger}) still quota-blocked:`,
+        (err as Error)?.message || err
+      );
     }
     return {
       primaryReachable: false,
       recovered: false,
-      awaitingReview: false,
-      primaryHealth: health,
       syncReport: null,
-      error: health.error || "Không thể kết nối tới Neon PostgreSQL.",
+      error: quota.tripped
+        ? POSTGRES_QUOTA_EXCEEDED_MESSAGE_VI
+        : "Không thể kết nối tới Neon PostgreSQL.",
     };
   }
 
-  clearPostgresQuotaCircuit();
-
-  // If currently on fallback and there are unsynced writes (or fallback is actively in use with dual DBs),
-  // NEVER auto-overwrite Neon! Record awaiting-review status and notify Admin.
+  const fbPool = getFallbackPool();
+  let syncReport: DatabaseSyncReport | null = null;
   if (fbPool && pendingFallbackSyncToPrimary) {
-    recoveredDetectedAtMs = recoveredDetectedAtMs || Date.now();
-    recoveredCheck = health;
-    await savePersistedSyncState(fbPool, {
-      pendingFallbackSync: true,
-      recoveredDetectedAtMs,
-      recoveredCheck: health,
-    });
-    console.log(
-      `[PostgresSync] Neon is reachable again (${trigger}), awaiting Admin review/confirmation before syncing fallback data.`
-    );
-    return {
-      primaryReachable: true,
-      recovered: false,
-      awaitingReview: true,
-      primaryHealth: health,
-      syncReport: null,
-      ...(!health.canWrite
-        ? { error: "Neon đã kết nối nhưng chưa có quyền ghi. Vui lòng kiểm tra quyền tài khoản Neon." }
-        : {}),
-    };
+    syncReport = await runDatabaseSync("fallback_to_primary");
+    if (!syncReport.success) {
+      return {
+        primaryReachable: true,
+        recovered: false,
+        syncReport,
+        error:
+          syncReport.error ||
+          "Neon đã mở lại nhưng đồng bộ từ Supabase về Neon gặp lỗi nên tạm giữ Supabase.",
+      };
+    }
   }
 
-  // Zero unsynced writes on fallback: safe to switch back automatically in auto mode if writable & schema OK
-  if (dbSwitchMode === "auto" && health.canWrite && health.schemaCompatible) {
+  if (dbSwitchMode === "auto") {
     const wasFallback = activeDbRole === "fallback";
     activeDbRole = "primary";
-    recoveredDetectedAtMs = null;
-    recoveredCheck = null;
-    recoveryDismissedAtMs = null;
     stopPrimaryProbeTimer();
     if (wasFallback) {
       notifyPoolSwitched();
@@ -1021,18 +708,12 @@ async function probePrimaryAndRecoverIfReady(trigger: string): Promise<{
         updatedAtMs: Date.now(),
         actorId: "SYS-FAILOVER",
       });
-      console.log(`[PostgresSync] Neon recovered (${trigger}) with no pending fallback writes — switched back to primary.`);
+      console.log(`[PostgresSync] Neon recovered (${trigger}) and merged fallback data cleanly.`);
     }
-    return { primaryReachable: true, recovered: wasFallback, awaitingReview: false, primaryHealth: health, syncReport: null };
+    return { primaryReachable: true, recovered: wasFallback, syncReport };
   }
 
-  return {
-    primaryReachable: true,
-    recovered: false,
-    awaitingReview: activeDbRole === "fallback",
-    primaryHealth: health,
-    syncReport: null,
-  };
+  return { primaryReachable: true, recovered: false, syncReport };
 }
 
 async function ensureCoreSchemaOnPool(pool: Pool): Promise<void> {
@@ -7388,18 +7069,6 @@ export function registerPostgresSyncRoutes(app: Express): void {
     const primaryConn = getExternalDatabaseUrl();
     const fallbackConn = getFallbackDatabaseUrl();
     const quotaState = getPostgresQuotaCircuitState();
-    const awaitingReview = Boolean(
-      activeDbRole === "fallback" &&
-      primaryConn &&
-      fallbackConn &&
-      recoveredDetectedAtMs &&
-      pendingFallbackSyncToPrimary
-    );
-    const bannerDismissed = Boolean(
-      recoveryDismissedAtMs &&
-      recoveredDetectedAtMs &&
-      recoveryDismissedAtMs >= recoveredDetectedAtMs
-    );
     return {
       mode: dbSwitchMode,
       activeDbRole,
@@ -7410,71 +7079,12 @@ export function registerPostgresSyncRoutes(app: Express): void {
       lastFailoverAtMs,
       lastFailoverReason,
       pendingSyncToPrimary: pendingFallbackSyncToPrimary,
-      lastFallbackWriteMs,
-      lastFallbackWriteGroup,
-      primaryRecoveredAwaitingReview: awaitingReview,
-      recoveryBannerVisible: awaitingReview && !bannerDismissed,
-      recoveredDetectedAtMs,
-      recoveredCheck,
-      recoveryDismissedAtMs,
       syncInProgress: activeSyncInProgress,
       lastSyncReport,
-      availableGroups: SYNC_DATA_GROUPS.map((g) => ({
-        id: g.id,
-        label: g.label,
-        description: g.description,
-        defaultStrategy: g.defaultStrategy,
-        allowedStrategies: g.allowedStrategies,
-        supportsMonthSelection: g.supportsMonthSelection,
-        sensitiveGroup: Boolean(g.sensitiveGroup),
-      })),
     };
   };
 
-  const resolveSyncActor = async (req: Request): Promise<{ id: string; name: string }> => {
-    const session = (req as AuthedRequest).pgSession;
-    if (session?.userId) {
-      return {
-        id: session.userId,
-        name: session.name || session.userId,
-      };
-    }
-    return { id: "ADMIN", name: "Quản trị viên" };
-  };
-
-  const resolvePoolsForDirection = (rawDir: unknown) => {
-    const dirStr = String(rawDir || "fallback_to_primary").trim();
-    if (dirStr !== "fallback_to_primary" && dirStr !== "primary_to_fallback") {
-      return null;
-    }
-    const direction: DbSyncDirection = dirStr;
-    const pPool = getPrimaryPool();
-    const fbPool = getFallbackPool();
-    if (!pPool || !fbPool) {
-      return { direction, pPool, fbPool, sourcePool: null, targetPool: null, targetRole: "primary" as const };
-    }
-    return {
-      direction,
-      pPool,
-      fbPool,
-      sourcePool: direction === "fallback_to_primary" ? fbPool : pPool,
-      targetPool: direction === "fallback_to_primary" ? pPool : fbPool,
-      targetRole: direction === "fallback_to_primary" ? ("primary" as const) : ("fallback" as const),
-    };
-  };
-
-  app.get("/api/admin/db-failover/status", requireAdminAuth, async (_req, res) => {
-    const active = getPool();
-    if (active) await hydrateSyncStateFromPool(active);
-    res.json({
-      success: true,
-      ...buildFailoverStatusPayload(),
-    });
-  });
-
-  app.get("/api/admin/db-sync/status", requireAdminAuth, async (_req, res) => {
-    const active = getPool();
-    if (active) await hydrateSyncStateFromPool(active);
+  app.get("/api/admin/db-failover/status", requireAdminAuth, (_req, res) => {
     res.json({
       success: true,
       ...buildFailoverStatusPayload(),
@@ -7490,369 +7100,10 @@ export function registerPostgresSyncRoutes(app: Express): void {
     });
   });
 
-  app.post("/api/admin/db-sync/dismiss-recovery", requireAdminAuth, async (_req, res) => {
-    recoveryDismissedAtMs = Date.now();
-    const active = getFallbackPool() || getPool();
-    if (active) {
-      await savePersistedSyncState(active, { recoveryDismissedAtMs });
-    }
-    res.json({ success: true, status: buildFailoverStatusPayload() });
-  });
-
-  app.post("/api/admin/db-sync/inspect", requireAdminAuth, async (_req, res) => {
-    const pPool = getPrimaryPool();
-    const fbPool = getFallbackPool();
-    const [primary, fallback] = await Promise.all([
-      inspectDatabaseConnection(pPool, "primary", getExternalDatabaseUrl()),
-      inspectDatabaseConnection(fbPool, "fallback", getFallbackDatabaseUrl()),
-    ]);
-    if (primary.reachable && primary.canRead) {
-      clearPostgresQuotaCircuit();
-      if (fbPool && pendingFallbackSyncToPrimary) {
-        recoveredDetectedAtMs = recoveredDetectedAtMs || Date.now();
-        recoveredCheck = primary;
-        await savePersistedSyncState(fbPool, {
-          pendingFallbackSync: true,
-          recoveredDetectedAtMs,
-          recoveredCheck: primary,
-        });
-      }
-    }
-    res.json({
-      success: true,
-      primary,
-      fallback,
-      status: buildFailoverStatusPayload(),
-    });
-  });
-
-  app.post("/api/admin/db-sync/diff", requireAdminAuth, async (req, res) => {
-    const resolved = resolvePoolsForDirection(req.body?.direction);
-    if (!resolved) {
-      return res.status(400).json({ success: false, error: "Hướng đối chiếu không hợp lệ." });
-    }
-    if (!resolved.sourcePool || !resolved.targetPool) {
-      return res.status(400).json({
-        success: false,
-        error: "Cần cấu hình cả Neon (EXTERNAL_DATABASE_URL) và Supabase (SUPABASE_DATABASE_URL).",
-      });
-    }
-    try {
-      const lockOutcome = await withDbSyncAdvisoryLock(resolved.targetPool, async () => {
-        await ensureAll24DomainTablesOnPool(resolved.sourcePool!);
-        await ensureAll24DomainTablesOnPool(resolved.targetPool!);
-        const srcSummary = summarizeDbEndpoint(
-          resolved.direction === "fallback_to_primary"
-            ? getFallbackDatabaseUrl()
-            : getExternalDatabaseUrl()
-        );
-        const dstSummary = summarizeDbEndpoint(
-          resolved.direction === "fallback_to_primary"
-            ? getExternalDatabaseUrl()
-            : getFallbackDatabaseUrl()
-        );
-        return buildDatabaseDiffReport(
-          resolved.sourcePool!,
-          resolved.targetPool!,
-          resolved.direction,
-          srcSummary.provider,
-          dstSummary.provider
-        );
-      });
-      if (lockOutcome.acquired === false) {
-        return res.status(409).json({ success: false, error: (lockOutcome as { error: string }).error });
-      }
-      return res.json({
-        success: true,
-        diff: lockOutcome.result,
-        status: buildFailoverStatusPayload(),
-      });
-    } catch (err: unknown) {
-      const msg = isPostgresQuotaExceededError(err)
-        ? POSTGRES_QUOTA_EXCEEDED_MESSAGE_VI
-        : sanitizePublicServerError(err as Error, "Không thể phân tích chênh lệch dữ liệu.");
-      return res.status(500).json({ success: false, error: msg });
-    }
-  });
-
-  app.post("/api/admin/db-sync/backup", requireAdminAuth, async (req, res) => {
-    const resolved = resolvePoolsForDirection(req.body?.direction);
-    if (!resolved) {
-      return res.status(400).json({ success: false, error: "Hướng sao lưu không hợp lệ." });
-    }
-    if (!resolved.targetPool) {
-      return res.status(400).json({ success: false, error: "Cơ sở dữ liệu đích chưa sẵn sàng." });
-    }
-    const rawOptions = Array.isArray(req.body?.groupOptions) ? req.body.groupOptions : [];
-    const groupOptions: SyncGroupExecutionOption[] = rawOptions
-      .filter((o: any) => o && typeof o.groupId === "string" && typeof o.strategy === "string")
-      .map((o: any) => ({
-        groupId: o.groupId as SyncGroupId,
-        strategy: o.strategy as GroupSyncStrategy,
-        ...(Array.isArray(o.selectedMonths)
-          ? { selectedMonths: o.selectedMonths.map((m: unknown) => String(m)) }
-          : {}),
-      }));
-    const effectiveOptions =
-      groupOptions.length > 0
-        ? groupOptions
-        : SYNC_DATA_GROUPS.map((g) => ({ groupId: g.id, strategy: g.defaultStrategy }));
-    const actor = await resolveSyncActor(req);
-
-    try {
-      const lockOutcome = await withDbSyncAdvisoryLock(resolved.targetPool, async () => {
-        await ensureAll24DomainTablesOnPool(resolved.targetPool!);
-        return createTargetSnapshot(
-          resolved.targetPool!,
-          resolved.targetRole,
-          resolved.direction,
-          effectiveOptions,
-          actor
-        );
-      });
-      if (lockOutcome.acquired === false) {
-        return res.status(409).json({ success: false, error: (lockOutcome as { error: string }).error });
-      }
-      return res.json({ success: true, snapshot: lockOutcome.result });
-    } catch (err: unknown) {
-      return res.status(500).json({
-        success: false,
-        error: sanitizePublicServerError(err as Error, "Không thể tạo bản sao lưu trước đồng bộ."),
-      });
-    }
-  });
-
-  app.post("/api/admin/db-sync/execute", requireAdminAuth, async (req, res) => {
-    const resolved = resolvePoolsForDirection(req.body?.direction);
-    if (!resolved) {
-      return res.status(400).json({ success: false, error: "Hướng đồng bộ không hợp lệ." });
-    }
-    if (!resolved.sourcePool || !resolved.targetPool) {
-      return res.status(400).json({
-        success: false,
-        error: "Cần cấu hình cả Neon (EXTERNAL_DATABASE_URL) và Supabase (SUPABASE_DATABASE_URL).",
-      });
-    }
-
-    const rawOptions = Array.isArray(req.body?.groupOptions) ? req.body.groupOptions : [];
-    const allowedGroupIds = new Set<string>(SYNC_DATA_GROUPS.map((g) => g.id));
-    const allowedStrategies = new Set<string>(["reconcile", "append_missing", "replace_all", "by_month", "skip"]);
-    const groupOptions: SyncGroupExecutionOption[] = rawOptions
-      .filter(
-        (o: any) =>
-          o &&
-          allowedGroupIds.has(String(o.groupId || "")) &&
-          allowedStrategies.has(String(o.strategy || ""))
-      )
-      .map((o: any) => ({
-        groupId: String(o.groupId) as SyncGroupId,
-        strategy: String(o.strategy) as GroupSyncStrategy,
-        ...(Array.isArray(o.selectedMonths)
-          ? { selectedMonths: o.selectedMonths.map((m: unknown) => String(m)).slice(0, 60) }
-          : {}),
-      }));
-
-    if (groupOptions.length === 0) {
-      return res.status(400).json({
-        success: false,
-        error: "Vui lòng chọn ít nhất một nhóm dữ liệu để đồng bộ.",
-      });
-    }
-
-    const rawOverrides =
-      req.body?.resolutionOverrides && typeof req.body.resolutionOverrides === "object"
-        ? (req.body.resolutionOverrides as Record<string, unknown>)
-        : {};
-    const resolutionOverrides: Record<string, ConflictResolutionChoice> = {};
-    for (const [k, v] of Object.entries(rawOverrides)) {
-      if (v === "source" || v === "target" || v === "skip") {
-        resolutionOverrides[k] = v;
-      }
-    }
-
-    const snapshotId = typeof req.body?.snapshotId === "string" && req.body.snapshotId.trim()
-      ? req.body.snapshotId.trim()
-      : null;
-    const switchToPrimaryAfter = Boolean(req.body?.switchToPrimaryAfter);
-    const actor = await resolveSyncActor(req);
-
-    activeSyncInProgress = true;
-    try {
-      const lockOutcome = await withDbSyncAdvisoryLock(resolved.targetPool, async () => {
-        await ensureAll24DomainTablesOnPool(resolved.sourcePool!);
-        await ensureAll24DomainTablesOnPool(resolved.targetPool!);
-        return executeControlledDatabaseSync({
-          sourcePool: resolved.sourcePool!,
-          targetPool: resolved.targetPool!,
-          direction: resolved.direction,
-          targetRole: resolved.targetRole,
-          groupOptions,
-          resolutionOverrides,
-          snapshotId,
-          autoCreateBackup: !snapshotId,
-          actor,
-        });
-      });
-
-      if (lockOutcome.acquired === false) {
-        return res.status(409).json({ success: false, error: (lockOutcome as { error: string }).error });
-      }
-
-      const audit = lockOutcome.result;
-      lastSyncReport = {
-        direction: audit.direction,
-        startedAtMs: audit.startedAtMs,
-        finishedAtMs: audit.finishedAtMs,
-        durationMs: audit.durationMs,
-        success: audit.status === "success",
-        totalScanned: audit.summary.totalScanned,
-        totalUpserted: audit.summary.totalUpserted,
-        totalSkipped: audit.summary.totalSkipped,
-        tables: audit.groups.map((g) => ({
-          table: g.label,
-          scanned: g.scanned,
-          upserted: g.insertedOrUpdated,
-          skipped: g.skipped,
-          ...(g.error ? { error: g.error } : {}),
-        })),
-        ...(audit.errorMessage ? { error: audit.errorMessage } : {}),
-      };
-
-      if (audit.status === "success" && resolved.direction === "fallback_to_primary") {
-        pendingFallbackSyncToPrimary = false;
-        recoveredDetectedAtMs = null;
-        recoveredCheck = null;
-        recoveryDismissedAtMs = null;
-        serverReadCache.invalidateAll();
-        if (resolved.fbPool) {
-          await savePersistedSyncState(resolved.fbPool, {
-            pendingFallbackSync: false,
-            recoveredDetectedAtMs: null,
-            recoveredCheck: null,
-            recoveryDismissedAtMs: null,
-          });
-        }
-        await savePersistedSyncState(resolved.pPool!, {
-          pendingFallbackSync: false,
-          recoveredDetectedAtMs: null,
-          recoveredCheck: null,
-          recoveryDismissedAtMs: null,
-        });
-        if (switchToPrimaryAfter && !isPostgresQuotaCircuitOpen()) {
-          activeDbRole = "primary";
-          dbSwitchMode = "auto";
-          stopPrimaryProbeTimer();
-          notifyPoolSwitched();
-          broadcastPostgresChange(resolved.pPool!, {
-            type: "bulk",
-            key: "db_recovered_to_primary",
-            updatedAtMs: Date.now(),
-            actorId: actor.id,
-          });
-        }
-      }
-
-      return res.status(audit.status === "failed" ? 500 : 200).json({
-        success: audit.status !== "failed",
-        audit,
-        status: buildFailoverStatusPayload(),
-      });
-    } catch (err: unknown) {
-      return res.status(500).json({
-        success: false,
-        error: isPostgresQuotaExceededError(err)
-          ? POSTGRES_QUOTA_EXCEEDED_MESSAGE_VI
-          : sanitizePublicServerError(err as Error, "Lỗi khi thực thi đồng bộ có kiểm soát."),
-      });
-    } finally {
-      activeSyncInProgress = false;
-    }
-  });
-
-  app.post("/api/admin/db-sync/switch-to-primary", requireAdminAuth, async (_req, res) => {
-    const pPool = getPrimaryPool();
-    if (!pPool) {
-      return res.status(400).json({ success: false, error: "Chưa cấu hình EXTERNAL_DATABASE_URL (Neon)." });
-    }
-    const health = await inspectDatabaseConnection(pPool, "primary", getExternalDatabaseUrl());
-    if (!health.reachable || !health.canWrite) {
-      return res.status(409).json({
-        success: false,
-        error: health.error || "Neon chưa sẵn sàng để chuyển làm nguồn chính.",
-        health,
-      });
-    }
-    clearPostgresQuotaCircuit();
-    activeDbRole = "primary";
-    dbSwitchMode = "auto";
-    stopPrimaryProbeTimer();
-    notifyPoolSwitched();
-    serverReadCache.invalidateAll();
-    return res.json({ success: true, status: buildFailoverStatusPayload() });
-  });
-
-  app.get("/api/admin/db-sync/history", requireAdminAuth, async (req, res) => {
-    const target = String(req.query?.db || "").trim();
-    const pool =
-      target === "primary"
-        ? getPrimaryPool()
-        : target === "fallback"
-        ? getFallbackPool()
-        : getPrimaryPool() || getFallbackPool();
-    if (!pool) return res.json({ success: true, items: [] });
-    try {
-      const items = await listSyncHistory(pool, 40);
-      return res.json({ success: true, items });
-    } catch {
-      return res.json({ success: true, items: [] });
-    }
-  });
-
-  app.get("/api/admin/db-sync/snapshots", requireAdminAuth, async (req, res) => {
-    const target = String(req.query?.db || "").trim();
-    const pool =
-      target === "primary"
-        ? getPrimaryPool()
-        : target === "fallback"
-        ? getFallbackPool()
-        : getPrimaryPool() || getFallbackPool();
-    if (!pool) return res.json({ success: true, items: [] });
-    try {
-      const items = await listSnapshots(pool, 25);
-      return res.json({ success: true, items });
-    } catch {
-      return res.json({ success: true, items: [] });
-    }
-  });
-
-  app.post("/api/admin/db-sync/restore", requireAdminAuth, async (req, res) => {
-    const snapshotId = String(req.body?.snapshotId || "").trim();
-    const targetRole = String(req.body?.targetRole || "primary").trim() === "fallback" ? "fallback" : "primary";
-    if (!snapshotId) {
-      return res.status(400).json({ success: false, error: "Thiếu mã bản sao lưu (snapshotId)." });
-    }
-    const targetPool = targetRole === "fallback" ? getFallbackPool() : getPrimaryPool();
-    if (!targetPool) {
-      return res.status(400).json({ success: false, error: "Cơ sở dữ liệu cần khôi phục chưa được cấu hình." });
-    }
-    const actor = await resolveSyncActor(req);
-    const lockOutcome = await withDbSyncAdvisoryLock(targetPool, async () =>
-      restoreFromSnapshot(targetPool, snapshotId, actor)
-    );
-    if (lockOutcome.acquired === false) {
-      return res.status(409).json({ success: false, error: (lockOutcome as { error: string }).error });
-    }
-    if (lockOutcome.result.success) {
-      serverReadCache.invalidateAll();
-    }
-    return res.status(lockOutcome.result.success ? 200 : 400).json({
-      ...lockOutcome.result,
-      status: buildFailoverStatusPayload(),
-    });
-  });
-
   app.post("/api/admin/db-failover/sync", requireAdminAuth, async (req, res) => {
     const rawDirection = String(req.body?.direction || "fallback_to_primary").trim();
+    const direction: DbSyncDirection =
+      rawDirection === "primary_to_fallback" ? "primary_to_fallback" : "fallback_to_primary";
     if (
       rawDirection !== "fallback_to_primary" &&
       rawDirection !== "primary_to_fallback"
@@ -7862,8 +7113,21 @@ export function registerPostgresSyncRoutes(app: Express): void {
         error: "Hướng đồng bộ không hợp lệ.",
       });
     }
-    const direction: DbSyncDirection = rawDirection;
     const report = await runDatabaseSync(direction);
+    if (report.success && direction === "fallback_to_primary" && dbSwitchMode === "auto") {
+      const pPool = getPrimaryPool();
+      if (pPool && activeDbRole === "fallback" && !isPostgresQuotaCircuitOpen()) {
+        activeDbRole = "primary";
+        stopPrimaryProbeTimer();
+        notifyPoolSwitched();
+        broadcastPostgresChange(pPool, {
+          type: "bulk",
+          key: "db_recovered_to_primary",
+          updatedAtMs: Date.now(),
+          actorId: "ADMIN-SYNC",
+        });
+      }
+    }
     return res.status(report.success ? 200 : 409).json({
       success: report.success,
       report,
@@ -7903,7 +7167,6 @@ export function registerPostgresSyncRoutes(app: Express): void {
     } else {
       getPool();
     }
-    schedulePersistSyncState(getFallbackPool() || getPrimaryPool());
     return res.json({
       success: true,
       status: buildFailoverStatusPayload(),
@@ -9145,7 +8408,6 @@ export async function saveAppMetaJsonForServer(metaKey: string, value: unknown):
        DO UPDATE SET meta_value = EXCLUDED.meta_value, updated_at = NOW()`,
       [cleanKey, JSON.stringify(value)]
     );
-    markFallbackWrite("meta_telegram", cleanKey);
   } catch (err: any) {
     console.error("[PostgresSync] saveAppMetaJsonForServer error:", err?.message);
   }

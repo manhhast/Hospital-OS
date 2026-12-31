@@ -3,7 +3,6 @@ import os from "os";
 import path from "path";
 import type { Express, Request, Response } from "express";
 import type { Pool } from "pg";
-import { markFallbackWrite } from "./dbSyncSignal";
 import type { AppSettings, LeaveRequest, StaffProfile } from "../src/types/hospital";
 import {
   buildLeaveScheduleWorkbookData,
@@ -367,11 +366,6 @@ async function ensurePgSchema(pool: Pool): Promise<void> {
   await pgSchemaReady;
 }
 
-export async function ensureLeaveSheetSchemaOnPool(pool: Pool): Promise<void> {
-  pgSchemaReady = null;
-  await ensurePgSchema(pool);
-}
-
 async function loadStoreState(
   pool: Pool | null,
   options?: { forceFresh?: boolean }
@@ -492,7 +486,6 @@ async function saveStoreState(
     ]
   );
   pgStoreCache = { data: updated, fetchedAtMs: Date.now() };
-  markFallbackWrite("settings_config", "his_leave_sheet_config");
   return updated;
 }
 
