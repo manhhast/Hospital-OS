@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   CalendarOff,
   CloudRain,
@@ -142,6 +142,8 @@ export const HospitalHolidaysTab: React.FC<HospitalHolidaysTabProps> = ({
   const [note, setNote] = useState('');
   const [saving, setSaving] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const formRef = useRef<HTMLFormElement | null>(null);
+  const nameInputRef = useRef<HTMLInputElement | null>(null);
 
   const activeSymbols = useMemo(
     () => symbols.filter((s) => s.isActive).sort((a, b) => a.sortOrder - b.sortOrder),
@@ -223,14 +225,24 @@ export const HospitalHolidaysTab: React.FC<HospitalHolidaysTabProps> = ({
     setIsRecurring(Boolean(h.isRecurring));
     if (h.isRecurring && h.date.length === 5) {
       setStartDate(`${year}-${h.date}`);
-    } else {
+    } else if (/^\d{4}-\d{2}-\d{2}$/.test(h.date)) {
       setStartDate(h.date);
+    } else {
+      setStartDate('');
     }
-    setEndDate(h.endDate || '');
+    setEndDate(h.endDate && /^\d{4}-\d{2}-\d{2}$/.test(h.endDate) ? h.endDate : '');
     setName(h.name);
     setSymbolCode(h.symbolCode || '');
     setNote(h.note || '');
     setConfirmDeleteId(null);
+
+    requestAnimationFrame(() => {
+      formRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      window.setTimeout(() => {
+        nameInputRef.current?.focus({ preventScroll: true });
+        nameInputRef.current?.select();
+      }, 280);
+    });
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -384,13 +396,23 @@ export const HospitalHolidaysTab: React.FC<HospitalHolidaysTabProps> = ({
       {/* Add / Edit Form */}
       {canEdit ? (
         <form
+          ref={formRef}
           onSubmit={(e) => void handleSubmit(e)}
-          className="bg-white dark:bg-[#162033] border border-[#DFE7F0] dark:border-slate-700/80 rounded-xl p-4 shadow-2xs space-y-3 text-xs"
+          className={`scroll-mt-20 bg-white dark:bg-[#162033] border rounded-xl p-4 shadow-2xs space-y-3 text-xs transition-all ${
+            editingId
+              ? 'border-[#1976D2] ring-2 ring-[#1976D2]/20 shadow-sm'
+              : 'border-[#DFE7F0] dark:border-slate-700/80'
+          }`}
         >
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <h4 className="font-bold text-sm text-[#263445] dark:text-white flex items-center gap-1.5">
               {editingId ? <Edit3 className="w-4 h-4 text-[#1976D2]" /> : <Plus className="w-4 h-4 text-[#1976D2]" />}
               <span>{editingId ? 'Chỉnh sửa ngày nghỉ toàn viện' : 'Thêm ngày nghỉ toàn viện mới'}</span>
+              {editingId && name && (
+                <span className="ml-1 px-2 py-0.5 rounded-full bg-[#EAF4FF] dark:bg-sky-900/60 text-[#155A9C] dark:text-sky-200 text-[11px] font-semibold truncate max-w-[240px]">
+                  {name}
+                </span>
+              )}
             </h4>
             {editingId && (
               <button
@@ -474,6 +496,7 @@ export const HospitalHolidaysTab: React.FC<HospitalHolidaysTabProps> = ({
                 Tên / lý do ngày nghỉ <span className="text-rose-500">*</span>
               </label>
               <input
+                ref={nameInputRef}
                 type="text"
                 required
                 maxLength={140}
@@ -599,10 +622,15 @@ export const HospitalHolidaysTab: React.FC<HospitalHolidaysTabProps> = ({
                   const Icon = meta.icon;
                   const days = getHolidayDayCount(h);
                   const isConfirmingDelete = confirmDeleteId === h.id;
+                  const isEditingRow = editingId === h.id;
                   return (
                     <tr
                       key={h.id}
-                      className="group hover:bg-[#F4F7FB]/60 dark:hover:bg-slate-800/40 transition-colors"
+                      className={`group transition-colors ${
+                        isEditingRow
+                          ? 'bg-[#EAF4FF]/80 dark:bg-sky-950/40 ring-1 ring-inset ring-[#1976D2]/40'
+                          : 'hover:bg-[#F4F7FB]/60 dark:hover:bg-slate-800/40'
+                      }`}
                     >
                       <td className="py-2.5 px-2.5 sm:px-3 font-mono font-bold text-[#1976D2] dark:text-blue-300 whitespace-nowrap">
                         {formatHolidayDateRangeLabel(h)}
@@ -641,7 +669,13 @@ export const HospitalHolidaysTab: React.FC<HospitalHolidaysTabProps> = ({
                         {h.updatedByName || 'Mặc định'}
                       </td>
                       {canEdit && (
-                        <td className="py-2.5 px-2.5 sm:px-3 text-right whitespace-nowrap sticky right-0 bg-white dark:bg-[#162033] group-hover:bg-[#F4F7FB] dark:group-hover:bg-slate-800/80 transition-colors">
+                        <td
+                          className={`py-2.5 px-2.5 sm:px-3 text-right whitespace-nowrap sticky right-0 transition-colors ${
+                            isEditingRow
+                              ? 'bg-[#EAF4FF] dark:bg-sky-950/60'
+                              : 'bg-white dark:bg-[#162033] group-hover:bg-[#F4F7FB] dark:group-hover:bg-slate-800/80'
+                          }`}
+                        >
                           {isConfirmingDelete ? (
                             <div className="inline-flex items-center gap-1.5">
                               <button
@@ -666,7 +700,12 @@ export const HospitalHolidaysTab: React.FC<HospitalHolidaysTabProps> = ({
                                 type="button"
                                 onClick={() => handleStartEdit(h)}
                                 title="Chỉnh sửa ngày nghỉ"
-                                className="p-1.5 rounded-lg text-[#1976D2] hover:bg-[#EAF4FF] dark:hover:bg-blue-950/40 cursor-pointer"
+                                aria-label={`Chỉnh sửa ngày nghỉ ${h.name}`}
+                                className={`p-1.5 rounded-lg cursor-pointer transition-colors ${
+                                  isEditingRow
+                                    ? 'bg-[#1976D2] text-white'
+                                    : 'text-[#1976D2] hover:bg-[#EAF4FF] dark:hover:bg-blue-950/40'
+                                }`}
                               >
                                 <Edit3 className="w-3.5 h-3.5" />
                               </button>
@@ -674,6 +713,7 @@ export const HospitalHolidaysTab: React.FC<HospitalHolidaysTabProps> = ({
                                 type="button"
                                 onClick={() => setConfirmDeleteId(h.id)}
                                 title="Xóa ngày nghỉ"
+                                aria-label={`Xóa ngày nghỉ ${h.name}`}
                                 className="p-1.5 rounded-lg text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer"
                               >
                                 <Trash2 className="w-3.5 h-3.5" />
