@@ -15,6 +15,7 @@ import { GlobalSearchModal } from './components/common/GlobalSearchModal';
 import { MobileBottomNav } from './components/pwa/MobileBottomNav';
 import { PWAInstallBanner } from './components/pwa/PWAInstallBanner';
 import { PWAInstallDialog } from './components/pwa/PWAInstallDialog';
+import { NeonRecoveryBanner } from './components/settings/NeonRecoveryBanner';
 import { DashboardView } from './components/dashboard/DashboardView';
 import { ATTENDANCE_MODULE_IDS, CONFIG_MODULE_IDS, type ConfigModuleId } from './utils/moduleIds';
 import type { AttendanceModuleId } from './types/attendance';
@@ -1174,6 +1175,8 @@ export default function App() {
             </div>
           </div>
         )}
+
+        <NeonRecoveryBanner isAdmin={canOpenAdminModule('settings') && currentUser.role === 'Admin'} />
 
         <main className="flex-1 md:overflow-y-auto px-3 pt-3 sm:px-3.5 sm:pt-3.5 md:px-4 md:pt-4 pb-[calc(5.5rem+env(safe-area-inset-bottom))] md:pb-4 custom-scrollbar print:overflow-visible print:p-0">
           {activeModule === 'dashboard' && (
