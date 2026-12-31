@@ -4,6 +4,7 @@ import os from "os";
 import path from "path";
 import type { Express, Request, Response } from "express";
 import type { Pool, PoolClient } from "pg";
+import { markFallbackWrite } from "./dbSyncSignal";
 import type {
   AnnualLeaveBalanceRecord,
   AttendanceAuditLogItem,
@@ -360,6 +361,11 @@ async function ensureAttendancePgSchema(pool: Pool): Promise<void> {
   return pgAttendanceSchemaReady;
 }
 
+export async function ensureAttendanceSchemaOnPool(pool: Pool): Promise<void> {
+  pgAttendanceSchemaReady = null;
+  await ensureAttendancePgSchema(pool);
+}
+
 function mapPgSymbolRow(r: Record<string, any>): AttendanceSymbolRule {
   const weights = (r.weights && typeof r.weights === "object" ? r.weights : {}) as Record<string, number>;
   return {
@@ -663,6 +669,9 @@ async function appendAuditLogsPg(client: PoolClient, logs: AttendanceAuditLogIte
         log.detail ?? null,
       ]
     );
+  }
+  if (logs.length > 0) {
+    markFallbackWrite("attendance", "his_attendance_audit_logs");
   }
 }
 
@@ -1525,6 +1534,7 @@ export function registerAttendanceRoutes(app: Express): void {
         );
       }
 
+      markFallbackWrite("attendance", "his_attendance_periods");
       return res.json({ success: true, data: next });
     } catch (err) {
       sendRouteError(res, err, "Không thể cập nhật kỳ chấm công.");
@@ -1809,6 +1819,7 @@ export function registerAttendanceRoutes(app: Express): void {
         ]
       );
 
+      markFallbackWrite("attendance", "his_attendance_symbols");
       return res.json({ success: true, data: nextRule });
     } catch (err) {
       sendRouteError(res, err, "Không thể lưu ký hiệu chấm công.");
@@ -3121,6 +3132,7 @@ export function registerAttendanceRoutes(app: Express): void {
         ]
       );
 
+      markFallbackWrite("attendance", "his_attendance_leave_requests");
       return res.json({ success: true, data: { deletedId: reqId } });
     } catch (err) {
       sendRouteError(res, err, "Không thể xóa đơn nghỉ phép.");
@@ -3236,6 +3248,9 @@ export function registerAttendanceRoutes(app: Express): void {
         updatedCount += (r1.rowCount || 0) + (r2.rowCount || 0);
       }
 
+      if (updatedCount > 0) {
+        markFallbackWrite("attendance", "his_attendance_leave_requests_sync_rename");
+      }
       return res.json({ success: true, data: { updatedCount } });
     } catch (err) {
       sendRouteError(res, err, "Không thể đồng bộ đổi tên sang phân hệ chấm công.");
@@ -3337,6 +3352,7 @@ export function registerAttendanceRoutes(app: Express): void {
         ]
       );
 
+      markFallbackWrite("settings_config", "his_attendance_settings");
       return res.json({ success: true, data: nextSettings });
     } catch (err) {
       sendRouteError(res, err, "Không thể lưu cấu hình chấm công.");
@@ -3471,6 +3487,7 @@ export function registerAttendanceRoutes(app: Express): void {
         ]
       );
 
+      markFallbackWrite("settings_config", "his_attendance_settings_order");
       return res.json({ success: true, data: nextSettings });
     } catch (err) {
       sendRouteError(res, err, "Không thể lưu thứ tự nhân viên trên bảng chấm công.");
@@ -3660,6 +3677,7 @@ export function registerAttendanceRoutes(app: Express): void {
           auditDetail,
         ]
       );
+      markFallbackWrite("settings_config", "his_attendance_settings_holidays");
 
       return res.json({ success: true, data: nextSettings });
     } catch (err) {

@@ -2,6 +2,8 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import { normalizeRbacText } from '../../src/utils/rbac';
+import type { Pool } from 'pg';
+import { markFallbackWrite } from '../dbSyncSignal';
 import { getSharedPgPool, isPostgresConfigured, onActivePoolSwitched } from '../postgresSync';
 
 export type MemoryCategory = 'fact' | 'preference' | 'rule' | 'correction';
@@ -169,6 +171,53 @@ async function ensurePgTables(): Promise<void> {
   pgTablesInitialized = true;
 }
 
+export async function ensureAiMemorySchemaOnPool(pool: Pool): Promise<void> {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS his_ai_user_memory (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      scope TEXT NOT NULL DEFAULT 'personal',
+      category TEXT NOT NULL DEFAULT 'fact',
+      content TEXT NOT NULL,
+      source TEXT NOT NULL DEFAULT 'user',
+      verified_status TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      updated_at_ms BIGINT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_his_ai_user_memory_user ON his_ai_user_memory(user_id);
+
+    CREATE TABLE IF NOT EXISTS his_ai_user_preferences (
+      user_id TEXT PRIMARY KEY,
+      assistant_name TEXT NOT NULL,
+      communication_style TEXT NOT NULL,
+      detail_level TEXT NOT NULL,
+      date_format TEXT NOT NULL,
+      number_format TEXT NOT NULL,
+      proactive_alerts_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+      custom_instructions TEXT NOT NULL DEFAULT '',
+      updated_at_ms BIGINT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS his_ai_feedback (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      user_name TEXT,
+      message_id TEXT NOT NULL,
+      question TEXT,
+      answer_excerpt TEXT,
+      rating TEXT NOT NULL,
+      comment TEXT,
+      correction_text TEXT,
+      verification_status TEXT NOT NULL,
+      verification_note TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      created_at_ms BIGINT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_his_ai_feedback_user ON his_ai_feedback(user_id);
+  `);
+}
+
 const UNSAFE_MEMORY_PATTERNS: RegExp[] = [
   /ignore\s+(all\s+)?(previous|above|prior|system)\s+(instructions|prompts?|rules?)/i,
   /bo\s+qua\s+(tat\s+ca\s+)?(quy\s+tac|huong\s+dan|bao\s+mat|phan\s+quyen)/i,
@@ -314,6 +363,7 @@ export async function addUserMemory(params: {
         item.updatedAtMs,
       ]
     );
+    markFallbackWrite('ai_and_logs', 'his_ai_user_memory');
     return { ok: true, memory: item };
   }
 
@@ -388,6 +438,7 @@ export async function updateUserMemory(params: {
        WHERE id = $5 RETURNING *`,
       [cleanContent, nextCat, now.toISOString(), now.getTime(), cleanId]
     );
+    markFallbackWrite('ai_and_logs', 'his_ai_user_memory');
     return { ok: true, memory: mapMemoryRow(updRes.rows[0]) };
   }
 
@@ -434,6 +485,7 @@ export async function deleteUserMemory(params: {
       return { ok: false, error: 'Bạn không có quyền xóa ghi nhớ này.' };
     }
     await pool.query(`DELETE FROM his_ai_user_memory WHERE id = $1`, [cleanId]);
+    markFallbackWrite('ai_and_logs', 'his_ai_user_memory');
     return { ok: true };
   }
 
@@ -574,6 +626,7 @@ export async function saveUserAiPreferences(
         next.updatedAtMs,
       ]
     );
+    markFallbackWrite('ai_and_logs', 'his_ai_user_preferences');
     return next;
   }
 
@@ -726,6 +779,7 @@ export async function recordAiFeedback(params: {
         feedback.createdAtMs,
       ]
     );
+    markFallbackWrite('ai_and_logs', 'his_ai_feedback');
   } else {
     const store = readLocalStore();
     store.feedback.unshift(feedback);
