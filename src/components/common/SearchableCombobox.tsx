@@ -21,6 +21,8 @@ interface SearchableComboboxProps {
   inputClassName?: string;
   badgePosition?: 'left' | 'right';
   allowEmpty?: boolean;
+  allowCustomValue?: boolean;
+  required?: boolean;
   dropdownPlacement?: 'bottom' | 'top' | 'auto';
 }
 
@@ -35,6 +37,8 @@ export const SearchableCombobox: React.FC<SearchableComboboxProps> = ({
   inputClassName = '',
   badgePosition = 'right',
   allowEmpty = true,
+  allowCustomValue = false,
+  required = false,
   dropdownPlacement = 'bottom'
 }) => {
   const [isOpen, setIsOpen] = useState(false);
@@ -69,7 +73,8 @@ export const SearchableCombobox: React.FC<SearchableComboboxProps> = ({
   }, []);
 
   const filteredOptions = useMemo(() => {
-    const q = removeVietnameseTones(searchQuery);
+    const rawQuery = allowCustomValue ? value : searchQuery;
+    const q = removeVietnameseTones(rawQuery);
     if (!q) return options;
     return options.filter(opt => {
       const hay = removeVietnameseTones(
@@ -77,7 +82,7 @@ export const SearchableCombobox: React.FC<SearchableComboboxProps> = ({
       );
       return hay.includes(q);
     });
-  }, [options, searchQuery]);
+  }, [options, searchQuery, allowCustomValue, value]);
 
   useEffect(() => {
     setHighlightedIndex(0);
@@ -111,7 +116,12 @@ export const SearchableCombobox: React.FC<SearchableComboboxProps> = ({
 
   const handleClear = (e: React.MouseEvent) => {
     e.stopPropagation();
-    if (allowEmpty) {
+    if (allowCustomValue) {
+      onChange('');
+      setSearchQuery('');
+      setIsOpen(true);
+      inputRef.current?.focus();
+    } else if (allowEmpty) {
       onChange('');
       setSearchQuery('');
       setIsOpen(false);
@@ -128,6 +138,11 @@ export const SearchableCombobox: React.FC<SearchableComboboxProps> = ({
 
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const val = e.target.value;
+    if (allowCustomValue) {
+      onChange(val);
+      if (!isOpen) setIsOpen(true);
+      return;
+    }
     setSearchQuery(val);
     if (!isOpen) setIsOpen(true);
     if (allowEmpty && val === '' && value !== '') {
@@ -168,13 +183,17 @@ export const SearchableCombobox: React.FC<SearchableComboboxProps> = ({
       e.preventDefault();
       if (filteredOptions.length > 0 && filteredOptions[highlightedIndex]) {
         handleSelectOption(filteredOptions[highlightedIndex].value);
+      } else if (allowCustomValue) {
+        setIsOpen(false);
       } else if (allowEmpty && searchQuery.trim() === '') {
         handleSelectOption('');
       }
     }
   };
 
-  const displayValue = isOpen
+  const displayValue = allowCustomValue
+    ? value
+    : isOpen
     ? searchQuery
     : selectedOption
     ? selectedOption.closedLabel
@@ -196,16 +215,17 @@ export const SearchableCombobox: React.FC<SearchableComboboxProps> = ({
           onChange={handleInputChange}
           onKeyDown={handleKeyDown}
           placeholder={
-            isOpen && value
+            !allowCustomValue && isOpen && value
               ? `Đang chọn: ${selectedOption ? selectedOption.label : value} — gõ để tìm khác...`
               : placeholder
           }
+          required={required}
           autoComplete="off"
           className={`w-full pl-8 pr-14 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-slate-900 dark:text-white focus:ring-2 focus:ring-blue-500 outline-none transition-colors ${inputClassName}`}
         />
 
         <div className="absolute right-2 flex items-center gap-1">
-          {(allowEmpty ? Boolean(value || searchQuery) : Boolean(searchQuery)) && (
+          {(allowCustomValue ? Boolean(value) : allowEmpty ? Boolean(value || searchQuery) : Boolean(searchQuery)) && (
             <button
               type="button"
               onClick={handleClear}
@@ -257,10 +277,24 @@ export const SearchableCombobox: React.FC<SearchableComboboxProps> = ({
               </button>
             )}
 
+            {allowCustomValue && value.trim() && !options.some(o => o.value.trim().toLowerCase() === value.trim().toLowerCase()) && (
+              <button
+                type="button"
+                onClick={() => handleSelectOption(value.trim())}
+                className="w-full px-3.5 py-2 text-left text-xs text-blue-700 dark:text-blue-300 bg-blue-50/70 dark:bg-blue-950/40 hover:bg-blue-100/70 dark:hover:bg-blue-900/40 flex items-center justify-between gap-2 transition-colors"
+              >
+                <span className="truncate">
+                  Dùng nội dung mới: <strong>"{value.trim()}"</strong>
+                </span>
+              </button>
+            )}
+
             {filteredOptions.length === 0 ? (
-              <div className="px-3.5 py-4 text-center text-xs text-slate-400">
-                {noResultsLabel}
-              </div>
+              !allowCustomValue && (
+                <div className="px-3.5 py-4 text-center text-xs text-slate-400">
+                  {noResultsLabel}
+                </div>
+              )
             ) : (
               filteredOptions.map((opt, idx) => {
                 const isSelected = opt.value === value;

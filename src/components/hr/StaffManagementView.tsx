@@ -1349,10 +1349,7 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
     setCertIssuedBy('');
     const todayStr = new Date().toISOString().split('T')[0];
     setCertIssuedDate(todayStr);
-    const defExp = new Date();
-    defExp.setFullYear(defExp.getFullYear() + 5);
-    const defExpStr = defExp.toISOString().split('T')[0];
-    setCertExpiryDate(defExpStr);
+    setCertExpiryDate('');
     setCertStatus('Còn hiệu lực');
     setCertFileUrl('');
     setShowCertModal(true);
@@ -1370,7 +1367,7 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
     setCertCode(cert.code);
     setCertIssuedBy(cert.issuedBy);
     setCertIssuedDate(cert.issuedDate);
-    setCertExpiryDate(cert.expiryDate);
+    setCertExpiryDate(cert.expiryDate || '');
     setCertStatus(cert.status);
     setCertFileUrl(cert.fileUrl || '');
     setShowCertModal(true);
@@ -1445,6 +1442,9 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
       return;
     }
 
+    const cleanExpiryDate = certExpiryDate.trim();
+    const resolvedStatus = cleanExpiryDate ? certStatus : certStatus;
+
     if (editingCert) {
       const certData: MedicalCertificate = {
         id: editingCert.certId,
@@ -1452,8 +1452,8 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
         code: certCode.trim(),
         issuedBy: certIssuedBy.trim(),
         issuedDate: certIssuedDate,
-        expiryDate: certExpiryDate,
-        status: certStatus,
+        expiryDate: cleanExpiryDate,
+        status: resolvedStatus,
         fileUrl: certFileUrl.trim() || undefined
       };
 
@@ -1491,8 +1491,8 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
         code: certCode.trim(),
         issuedBy: certIssuedBy.trim(),
         issuedDate: certIssuedDate,
-        expiryDate: certExpiryDate,
-        status: certStatus,
+        expiryDate: cleanExpiryDate,
+        status: resolvedStatus,
         fileUrl: certFileUrl.trim() || undefined
       };
 
@@ -1604,6 +1604,143 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
   };
 
   const allDepartmentsAndRooms = Array.from(new Set<string>([...allDepartments, ...allRoomNames]));
+
+  // Dynamic certificate & degree suggestion options built from live app data
+  const { certNameSuggestionOptions, certQuickSuggestionNames, certIssuedBySuggestionOptions } = useMemo(() => {
+    const certMap = new Map<string, { label: string; count: number; issuers: Set<string>; source: 'cert' | 'degree' }>();
+    const issuerMap = new Map<string, { label: string; count: number }>();
+
+    for (const p of profiles) {
+      for (const c of p.certificates || []) {
+        const cleanName = (c?.name || '').trim().replace(/\s+/g, ' ');
+        if (cleanName) {
+          const key = cleanName.toLowerCase();
+          const prev = certMap.get(key);
+          if (prev) {
+            prev.count += 1;
+            if (c.issuedBy?.trim()) prev.issuers.add(c.issuedBy.trim());
+          } else {
+            const issuers = new Set<string>();
+            if (c.issuedBy?.trim()) issuers.add(c.issuedBy.trim());
+            certMap.set(key, { label: cleanName, count: 1, issuers, source: 'cert' });
+          }
+        }
+        const cleanIssuer = (c?.issuedBy || '').trim().replace(/\s+/g, ' ');
+        if (cleanIssuer) {
+          const ikey = cleanIssuer.toLowerCase();
+          const prevI = issuerMap.get(ikey);
+          if (prevI) prevI.count += 1;
+          else issuerMap.set(ikey, { label: cleanIssuer, count: 1 });
+        }
+      }
+      for (const deg of p.degrees || []) {
+        const cleanDeg = (deg || '').trim().replace(/\s+/g, ' ');
+        if (!cleanDeg) continue;
+        const key = cleanDeg.toLowerCase();
+        if (!certMap.has(key)) {
+          certMap.set(key, { label: cleanDeg, count: 1, issuers: new Set<string>(), source: 'degree' });
+        } else {
+          const existing = certMap.get(key)!;
+          if (existing.source === 'degree') existing.count += 1;
+        }
+      }
+    }
+
+    const sortedCertItems = Array.from(certMap.values()).sort((a, b) => {
+      if (a.source !== b.source) return a.source === 'cert' ? -1 : 1;
+      if (b.count !== a.count) return b.count - a.count;
+      return a.label.localeCompare(b.label, 'vi');
+    });
+
+    const fallbackCertNames = [
+      'Chứng chỉ Hành Nghề Khám Chữa Bệnh CĐHA',
+      'Chứng chỉ An Toàn Bức Xạ Hạt Nhân & Phòng Rạ',
+      'Chứng chỉ Quản Lý Chất Lượng Phòng Xét Nghiệm ISO 15189:2022',
+      'Chứng chỉ Chụp & Đọc Phim MRI 3.0T Nâng Cao',
+      'Chứng chỉ Thực Hành Siêu Âm Tim Mạch Doppler',
+      'Chứng chỉ Siêu Âm Tổng Quát & Mạch Máu',
+      'Chứng chỉ Kỹ Thuật Viên X-quang & CT Scanner',
+      'Chứng chỉ An Toàn Tiêm Thuốc Cản Quang Đường Tĩnh Mạch',
+    ];
+
+    const nameOptions: ComboboxOption[] = sortedCertItems.map(item => ({
+      value: item.label,
+      label: item.label,
+      badge: item.source === 'cert' ? `${item.count} HS` : 'Bằng cấp',
+      subLabel:
+        item.source === 'cert'
+          ? item.issuers.size > 0
+            ? `Chứng chỉ hiện có · ${Array.from(item.issuers).slice(0, 2).join(', ')}`
+            : 'Chứng chỉ hiện có trên hệ thống'
+          : 'Văn bằng / học vị hiện có trên hệ thống',
+    }));
+
+    // Append fallback samples only if not already present
+    for (const def of fallbackCertNames) {
+      if (!certMap.has(def.toLowerCase())) {
+        nameOptions.push({
+          value: def,
+          label: def,
+          badge: 'Mẫu',
+          subLabel: 'Gợi ý mẫu ngành CLS',
+        });
+      }
+    }
+
+    const quickNames = sortedCertItems.length > 0
+      ? sortedCertItems.slice(0, 5).map(i => i.label)
+      : fallbackCertNames.slice(0, 5);
+
+    const sortedIssuers = Array.from(issuerMap.values()).sort((a, b) => {
+      if (b.count !== a.count) return b.count - a.count;
+      return a.label.localeCompare(b.label, 'vi');
+    });
+
+    const issuerOptions: ComboboxOption[] = sortedIssuers.map(item => ({
+      value: item.label,
+      label: item.label,
+      badge: `${item.count}`,
+      subLabel: 'Cơ quan cấp đã sử dụng',
+    }));
+
+    const fallbackIssuers = [
+      'Bộ Y Tế',
+      'Sở Y Tế TP. Hà Nội',
+      'Sở Y Tế TP. Hồ Chí Minh',
+      'Sở Khoa Học & Công Nghệ',
+      'Viện Tim Mạch Quốc Gia',
+      'Hội Điện Quang & Y Học Hạt Nhân Việt Nam',
+      'Viện Công Nhận Chất Lượng BoA',
+    ];
+    for (const def of fallbackIssuers) {
+      if (!issuerMap.has(def.toLowerCase())) {
+        issuerOptions.push({ value: def, label: def, subLabel: 'Gợi ý mẫu' });
+      }
+    }
+
+    return {
+      certNameSuggestionOptions: nameOptions,
+      certQuickSuggestionNames: quickNames,
+      certIssuedBySuggestionOptions: issuerOptions,
+    };
+  }, [profiles]);
+
+  const certOwnerOptions = useMemo<ComboboxOption[]>(() => {
+    const sourceList = !editingCert ? activeProfiles : profiles;
+    return sourceList
+      .filter(p => canManageStaffTarget(actorAccess, 'cert', p, rooms))
+      .map(p => ({
+        value: p.userId,
+        label: p.fullName,
+        subLabel: `${p.title?.trim() || 'Nhân viên'} · ${p.departmentSection}${p.room ? ` (${p.room})` : ''}`,
+        badge:
+          p.currentStatus === 'Part-time'
+            ? 'Part-time'
+            : p.currentStatus === 'Đã nghỉ việc'
+              ? 'Đã nghỉ việc'
+              : undefined,
+      }));
+  }, [editingCert, activeProfiles, profiles, actorAccess, rooms]);
 
   // Filter staff profiles (base match without status filter, used for live status chip counts)
   const baseMatchedProfiles = profiles.filter(p => {
@@ -3808,10 +3945,16 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
                           </td>
                           <td className="p-2.5 text-[#718096]">{cert.issuedBy}</td>
                           <td className="p-2.5 text-[#718096] whitespace-nowrap">{formatDateVN(cert.issuedDate)}</td>
-                          <td className="p-2.5 font-semibold text-[#263445] whitespace-nowrap">
-                            <span className={cert.status === 'Hết hiệu lực' ? 'text-red-600 font-bold' : cert.status === 'Sắp hết hạn' ? 'text-amber-600 font-bold' : 'text-[#263445]'}>
-                              {formatDateVN(cert.expiryDate)}
-                            </span>
+                          <td className="p-2.5 font-semibold text-[#263445] dark:text-slate-200 whitespace-nowrap">
+                            {cert.expiryDate?.trim() ? (
+                              <span className={cert.status === 'Hết hiệu lực' ? 'text-red-600 font-bold' : cert.status === 'Sắp hết hạn' ? 'text-amber-600 font-bold' : 'text-[#263445] dark:text-slate-200'}>
+                                {formatDateVN(cert.expiryDate)}
+                              </span>
+                            ) : (
+                              <span className="text-slate-400 dark:text-slate-500 font-medium italic">
+                                Vô thời hạn
+                              </span>
+                            )}
                           </td>
                           <td className="p-2.5 whitespace-nowrap">
                             <span className={`px-2 py-0.5 rounded text-[11px] font-semibold inline-flex items-center gap-1 ${
@@ -6918,82 +7061,59 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
             <form onSubmit={handleSaveCert} className="p-6 space-y-4 overflow-y-auto text-xs">
               {/* Nhân viên sở hữu chứng chỉ */}
               <div>
-                <label className="block font-semibold text-slate-700 mb-1">
+                <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">
                   Cán Bộ / Nhân Viên Sở Hữu <span className="text-red-500">*</span>
                 </label>
-                <select
-                  required
+                <SearchableCombobox
                   value={certStaffUserId}
-                  onChange={e => setCertStaffUserId(e.target.value)}
-                  className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl outline-none focus:ring-2 focus:ring-indigo-500 font-medium text-slate-800"
-                >
-                  <option value="">-- Chọn cán bộ / nhân viên --</option>
-                  {(!editingCert ? activeProfiles : profiles)
-                    .filter(p => canManageStaffTarget(actorAccess, 'cert', p, rooms))
-                    .map((p, idx) => (
-                      <option key={`${p.userId}-${idx}`} value={p.userId}>
-                        {p.fullName} ({p.title} - {p.departmentSection})
-                      </option>
-                    ))}
-                </select>
+                  onChange={setCertStaffUserId}
+                  options={certOwnerOptions}
+                  allowEmpty={false}
+                  required
+                  placeholder="Gõ tên, chức danh hoặc bộ phận để tìm nhanh..."
+                  noResultsLabel="Không tìm thấy cán bộ / nhân viên phù hợp"
+                  inputClassName="py-2.5 text-xs font-medium rounded-xl"
+                />
               </div>
 
               {/* Tên chứng chỉ */}
               <div>
-                <label className="block font-semibold text-slate-700 mb-1">
+                <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">
                   Tên Chứng Chỉ / Giấy Phép <span className="text-red-500">*</span>
                 </label>
-                <input
-                  type="text"
-                  required
-                  list="cert-name-presets"
-                  placeholder="VD: Chứng chỉ Hành Nghề Khám Chữa Bệnh CĐHA..."
+                <SearchableCombobox
                   value={certName}
-                  onChange={e => setCertName(e.target.value)}
-                  className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl outline-none focus:ring-2 focus:ring-indigo-500 font-semibold text-slate-800"
+                  onChange={setCertName}
+                  options={certNameSuggestionOptions}
+                  allowEmpty={false}
+                  allowCustomValue
+                  required
+                  placeholder="Gõ để tìm văn bằng/chứng chỉ hiện có hoặc nhập mới..."
+                  inputClassName="py-2.5 text-xs font-semibold rounded-xl"
                 />
-                <datalist id="cert-name-presets">
-                  <option value="Chứng chỉ Hành Nghề Khám Chữa Bệnh CĐHA" />
-                  <option value="Chứng chỉ An Toàn Bức Xạ Hạt Nhân & Phòng Rạ" />
-                  <option value="Chứng chỉ Quản Lý Chất Lượng Phòng Xét Nghiệm ISO 15189:2022" />
-                  <option value="Chứng chỉ Chụp & Đọc Phim MRI 3.0T Nâng Cao" />
-                  <option value="Chứng chỉ Thực Hành Siêu Âm Tim Mạch Doppler" />
-                  <option value="Chứng chỉ Siêu Âm Tổng Quát & Mạch Máu" />
-                  <option value="Chứng chỉ Kỹ Thuật Viên X-quang & CT Scanner" />
-                  <option value="Chứng chỉ An Toàn Tiêm Thuốc Cản Quang Đường Tĩnh Mạch" />
-                </datalist>
-                {/* Gợi ý chọn nhanh */}
-                <div className="flex flex-wrap gap-1 mt-1.5">
-                  <span className="text-[10px] text-slate-400 font-bold mr-0.5">Gợi ý nhanh:</span>
-                  {[
-                    'CCHN Khám Chữa Bệnh CĐHA',
-                    'An Toàn Bức Xạ',
-                    'ISO 15189:2022',
-                    'Siêu Âm Tim Mạch',
-                    'MRI Nâng Cao'
-                  ].map(preset => (
-                    <button
-                      key={preset}
-                      type="button"
-                      onClick={() => {
-                        if (preset === 'CCHN Khám Chữa Bệnh CĐHA') setCertName('Chứng chỉ Hành Nghề Khám Chữa Bệnh CĐHA');
-                        else if (preset === 'An Toàn Bức Xạ') setCertName('Chứng chỉ An Toàn Bức Xạ Hạt Nhân & Phòng Rạ');
-                        else if (preset === 'ISO 15189:2022') setCertName('Chứng chỉ Quản Lý Chất Lượng Phòng Xét Nghiệm ISO 15189:2022');
-                        else if (preset === 'Siêu Âm Tim Mạch') setCertName('Chứng chỉ Thực Hành Siêu Âm Tim Mạch Doppler');
-                        else if (preset === 'MRI Nâng Cao') setCertName('Chứng chỉ Chụp & Đọc Phim MRI 3.0T Nâng Cao');
-                      }}
-                      className="text-[10px] px-2 py-0.5 rounded bg-slate-100 hover:bg-indigo-50 hover:text-indigo-700 text-slate-600 border border-slate-200 transition-colors"
-                    >
-                      {preset}
-                    </button>
-                  ))}
-                </div>
+                {/* Gợi ý chọn nhanh dựa trên dữ liệu thực tế */}
+                {certQuickSuggestionNames.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1 mt-1.5">
+                    <span className="text-[10px] text-slate-400 font-bold mr-0.5">Gợi ý nhanh:</span>
+                    {certQuickSuggestionNames.map(preset => (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => setCertName(preset)}
+                        title={preset}
+                        className="max-w-[200px] truncate text-[10px] px-2 py-0.5 rounded bg-slate-100 hover:bg-indigo-50 hover:text-indigo-700 dark:bg-slate-800 dark:hover:bg-indigo-950/60 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 transition-colors cursor-pointer"
+                      >
+                        {preset}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
 
               {/* Mã số chứng chỉ & Cơ quan cấp */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
-                  <label className="block font-semibold text-slate-700 mb-1">
+                  <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">
                     Mã Số Chứng Chỉ <span className="text-red-500">*</span>
                   </label>
                   <input
@@ -7002,38 +7122,30 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
                     placeholder="VD: CCHN-001882/BYT"
                     value={certCode}
                     onChange={e => setCertCode(e.target.value)}
-                    className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl outline-none focus:ring-2 focus:ring-indigo-500 font-mono text-slate-800"
+                    className="w-full p-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl outline-none focus:ring-2 focus:ring-blue-500 font-mono text-slate-800 dark:text-slate-100"
                   />
                 </div>
                 <div>
-                  <label className="block font-semibold text-slate-700 mb-1">
+                  <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">
                     Cơ Quan Cấp <span className="text-red-500">*</span>
                   </label>
-                  <input
-                    type="text"
-                    required
-                    list="cert-issuedby-presets"
-                    placeholder="VD: Bộ Y Tế, Sở Y Tế..."
+                  <SearchableCombobox
                     value={certIssuedBy}
-                    onChange={e => setCertIssuedBy(e.target.value)}
-                    className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl outline-none focus:ring-2 focus:ring-indigo-500 font-medium text-slate-800"
+                    onChange={setCertIssuedBy}
+                    options={certIssuedBySuggestionOptions}
+                    allowEmpty={false}
+                    allowCustomValue
+                    required
+                    placeholder="VD: Bộ Y Tế, Sở Y Tế..."
+                    inputClassName="py-2.5 text-xs font-medium rounded-xl"
                   />
-                  <datalist id="cert-issuedby-presets">
-                    <option value="Bộ Y Tế" />
-                    <option value="Sở Y Tế TP. Hà Nội" />
-                    <option value="Sở Y Tế TP. Hồ Chí Minh" />
-                    <option value="Sở Khoa Học & Công Nghệ" />
-                    <option value="Viện Tim Mạch Quốc Gia" />
-                    <option value="Hội Điện Quang & Y Học Hạt Nhân Việt Nam" />
-                    <option value="Viện Công Nhận Chất Lượng BoA" />
-                  </datalist>
                 </div>
               </div>
 
               {/* Ngày cấp, Hạn hiệu lực & Trạng thái */}
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                 <div>
-                  <label className="block font-semibold text-slate-700 mb-1">
+                  <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">
                     Ngày Cấp <span className="text-red-500">*</span>
                   </label>
                   <input
@@ -7041,30 +7153,43 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
                     required
                     value={certIssuedDate}
                     onChange={e => setCertIssuedDate(e.target.value)}
-                    className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl outline-none focus:ring-2 focus:ring-indigo-500 font-medium text-slate-800"
+                    className="w-full p-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl outline-none focus:ring-2 focus:ring-blue-500 font-medium text-slate-800 dark:text-slate-100"
                   />
                 </div>
                 <div>
-                  <label className="block font-semibold text-slate-700 mb-1">
-                    Hạn Hiệu Lực <span className="text-red-500">*</span>
-                  </label>
+                  <div className="flex items-center justify-between mb-1 gap-1">
+                    <label className="font-semibold text-slate-700 dark:text-slate-200">
+                      Hạn Hiệu Lực <span className="text-[10px] font-normal text-slate-400">(Tùy chọn)</span>
+                    </label>
+                    {certExpiryDate && (
+                      <button
+                        type="button"
+                        onClick={() => handleExpiryDateChange('')}
+                        className="text-[10px] text-blue-600 dark:text-blue-400 hover:underline font-semibold cursor-pointer whitespace-nowrap"
+                        title="Xóa ngày hết hạn (chuyển thành vô thời hạn)"
+                      >
+                        Vô thời hạn
+                      </button>
+                    )}
+                  </div>
                   <input
                     type="date"
-                    required
                     value={certExpiryDate}
                     onChange={e => handleExpiryDateChange(e.target.value)}
-                    className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl outline-none focus:ring-2 focus:ring-indigo-500 font-medium text-slate-800"
+                    className="w-full p-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl outline-none focus:ring-2 focus:ring-blue-500 font-medium text-slate-800 dark:text-slate-100"
                   />
                 </div>
                 <div>
                   <div className="flex items-center justify-between mb-1">
-                    <label className="font-semibold text-slate-700">Trạng Thái:</label>
-                    <span className="text-[10px] text-indigo-600 font-medium">(Tự động tính)</span>
+                    <label className="font-semibold text-slate-700 dark:text-slate-200">Trạng Thái:</label>
+                    <span className="text-[10px] text-blue-600 dark:text-blue-400 font-medium">
+                      {certExpiryDate ? '(Tự động tính)' : '(Vô thời hạn)'}
+                    </span>
                   </div>
                   <select
                     value={certStatus}
                     onChange={e => setCertStatus(e.target.value as any)}
-                    className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl outline-none focus:ring-2 focus:ring-indigo-500 font-semibold text-slate-800"
+                    className="w-full p-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl outline-none focus:ring-2 focus:ring-blue-500 font-semibold text-slate-800 dark:text-slate-100"
                   >
                     <option value="Còn hiệu lực">🟢 Còn hiệu lực</option>
                     <option value="Sắp hết hạn">🟡 Sắp hết hạn (≤ 6 tháng)</option>
@@ -7075,7 +7200,7 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
 
               {/* Đường dẫn tệp scan hoặc ghi chú hồ sơ */}
               <div>
-                <label className="block font-semibold text-slate-700 mb-1">
+                <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">
                   Đường Dẫn Tệp Scan / Ghi Chú Hồ Sơ (Tùy chọn):
                 </label>
                 <div className="relative">
@@ -7084,7 +7209,7 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
                     placeholder="VD: CCHN_PhamDucThanh_2022.pdf hoặc Tủ hồ sơ A-03"
                     value={certFileUrl}
                     onChange={e => setCertFileUrl(e.target.value)}
-                    className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl outline-none focus:ring-2 focus:ring-indigo-500 text-slate-800 pl-9"
+                    className="w-full p-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl outline-none focus:ring-2 focus:ring-blue-500 text-slate-800 dark:text-slate-100 pl-9"
                   />
                   <FileText className="w-4 h-4 text-slate-400 absolute left-3 top-3" />
                 </div>
