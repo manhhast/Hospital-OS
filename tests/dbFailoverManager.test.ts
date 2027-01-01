@@ -42,6 +42,12 @@ test('buildUpsertSql uses parameterized queries, newest-wins guard, jsonb casts,
   const auditSpec = SYNC_TABLE_SPECS.find((s) => s.table === 'his_attendance_audit_logs')!;
   const auditSql = buildUpsertSql(auditSpec, auditSpec.columns);
   assert.ok(auditSql.includes('ON CONFLICT (id) DO NOTHING'));
+
+  const cellSpec = SYNC_TABLE_SPECS.find((s) => s.table === 'his_report_cells')!;
+  const cellSql = buildUpsertSql(cellSpec, cellSpec.columns);
+  assert.ok(
+    cellSql.includes('(EXCLUDED.is_manual = TRUE OR his_report_cells.is_manual IS DISTINCT FROM TRUE)')
+  );
 });
 
 test('mergePostgresDatabases merges rows cleanly, skips ephemeral leases, and handles quota errors', async () => {

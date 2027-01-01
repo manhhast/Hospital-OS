@@ -467,7 +467,7 @@ BEGIN
 
   v_pk_key := TG_TABLE_NAME || '::' || array_to_string(v_pk_parts, '::');
   v_now_ms := (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT;
-  v_event_key := txid_current()::TEXT || ':' || v_op || ':' || md5(v_pk_key) || ':' || nextval(pg_get_serial_sequence('his_db_change_outbox', 'id'))::TEXT;
+  v_event_key := txid_current()::TEXT || ':' || v_op || ':' || md5(v_pk_key || ':' || clock_timestamp()::TEXT || ':' || random()::TEXT);
 
   INSERT INTO his_db_change_outbox (
     event_key, table_name, op, pk_json, pk_key, changed_at_ms, status, attempts, next_retry_at_ms
@@ -490,35 +490,69 @@ $$;
  * Installs idempotent AFTER INSERT/UPDATE/DELETE triggers on all 24 domain tables
  * in SYNC_TABLE_SPECS. Table/column identifiers come strictly from hardcoded specs.
  */
-export async function installOutboxTriggersOnPool(pool: Pool): Promise<TriggerInstallResult> {
+export async function installOutboxTriggersOnPool(
+  pool: Pool,
+  options?: { onlyMissing?: boolean }
+): Promise<TriggerInstallResult> {
   await ensureIncrementalSyncSchema(pool);
   const installed: string[] = [];
   const skippedTables: string[] = [];
+  const onlyMissing = Boolean(options?.onlyMissing);
 
   try {
-    await pool.query(buildTriggerFunctionSql());
-
     const existingTablesRes = await pool.query<{ table_name: string }>(
       `SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'`
     );
     const existingTables = new Set(existingTablesRes.rows.map((r) => r.table_name));
 
+    let existingTriggers = new Set<string>();
+    if (onlyMissing) {
+      try {
+        const trgRes = await pool.query<{ tgname: string }>(
+          `SELECT t.tgname
+           FROM pg_trigger t
+           JOIN pg_class c ON c.oid = t.tgrelid
+           JOIN pg_namespace n ON n.oid = c.relnamespace
+           WHERE NOT t.tgisinternal
+             AND n.nspname = 'public'
+             AND t.tgname LIKE 'his_trg_outbox_%'`
+        );
+        existingTriggers = new Set(trgRes.rows.map((r) => r.tgname));
+      } catch {
+        // If catalog query is unavailable (e.g., minimal mock pool), fall through to full install
+        existingTriggers = new Set();
+      }
+    }
+
+    const toInstall: SyncTableSpec[] = [];
     for (const spec of SYNC_TABLE_SPECS) {
       if (!existingTables.has(spec.table)) {
         skippedTables.push(spec.table);
         continue;
       }
       const trgName = `his_trg_outbox_${spec.table}`;
-      const pkArgs = spec.primaryKeys.map((k) => `'${k}'`).join(", ");
-      const ops = spec.insertOnly ? "INSERT" : "INSERT OR UPDATE OR DELETE";
-      await pool.query(`DROP TRIGGER IF EXISTS ${trgName} ON ${spec.table}`);
-      await pool.query(`
-        CREATE TRIGGER ${trgName}
-        AFTER ${ops} ON ${spec.table}
-        FOR EACH ROW
-        EXECUTE FUNCTION his_capture_outbox_event(${pkArgs})
-      `);
-      installed.push(spec.table);
+      if (onlyMissing && existingTriggers.has(trgName)) {
+        installed.push(spec.table);
+        continue;
+      }
+      toInstall.push(spec);
+    }
+
+    if (toInstall.length > 0 || !onlyMissing) {
+      await pool.query(buildTriggerFunctionSql());
+      for (const spec of toInstall) {
+        const trgName = `his_trg_outbox_${spec.table}`;
+        const pkArgs = spec.primaryKeys.map((k) => `'${k}'`).join(", ");
+        const ops = spec.insertOnly ? "INSERT" : "INSERT OR UPDATE OR DELETE";
+        await pool.query(`DROP TRIGGER IF EXISTS ${trgName} ON ${spec.table}`);
+        await pool.query(`
+          CREATE TRIGGER ${trgName}
+          AFTER ${ops} ON ${spec.table}
+          FOR EACH ROW
+          EXECUTE FUNCTION his_capture_outbox_event(${pkArgs})
+        `);
+        installed.push(spec.table);
+      }
     }
 
     return {
@@ -948,6 +982,7 @@ async function runBaselineBootstrap(
   failed: number;
   rebuiltBucketTypes: string[];
   rebuiltArchiveKeys: string[];
+  projectionError?: string;
 }> {
   let upserted = 0;
   let skipped = 0;
@@ -1007,7 +1042,8 @@ async function runBaselineBootstrap(
             spec,
             activeCols,
             row,
-            spec.insertOnly ? "insert_only" : "overwrite"
+            spec.insertOnly ? "insert_only" : "overwrite",
+            { protectManualCells: true }
           );
           if (outcome === "inserted_or_updated") {
             stat.upserted += 1;
@@ -1045,6 +1081,7 @@ async function runBaselineBootstrap(
   // Rebuild projections cleanly on Supabase if domain rows were seeded
   const rebuiltBucketTypes: string[] = [];
   const rebuiltArchiveKeys: string[] = [];
+  let projectionError: string | undefined;
   if (touchedEntityTypes.size > 0 || touchedArchiveKeys.size > 0) {
     const client = await targetPool.connect();
     try {
@@ -1059,14 +1096,16 @@ async function runBaselineBootstrap(
         rebuiltArchiveKeys.push(ak);
       }
       await client.query("COMMIT");
-    } catch {
+    } catch (projErr) {
       await client.query("ROLLBACK").catch(() => {});
+      failed += 1;
+      projectionError = `Lỗi tái dựng projection sau khởi tạo: ${sanitizeSyncError(projErr)}`;
     } finally {
       client.release();
     }
   }
 
-  return { upserted, skipped, failed, rebuiltBucketTypes, rebuiltArchiveKeys };
+  return { upserted, skipped, failed, rebuiltBucketTypes, rebuiltArchiveKeys, projectionError };
 }
 
 export interface RunIncrementalSyncOptions {
@@ -1091,7 +1130,7 @@ export async function runNeonToSupabaseIncrementalSync(
   options: RunIncrementalSyncOptions
 ): Promise<IncrementalSyncRunResult> {
   const { sourcePool, targetPool, triggerMode } = options;
-  const actor = options.actor || { id: "SYS-CRON", name: "Đồng bộ tự động 01:00" };
+  const actor = options.actor || { id: "SYS-CRON", name: "Đồng bộ tự động" };
   const startedAtMs = options.nowMs ?? Date.now();
   const runId = `inc_${startedAtMs}_${crypto.randomBytes(3).toString("hex")}`;
 
@@ -1100,21 +1139,31 @@ export async function runNeonToSupabaseIncrementalSync(
     await ensureSyncControlTables(targetPool);
 
     if (options.ensureTriggers) {
-      await installOutboxTriggersOnPool(sourcePool);
+      await installOutboxTriggersOnPool(sourcePool, { onlyMissing: true });
     }
 
     const checkpoint = await loadIncrementalCheckpoint(sourcePool);
     const config = checkpoint.config;
     const vnToday = getVietnamClockParts(startedAtMs).dateIso;
 
-    // 1. Crash / interruption recovery: reclaim expired processing leases
-    const reclaimRes = await sourcePool.query(
+    // 1. Crash / interruption recovery: reclaim expired processing leases & count attempts
+    const reclaimRes = await sourcePool.query<{ status: string }>(
       `UPDATE his_db_change_outbox
-       SET status = 'pending', lease_owner = NULL, lease_until_ms = NULL
-       WHERE status = 'processing' AND COALESCE(lease_until_ms, 0) < $1`,
-      [startedAtMs]
+       SET attempts = attempts + 1,
+           status = CASE WHEN attempts + 1 >= $2 THEN 'dead_letter' ELSE 'pending' END,
+           lease_owner = NULL,
+           lease_until_ms = NULL,
+           next_retry_at_ms = 0,
+           last_error = CASE
+             WHEN attempts + 1 >= $2 THEN 'Quá thời gian giữ khóa (lease) vượt quá số lần thử tối đa.'
+             ELSE 'Thu hồi khóa giữ quá hạn (stale lease) để thử lại.'
+           END
+       WHERE status = 'processing' AND COALESCE(lease_until_ms, 0) < $1
+       RETURNING status`,
+      [startedAtMs, config.maxAttempts]
     );
     const reclaimedStaleLeases = reclaimRes.rowCount || 0;
+    const reclaimedDeadLetters = (reclaimRes.rows || []).filter((r) => r.status === "dead_letter").length;
 
     const tableStats: IncrementalSyncRunResult["tableStats"] = {};
     let mode: "incremental" | "bootstrap" = "incremental";
@@ -1122,7 +1171,7 @@ export async function runNeonToSupabaseIncrementalSync(
     let deleted = 0;
     let skippedEvents = 0;
     let failedEvents = 0;
-    let deadLetterEvents = 0;
+    let deadLetterEvents = reclaimedDeadLetters;
     let fetchedEvents = 0;
     let coalescedKeys = 0;
     let prunedSyncedRows = 0;
@@ -1157,6 +1206,9 @@ export async function runNeonToSupabaseIncrementalSync(
         failedEvents = bs.failed;
         rebuiltBucketTypes.push(...bs.rebuiltBucketTypes);
         rebuiltArchiveKeys.push(...bs.rebuiltArchiveKeys);
+        if (bs.projectionError) {
+          runError = bs.projectionError;
+        }
 
         // Only advance bootstrapCompleted if baseline had 0 failures
         config.bootstrapCompleted = bs.failed === 0;
@@ -1381,8 +1433,9 @@ export async function runNeonToSupabaseIncrementalSync(
               rebuiltArchiveKeys.push(ak);
             }
             await client.query("COMMIT");
-          } catch {
+          } catch (projErr) {
             await client.query("ROLLBACK").catch(() => {});
+            runError = `Lỗi tái dựng projection trên Supabase: ${sanitizeSyncError(projErr)}`;
           } finally {
             client.release();
           }
@@ -1601,7 +1654,9 @@ export function createIncrementalSyncScheduler(deps: IncrementalSchedulerDeps) {
         triggerMode: dueBySchedule ? triggerMode : "retry_sweep",
         actor: {
           id: "SYS-INCREMENTAL-SYNC",
-          name: dueBySchedule ? "Lịch đồng bộ 01:00 (VN)" : "Tự động thử lại đồng bộ",
+          name: dueBySchedule
+            ? `Lịch đồng bộ ${String(cp.config.hourVn).padStart(2, "0")}:${String(cp.config.minuteVn).padStart(2, "0")} (VN)`
+            : "Tự động thử lại đồng bộ",
         },
         ensureTriggers: true,
         nowMs,
@@ -1625,7 +1680,7 @@ export function createIncrementalSyncScheduler(deps: IncrementalSchedulerDeps) {
       void tick("backend_scheduler");
     }, 60_000);
     schedulerTimer.unref?.();
-    console.log("[DbIncrementalSync] Backend scheduler started (default 01:00 Asia/Ho_Chi_Minh).");
+    console.log("[DbIncrementalSync] Backend scheduler started (Asia/Ho_Chi_Minh).");
   };
 
   const stop = () => {

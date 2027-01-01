@@ -382,8 +382,11 @@ export async function ensureSyncControlTables(pool: Pool): Promise<void> {
       recovered_detected_at_ms BIGINT,
       recovered_check_json JSONB,
       recovery_dismissed_at_ms BIGINT,
+      failback_conflict_policy TEXT NOT NULL DEFAULT 'auto_when_clean',
       updated_at_ms BIGINT NOT NULL DEFAULT 0
     );
+    ALTER TABLE his_db_sync_state
+      ADD COLUMN IF NOT EXISTS failback_conflict_policy TEXT NOT NULL DEFAULT 'auto_when_clean';
 
     CREATE TABLE IF NOT EXISTS his_db_sync_history (
       id TEXT PRIMARY KEY,
@@ -435,6 +438,7 @@ export interface PersistedSyncState {
   recoveredDetectedAtMs: number | null;
   recoveredCheck: DbConnectionHealth | null;
   recoveryDismissedAtMs: number | null;
+  failbackConflictPolicy?: "auto_when_clean" | "always_confirm";
   updatedAtMs: number;
 }
 
@@ -447,6 +451,7 @@ export async function loadPersistedSyncState(pool: Pool): Promise<PersistedSyncS
     const row = res.rows[0];
     if (!row) return null;
     const mode = String(row.active_mode || "auto");
+    const rawPolicy = String(row.failback_conflict_policy || "auto_when_clean");
     return {
       activeMode: mode === "primary" || mode === "fallback" ? mode : "auto",
       pendingFallbackSync: Boolean(row.pending_fallback_sync),
@@ -457,6 +462,7 @@ export async function loadPersistedSyncState(pool: Pool): Promise<PersistedSyncS
       recoveredDetectedAtMs: row.recovered_detected_at_ms ? Number(row.recovered_detected_at_ms) : null,
       recoveredCheck: (row.recovered_check_json as DbConnectionHealth) || null,
       recoveryDismissedAtMs: row.recovery_dismissed_at_ms ? Number(row.recovery_dismissed_at_ms) : null,
+      failbackConflictPolicy: rawPolicy === "always_confirm" ? "always_confirm" : "auto_when_clean",
       updatedAtMs: Number(row.updated_at_ms || 0),
     };
   } catch {
@@ -503,6 +509,8 @@ export async function savePersistedSyncState(
         patch.recoveryDismissedAtMs !== undefined
           ? patch.recoveryDismissedAtMs
           : existing?.recoveryDismissedAtMs ?? null,
+      failbackConflictPolicy:
+        patch.failbackConflictPolicy ?? existing?.failbackConflictPolicy ?? "auto_when_clean",
       updatedAtMs: now,
     };
 
@@ -510,9 +518,9 @@ export async function savePersistedSyncState(
       `INSERT INTO his_db_sync_state (
          id, active_mode, pending_fallback_sync, last_fallback_write_ms, last_fallback_write_group,
          last_failover_at_ms, last_failover_reason, recovered_detected_at_ms, recovered_check_json,
-         recovery_dismissed_at_ms, updated_at_ms
+         recovery_dismissed_at_ms, failback_conflict_policy, updated_at_ms
        )
-       VALUES ('singleton', $1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10)
+       VALUES ('singleton', $1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11)
        ON CONFLICT (id) DO UPDATE SET
          active_mode = EXCLUDED.active_mode,
          pending_fallback_sync = EXCLUDED.pending_fallback_sync,
@@ -523,6 +531,7 @@ export async function savePersistedSyncState(
          recovered_detected_at_ms = EXCLUDED.recovered_detected_at_ms,
          recovered_check_json = EXCLUDED.recovered_check_json,
          recovery_dismissed_at_ms = EXCLUDED.recovery_dismissed_at_ms,
+         failback_conflict_policy = EXCLUDED.failback_conflict_policy,
          updated_at_ms = EXCLUDED.updated_at_ms`,
       [
         next.activeMode,
@@ -534,6 +543,7 @@ export async function savePersistedSyncState(
         next.recoveredDetectedAtMs,
         next.recoveredCheck ? JSON.stringify(next.recoveredCheck) : null,
         next.recoveryDismissedAtMs,
+        next.failbackConflictPolicy ?? "auto_when_clean",
         next.updatedAtMs,
       ]
     );
@@ -1711,7 +1721,8 @@ export async function upsertRowInTx(
   spec: SyncTableSpec,
   activeColumns: readonly string[],
   row: Record<string, unknown>,
-  mode: "insert_only" | "overwrite" | "newest_wins"
+  mode: "insert_only" | "overwrite" | "newest_wins",
+  options?: { protectManualCells?: boolean }
 ): Promise<"inserted_or_updated" | "skipped"> {
   const jsonbSet = new Set(spec.jsonbColumns || []);
   const colList = activeColumns.join(", ");
@@ -1727,14 +1738,24 @@ export async function upsertRowInTx(
     sql = `INSERT INTO ${spec.table} (${colList}) VALUES (${placeholders}) ON CONFLICT (${pkList}) DO NOTHING`;
   } else {
     const setClause = updateCols.map((c) => `${c} = EXCLUDED.${c}`).join(", ");
-    let whereClause = "";
+    const conditions: string[] = [];
     if (mode === "newest_wins") {
       if (spec.updatedAtMsColumn && activeColumns.includes(spec.updatedAtMsColumn)) {
-        whereClause = ` WHERE COALESCE(EXCLUDED.${spec.updatedAtMsColumn}, 0) >= COALESCE(${spec.table}.${spec.updatedAtMsColumn}, 0)`;
+        conditions.push(
+          `COALESCE(EXCLUDED.${spec.updatedAtMsColumn}, 0) >= COALESCE(${spec.table}.${spec.updatedAtMsColumn}, 0)`
+        );
       } else if (spec.updatedAtTsColumn && activeColumns.includes(spec.updatedAtTsColumn)) {
-        whereClause = ` WHERE EXCLUDED.${spec.updatedAtTsColumn} >= ${spec.table}.${spec.updatedAtTsColumn}`;
+        conditions.push(`EXCLUDED.${spec.updatedAtTsColumn} >= ${spec.table}.${spec.updatedAtTsColumn}`);
       }
     }
+    if (
+      options?.protectManualCells &&
+      spec.table === "his_report_cells" &&
+      activeColumns.includes("is_manual")
+    ) {
+      conditions.push(`(EXCLUDED.is_manual = TRUE OR ${spec.table}.is_manual IS DISTINCT FROM TRUE)`);
+    }
+    const whereClause = conditions.length > 0 ? ` WHERE ${conditions.join(" AND ")}` : "";
     sql = `INSERT INTO ${spec.table} (${colList}) VALUES (${placeholders}) ON CONFLICT (${pkList}) DO UPDATE SET ${setClause}${whereClause}`;
   }
 

@@ -8,6 +8,7 @@ import {
   getDefaultIncrementalConfig,
   getVietnamClockParts,
   INCREMENTAL_CHECKPOINT_KEY,
+  installOutboxTriggersOnPool,
   isScheduledSyncDue,
   requeueFailedOutboxEvents,
   runNeonToSupabaseIncrementalSync,
@@ -180,16 +181,20 @@ function makeIncrementalTestPool(
         return { rows: [], rowCount: cnt };
       }
       const nowMs = Number(params[0]);
-      let cnt = 0;
+      const maxAttempts = params.length >= 2 ? Number(params[1]) : 5;
+      const returningRows: Row[] = [];
       for (const r of outbox) {
         if (r.status === "processing" && Number(r.lease_until_ms || 0) < nowMs) {
-          r.status = "pending";
+          const nextAttempts = Number(r.attempts || 0) + 1;
+          r.attempts = nextAttempts;
+          r.status = nextAttempts >= maxAttempts ? "dead_letter" : "pending";
           r.lease_owner = null;
           r.lease_until_ms = null;
-          cnt += 1;
+          r.next_retry_at_ms = 0;
+          returningRows.push({ status: r.status });
         }
       }
-      return { rows: [], rowCount: cnt };
+      return { rows: returningRows, rowCount: returningRows.length };
     }
 
     // Select attempts from outbox
@@ -651,4 +656,183 @@ test("verifyCronWebhookSecret fails closed when unset and verifies exact secret"
 
   const valid = verifyCronWebhookSecret("super-secret-cron-token-123456", "super-secret-cron-token-123456");
   assert.equal(valid.ok, true);
+});
+
+test("stale lease hitting maxAttempts quarantines event to dead_letter instead of crash-looping", async () => {
+  const nowMs = vnDateTimeToEpochMs(2026, 12, 30, 18, 5, 0);
+  const neon = makeIncrementalTestPool({
+    tables: {
+      his_attendance_records: [
+        { id: "rec_crash", year: 2026, month: 12, user_id: "u1", day_of_month: 30, symbol_code: "P", updated_at_ms: 900 },
+      ],
+    },
+    outbox: [
+      {
+        id: 20,
+        event_key: "crash20",
+        table_name: "his_attendance_records",
+        op: "I",
+        pk_json: { id: "rec_crash" },
+        pk_key: "his_attendance_records::rec_crash",
+        changed_at_ms: nowMs - 300_000,
+        status: "processing",
+        attempts: 4,
+        lease_owner: "dead_worker",
+        lease_until_ms: nowMs - 60_000,
+      },
+    ],
+    checkpoints: [
+      {
+        checkpoint_key: INCREMENTAL_CHECKPOINT_KEY,
+        direction: "primary_to_fallback",
+        last_outbox_id: 19,
+        last_run_date_vn: null,
+        total_synced_rows: 0,
+        meta_json: { ...getDefaultIncrementalConfig(), maxAttempts: 5, bootstrapCompleted: true },
+        updated_at_ms: 0,
+      },
+    ],
+  });
+  const supabase = makeIncrementalTestPool({});
+
+  const res = await runNeonToSupabaseIncrementalSync({
+    sourcePool: neon.pool,
+    targetPool: supabase.pool,
+    triggerMode: "retry_sweep",
+    nowMs,
+  });
+
+  assert.equal(res.reclaimedStaleLeases, 1);
+  assert.equal(res.deadLetterEvents, 1);
+  assert.equal(res.success, false);
+  assert.equal(neon.outbox[0].status, "dead_letter");
+  assert.equal(neon.outbox[0].attempts, 5);
+  assert.equal(supabase.tables.get("his_attendance_records")?.length, 0);
+});
+
+test("installOutboxTriggersOnPool with onlyMissing skips existing triggers and avoids nextval burn", async () => {
+  const executedSql: string[] = [];
+  const pool = {
+    async query(sql: string) {
+      executedSql.push(sql);
+      if (sql.includes("information_schema.tables")) {
+        return {
+          rows: [
+            { table_name: "his_attendance_records" },
+            { table_name: "his_ai_user_memory" },
+          ],
+          rowCount: 2,
+        };
+      }
+      if (sql.includes("FROM pg_trigger")) {
+        return {
+          rows: [{ tgname: "his_trg_outbox_his_attendance_records" }],
+          rowCount: 1,
+        };
+      }
+      return { rows: [], rowCount: 0 };
+    },
+  } as unknown as Pool;
+
+  const res = await installOutboxTriggersOnPool(pool, { onlyMissing: true });
+  assert.equal(res.error, undefined);
+  assert.equal(res.installedCount, 2);
+  const dropped = executedSql.filter((s) => s.includes("DROP TRIGGER"));
+  assert.equal(dropped.length, 1);
+  assert.ok(dropped[0].includes("his_ai_user_memory"));
+  const fnSql = executedSql.find((s) => s.includes("CREATE OR REPLACE FUNCTION his_capture_outbox_event"));
+  assert.ok(fnSql);
+  assert.equal(fnSql!.includes("nextval("), false);
+
+  // When all triggers already exist, no CREATE OR REPLACE FUNCTION or DROP/CREATE TRIGGER runs
+  const executedSecond: string[] = [];
+  const allPresentPool = {
+    async query(sql: string) {
+      executedSecond.push(sql);
+      if (sql.includes("information_schema.tables")) {
+        return { rows: [{ table_name: "his_attendance_records" }], rowCount: 1 };
+      }
+      if (sql.includes("FROM pg_trigger")) {
+        return { rows: [{ tgname: "his_trg_outbox_his_attendance_records" }], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    },
+  } as unknown as Pool;
+  await installOutboxTriggersOnPool(allPresentPool, { onlyMissing: true });
+  assert.equal(executedSecond.some((s) => s.includes("DROP TRIGGER")), false);
+  assert.equal(executedSecond.some((s) => s.includes("CREATE OR REPLACE FUNCTION")), false);
+});
+
+test("projection rebuild error during incremental sync fails visibly instead of returning success", async () => {
+  const nowMs = vnDateTimeToEpochMs(2026, 12, 30, 18, 0, 0);
+  const neon = makeIncrementalTestPool({
+    tables: {
+      his_entities: [
+        {
+          entity_type: "patients",
+          entity_id: "p1",
+          sort_order: 1,
+          data: { id: "p1", name: "Nguyen Van A" },
+          version: 1,
+          updated_by_id: "u1",
+          updated_by_name: "Admin",
+          updated_at_ms: 1000,
+          deleted_at_ms: null,
+        },
+      ],
+    },
+    outbox: [
+      {
+        id: 1,
+        event_key: "e1",
+        table_name: "his_entities",
+        op: "I",
+        pk_json: { entity_type: "patients", entity_id: "p1" },
+        pk_key: "his_entities::patients::p1",
+        changed_at_ms: 1000,
+        status: "pending",
+        attempts: 0,
+      },
+    ],
+    checkpoints: [
+      {
+        checkpoint_key: INCREMENTAL_CHECKPOINT_KEY,
+        direction: "primary_to_fallback",
+        last_outbox_id: 0,
+        last_run_date_vn: null,
+        total_synced_rows: 0,
+        meta_json: { ...getDefaultIncrementalConfig(), bootstrapCompleted: true },
+        updated_at_ms: 0,
+      },
+    ],
+  });
+
+  const baseSupabase = makeIncrementalTestPool({});
+  const origConnect = baseSupabase.pool.connect.bind(baseSupabase.pool);
+  const failingSupabase = {
+    query: baseSupabase.pool.query.bind(baseSupabase.pool),
+    async connect() {
+      const client = await origConnect();
+      const origQuery = client.query.bind(client);
+      return {
+        release: () => client.release(),
+        async query(sql: string, params?: unknown[]) {
+          if (sql.includes("FROM his_entities") && sql.includes("WHERE entity_type")) {
+            throw new Error("Simulated projection rebuild failure");
+          }
+          return origQuery(sql, params);
+        },
+      };
+    },
+  } as unknown as Pool;
+
+  const res = await runNeonToSupabaseIncrementalSync({
+    sourcePool: neon.pool,
+    targetPool: failingSupabase,
+    triggerMode: "admin_manual",
+    nowMs,
+  });
+
+  assert.equal(res.success, false);
+  assert.ok(res.error?.includes("projection"));
 });

@@ -97,7 +97,7 @@ BEGIN
 
   v_pk_key := TG_TABLE_NAME || '::' || array_to_string(v_pk_parts, '::');
   v_now_ms := (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT;
-  v_event_key := txid_current()::TEXT || ':' || v_op || ':' || md5(v_pk_key) || ':' || nextval(pg_get_serial_sequence('his_db_change_outbox', 'id'))::TEXT;
+  v_event_key := txid_current()::TEXT || ':' || v_op || ':' || md5(v_pk_key || ':' || clock_timestamp()::TEXT || ':' || random()::TEXT);
 
   INSERT INTO his_db_change_outbox (
     event_key, table_name, op, pk_json, pk_key, changed_at_ms, status, attempts, next_retry_at_ms
@@ -112,24 +112,52 @@ BEGIN
 END;
 $$;
 
--- Trigger mẫu cho các bảng chính (gọi POST /api/admin/db-sync/incremental/install-triggers
--- để backend tự gắn đầy đủ cho cả 24 bảng an toàn và idempotent).
-DROP TRIGGER IF EXISTS his_trg_outbox_his_attendance_records ON his_attendance_records;
-CREATE TRIGGER his_trg_outbox_his_attendance_records
-AFTER INSERT OR UPDATE OR DELETE ON his_attendance_records
-FOR EACH ROW EXECUTE FUNCTION his_capture_outbox_event('id');
-
-DROP TRIGGER IF EXISTS his_trg_outbox_his_attendance_leave_requests ON his_attendance_leave_requests;
-CREATE TRIGGER his_trg_outbox_his_attendance_leave_requests
-AFTER INSERT OR UPDATE OR DELETE ON his_attendance_leave_requests
-FOR EACH ROW EXECUTE FUNCTION his_capture_outbox_event('id');
-
-DROP TRIGGER IF EXISTS his_trg_outbox_his_ai_user_memory ON his_ai_user_memory;
-CREATE TRIGGER his_trg_outbox_his_ai_user_memory
-AFTER INSERT OR UPDATE OR DELETE ON his_ai_user_memory
-FOR EACH ROW EXECUTE FUNCTION his_capture_outbox_event('id');
-
-DROP TRIGGER IF EXISTS his_trg_outbox_app_meta ON app_meta;
-CREATE TRIGGER his_trg_outbox_app_meta
-AFTER INSERT OR UPDATE OR DELETE ON app_meta
-FOR EACH ROW EXECUTE FUNCTION his_capture_outbox_event('meta_key');
+-- Cài đặt trigger idempotent cho đầy đủ 24 bảng nghiệp vụ nếu bảng đã tồn tại.
+-- Bảng insert-only chỉ gắn AFTER INSERT; các bảng còn lại gắn AFTER INSERT OR UPDATE OR DELETE.
+DO $$
+DECLARE
+  v_spec RECORD;
+  v_trg_name TEXT;
+  v_ops TEXT;
+BEGIN
+  FOR v_spec IN
+    SELECT * FROM (VALUES
+      ('app_buckets', '''bucket_key''', FALSE),
+      ('app_report_archives', '''archive_key''', FALSE),
+      ('app_meta', '''meta_key''', FALSE),
+      ('his_entities', '''entity_type'', ''entity_id''', FALSE),
+      ('his_report_services', '''archive_key'', ''service_id''', FALSE),
+      ('his_report_cells', '''archive_key'', ''service_id'', ''day''', FALSE),
+      ('his_file_blobs', '''id''', TRUE),
+      ('his_user_preferences', '''user_id'', ''pref_key''', FALSE),
+      ('his_reminder_logs', '''scope'', ''target_id''', FALSE),
+      ('his_telegram_notification_logs', '''id''', TRUE),
+      ('his_telegram_service_snapshots', '''snapshot_key''', FALSE),
+      ('his_attendance_symbols', '''id''', FALSE),
+      ('his_attendance_periods', '''period_key''', FALSE),
+      ('his_attendance_records', '''id''', FALSE),
+      ('his_annual_leave_balances', '''id''', FALSE),
+      ('his_attendance_leave_requests', '''id''', FALSE),
+      ('his_attendance_import_history', '''id''', TRUE),
+      ('his_attendance_audit_logs', '''id''', TRUE),
+      ('his_attendance_settings', '''settings_key''', FALSE),
+      ('his_weekly_roster_state', '''id''', FALSE),
+      ('his_leave_sheet_config', '''id''', FALSE),
+      ('his_ai_user_memory', '''id''', FALSE),
+      ('his_ai_user_preferences', '''user_id''', FALSE),
+      ('his_ai_feedback', '''id''', TRUE)
+    ) AS t(table_name, pk_args, insert_only)
+  LOOP
+    IF to_regclass('public.' || quote_ident(v_spec.table_name)) IS NULL THEN
+      CONTINUE;
+    END IF;
+    v_trg_name := 'his_trg_outbox_' || v_spec.table_name;
+    v_ops := CASE WHEN v_spec.insert_only THEN 'INSERT' ELSE 'INSERT OR UPDATE OR DELETE' END;
+    EXECUTE format('DROP TRIGGER IF EXISTS %I ON %I', v_trg_name, v_spec.table_name);
+    EXECUTE format(
+      'CREATE TRIGGER %I AFTER %s ON %I FOR EACH ROW EXECUTE FUNCTION his_capture_outbox_event(%s)',
+      v_trg_name, v_ops, v_spec.table_name, v_spec.pk_args
+    );
+  END LOOP;
+END;
+$$;

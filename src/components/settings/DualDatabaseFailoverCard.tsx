@@ -272,13 +272,48 @@ export const DualDatabaseFailoverCard: React.FC = () => {
   const loadAll = useCallback(async (quiet = false) => {
     if (!quiet) setLoading(true);
     try {
-      const [foRes, incRes, cfRes, evRes, histRes] = await Promise.all([
-        fetch('/api/admin/db-failover/status', { headers: authHeaders(), credentials: 'include' }).then((r) => r.json().catch(() => null)),
-        fetch('/api/admin/db-sync/incremental/status', { headers: authHeaders(), credentials: 'include' }).then((r) => r.json().catch(() => null)),
-        fetch('/api/admin/db-sync/conflicts?status=open&limit=50', { headers: authHeaders(), credentials: 'include' }).then((r) => r.json().catch(() => null)),
-        fetch('/api/admin/db-failover/events', { headers: authHeaders(), credentials: 'include' }).then((r) => r.json().catch(() => null)),
-        fetch('/api/admin/db-sync/history?limit=20', { headers: authHeaders(), credentials: 'include' }).then((r) => r.json().catch(() => null)),
+      const fetchJson = async (url: string, label: string) => {
+        const res = await fetch(url, { headers: authHeaders(), credentials: 'include' });
+        const data = await res.json().catch(() => null);
+        if (!res.ok) {
+          return {
+            ok: false as const,
+            label,
+            error: data?.error || `HTTP ${res.status}`,
+            data: null,
+          };
+        }
+        return { ok: true as const, label, error: null, data };
+      };
+
+      const settled = await Promise.allSettled([
+        fetchJson('/api/admin/db-failover/status', 'trạng thái failover'),
+        fetchJson('/api/admin/db-sync/incremental/status', 'trạng thái đồng bộ gia tăng'),
+        fetchJson('/api/admin/db-sync/conflicts?status=open&limit=50', 'danh sách xung đột'),
+        fetchJson('/api/admin/db-failover/events', 'sự kiện failover'),
+        fetchJson('/api/admin/db-sync/history?limit=20', 'lịch sử đồng bộ'),
       ]);
+
+      const failures: string[] = [];
+      const unwrap = (idx: number, fallbackLabel: string) => {
+        const item = settled[idx];
+        if (item.status === 'rejected') {
+          failures.push(fallbackLabel);
+          return null;
+        }
+        if (!item.value.ok) {
+          failures.push(`${item.value.label} (${item.value.error})`);
+          return null;
+        }
+        return item.value.data;
+      };
+
+      const foRes = unwrap(0, 'trạng thái failover');
+      const incRes = unwrap(1, 'trạng thái đồng bộ gia tăng');
+      const cfRes = unwrap(2, 'danh sách xung đột');
+      const evRes = unwrap(3, 'sự kiện failover');
+      const histRes = unwrap(4, 'lịch sử đồng bộ');
+
       if (foRes?.success) setStatus(foRes as FailoverStatusResponse);
       if (incRes?.success) {
         const typed = incRes as IncrementalStatusResponse;
@@ -303,7 +338,14 @@ export const DualDatabaseFailoverCard: React.FC = () => {
         setFailoverEvents((evRes.events || []) as FailoverEventItem[]);
       }
       if (histRes?.success) {
-        setHistoryRows((histRes.history || []) as HistoryRow[]);
+        setHistoryRows((histRes.items || []) as HistoryRow[]);
+      }
+
+      if (failures.length > 0 && !quiet) {
+        setMessage({
+          type: 'warn',
+          text: `Không thể tải đầy đủ: ${failures.join(', ')}.`,
+        });
       }
     } finally {
       if (!quiet) setLoading(false);
@@ -317,11 +359,19 @@ export const DualDatabaseFailoverCard: React.FC = () => {
         credentials: 'include',
       });
       const data = await res.json().catch(() => null);
-      if (data?.success) {
-        setOutboxEvents((data.events || []) as OutboxRow[]);
+      if (!res.ok || !data?.success) {
+        setMessage({
+          type: 'warn',
+          text: data?.error || `Không thể tải hàng chờ Outbox (HTTP ${res.status}).`,
+        });
+        return;
       }
+      setOutboxEvents((data.events || []) as OutboxRow[]);
     } catch {
-      // ignore fetch error
+      setMessage({
+        type: 'warn',
+        text: 'Không thể kết nối để tải hàng chờ Outbox.',
+      });
     }
   }, []);
 
@@ -420,9 +470,22 @@ export const DualDatabaseFailoverCard: React.FC = () => {
       if (!res.ok || !data?.success) {
         return { type: 'err', text: data?.error || 'Không thể lưu lịch đồng bộ.' };
       }
+      const saved = data.checkpoint?.config;
+      const savedHour = typeof saved?.hourVn === 'number' ? saved.hourVn : scheduleDraft.hourVn;
+      const savedMin = typeof saved?.minuteVn === 'number' ? saved.minuteVn : scheduleDraft.minuteVn;
+      if (saved) {
+        setScheduleDraft({
+          enabled: Boolean(saved.enabled),
+          hourVn: saved.hourVn,
+          minuteVn: saved.minuteVn,
+          batchSize: saved.batchSize,
+          maxAttempts: saved.maxAttempts,
+          retentionDays: saved.retentionDays,
+        });
+      }
       return {
         type: 'ok',
-        text: `Đã lưu lịch đồng bộ ${pad2(scheduleDraft.hourVn)}:${pad2(scheduleDraft.minuteVn)} (giờ Việt Nam).`,
+        text: `Đã lưu lịch đồng bộ ${pad2(savedHour)}:${pad2(savedMin)} (giờ Việt Nam).`,
       };
     });
 
@@ -831,7 +894,11 @@ export const DualDatabaseFailoverCard: React.FC = () => {
           {/* Sub-Tabs */}
           <div className="border-b border-slate-200 dark:border-slate-800 flex flex-wrap gap-1 pt-1">
             {([
-              { id: 'schedule', label: 'Lịch 01:00 VN & Chính sách', icon: SlidersHorizontal },
+              {
+                id: 'schedule',
+                label: `Lịch ${pad2(incStatus?.checkpoint?.config?.hourVn ?? scheduleDraft.hourVn)}:${pad2(incStatus?.checkpoint?.config?.minuteVn ?? scheduleDraft.minuteVn)} VN & Chính sách`,
+                icon: SlidersHorizontal,
+              },
               { id: 'outbox', label: `Hàng chờ Outbox (${pendingTotal + failedTotal})`, icon: Layers },
               { id: 'conflicts', label: `Xung đột dữ liệu (${openConflictsCount})`, icon: AlertTriangle },
               { id: 'history', label: 'Lịch sử hoạt động & Failover', icon: History },

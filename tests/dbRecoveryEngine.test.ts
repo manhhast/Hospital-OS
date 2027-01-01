@@ -119,9 +119,13 @@ function makeRecoveryTestPool(initial: {
       return { rows: [], rowCount: cnt };
     }
 
-    // Conflicts CRUD
+    // Conflicts & dead-letter counts
     if (trimmed.startsWith("SELECT COUNT(*)::bigint AS cnt FROM his_db_sync_conflicts")) {
       const cnt = conflicts.filter((c) => c.status === "open").length;
+      return { rows: [{ cnt }], rowCount: 1 };
+    }
+    if (trimmed.includes("FROM his_db_change_outbox WHERE status = 'dead_letter'")) {
+      const cnt = outbox.filter((r) => r.status === "dead_letter").length;
       return { rows: [{ cnt }], rowCount: 1 };
     }
     if (trimmed.startsWith("SELECT id FROM his_db_sync_conflicts")) {
@@ -503,4 +507,115 @@ test("Neon failing probe during recovery keeps Supabase active and schedules ret
   assert.equal(res.outboxCleared, false);
   assert.ok(res.nextRetryAtMs && res.nextRetryAtMs > res.finishedAtMs);
   assert.equal(supabase.outbox[0].status, "pending");
+});
+
+test("dead_letter events on Supabase outbox block failback and preserve checkpoint", async () => {
+  const supabase = makeRecoveryTestPool({
+    tables: {
+      his_attendance_records: [
+        { id: "r_ok", year: 2026, month: 12, user_id: "u1", day_of_month: 1, symbol_code: "P", updated_at_ms: 2_000 },
+      ],
+    },
+    outbox: [
+      { id: 1, event_key: "ok1", table_name: "his_attendance_records", op: "I", pk_json: { id: "r_ok" }, pk_key: "his_attendance_records::r_ok", changed_at_ms: 2_000, status: "pending", attempts: 0 },
+      { id: 2, event_key: "dl2", table_name: "his_attendance_records", op: "I", pk_json: { id: "r_lost" }, pk_key: "his_attendance_records::r_lost", changed_at_ms: 2_100, status: "dead_letter", attempts: 5 },
+    ],
+  });
+  const neon = makeRecoveryTestPool({});
+
+  const res = await runSupabaseToNeonRecovery({
+    fallbackPool: supabase.pool,
+    primaryPool: neon.pool,
+    failoverStartedAtMs: 1_000,
+    conflictPolicy: "auto_when_clean",
+    skipSnapshot: true,
+    customProbe: async (_p, role) => makeHealthyProbe(role),
+  });
+
+  assert.equal(res.success, false);
+  assert.equal(res.switchedBackToPrimary, false);
+  assert.equal(res.deadLetterOutboxCount, 1);
+  assert.equal(res.checkpointPreserved, true);
+  assert.equal(res.outboxCleared, false);
+  assert.ok(res.error?.includes("dead-letter"));
+});
+
+test("insertOnly table with extra historical rows on Neon does not trap recovery in BACKUP_SUPABASE", async () => {
+  const supabase = makeRecoveryTestPool({
+    tables: {
+      his_attendance_audit_logs: [
+        { id: "log_new", created_at: "2026-12-30", created_at_ms: 2_000, actor_id: "u1", actor_name: "A", action_type: "edit" },
+      ],
+    },
+    outbox: [
+      { id: 1, event_key: "l1", table_name: "his_attendance_audit_logs", op: "I", pk_json: { id: "log_new" }, pk_key: "his_attendance_audit_logs::log_new", changed_at_ms: 2_000, status: "pending", attempts: 0 },
+    ],
+  });
+  const neon = makeRecoveryTestPool({
+    tables: {
+      his_attendance_audit_logs: [
+        { id: "log_old_neon_only", created_at: "2026-12-01", created_at_ms: 500, actor_id: "u0", actor_name: "Old", action_type: "init" },
+      ],
+    },
+  });
+
+  const res = await runSupabaseToNeonRecovery({
+    fallbackPool: supabase.pool,
+    primaryPool: neon.pool,
+    failoverStartedAtMs: 1_000,
+    conflictPolicy: "auto_when_clean",
+    skipSnapshot: true,
+    customProbe: async (_p, role) => makeHealthyProbe(role),
+  });
+
+  assert.equal(res.success, true);
+  assert.equal(res.switchedBackToPrimary, true);
+  assert.equal(res.reconciliation[0].table, "his_attendance_audit_logs");
+  assert.equal(res.reconciliation[0].ok, true);
+  assert.equal(res.reconciliation[0].insertOnly, true);
+});
+
+test("mutable table row-count drift flags canOverrideDrift and succeeds only with explicit Admin override", async () => {
+  const supabase = makeRecoveryTestPool({
+    tables: {
+      his_attendance_records: [
+        { id: "r_new", year: 2026, month: 12, user_id: "u1", day_of_month: 5, symbol_code: "P", updated_at_ms: 2_000 },
+      ],
+    },
+    outbox: [
+      { id: 1, event_key: "m1", table_name: "his_attendance_records", op: "I", pk_json: { id: "r_new" }, pk_key: "his_attendance_records::r_new", changed_at_ms: 2_000, status: "pending", attempts: 0 },
+    ],
+  });
+  const neon = makeRecoveryTestPool({
+    tables: {
+      his_attendance_records: [
+        { id: "r_old_extra", year: 2026, month: 11, user_id: "u2", day_of_month: 1, symbol_code: "X", updated_at_ms: 500 },
+      ],
+    },
+  });
+
+  const blocked = await runSupabaseToNeonRecovery({
+    fallbackPool: supabase.pool,
+    primaryPool: neon.pool,
+    failoverStartedAtMs: 1_000,
+    conflictPolicy: "auto_when_clean",
+    skipSnapshot: true,
+    customProbe: async (_p, role) => makeHealthyProbe(role),
+  });
+  assert.equal(blocked.success, false);
+  assert.equal(blocked.switchedBackToPrimary, false);
+  assert.equal(blocked.canOverrideDrift, true);
+
+  const overridden = await runSupabaseToNeonRecovery({
+    fallbackPool: supabase.pool,
+    primaryPool: neon.pool,
+    failoverStartedAtMs: 1_000,
+    conflictPolicy: "auto_when_clean",
+    allowRowCountDriftOverride: true,
+    skipSnapshot: true,
+    customProbe: async (_p, role) => makeHealthyProbe(role),
+  });
+  assert.equal(overridden.success, true);
+  assert.equal(overridden.switchedBackToPrimary, true);
+  assert.equal(overridden.reconciliation[0].ok, true);
 });

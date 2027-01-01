@@ -236,6 +236,7 @@ function schedulePersistSyncState(targetPool?: Pool | null): void {
       recoveredDetectedAtMs,
       recoveredCheck,
       recoveryDismissedAtMs,
+      failbackConflictPolicy,
     });
   }, 500);
   persistStateTimer.unref();
@@ -263,6 +264,10 @@ async function hydrateSyncStateFromPool(pool: Pool): Promise<void> {
   }
   if (saved.recoveryDismissedAtMs && !recoveryDismissedAtMs) {
     recoveryDismissedAtMs = saved.recoveryDismissedAtMs;
+  }
+  if (saved.failbackConflictPolicy) {
+    failbackConflictPolicy = saved.failbackConflictPolicy;
+    recoveryStatus.policy = saved.failbackConflictPolicy;
   }
   if (saved.pendingFallbackSync && activeDbRole === "fallback") {
     dbFailoverController.hydrate({
@@ -375,7 +380,12 @@ function scheduleRecoveryRetry(delayMs: number): void {
 
 async function executeVerifiedRecovery(
   trigger: string,
-  options?: { actor?: { id: string; name: string }; allowAutoSwitchBack?: boolean; policyOverride?: FailbackConflictPolicy }
+  options?: {
+    actor?: { id: string; name: string };
+    allowAutoSwitchBack?: boolean;
+    allowRowCountDriftOverride?: boolean;
+    policyOverride?: FailbackConflictPolicy;
+  }
 ) {
   const pPool = getPrimaryPool();
   const fbPool = getFallbackPool();
@@ -414,6 +424,7 @@ async function executeVerifiedRecovery(
       conflictPolicy: options?.policyOverride || failbackConflictPolicy,
       actor: options?.actor || { id: "SYS-RECOVERY", name: "Tự động khôi phục Neon" },
       allowAutoSwitchBack: options?.allowAutoSwitchBack ?? true,
+      allowRowCountDriftOverride: Boolean(options?.allowRowCountDriftOverride),
     });
     recoveryStatus.lastResult = result;
 
@@ -1319,6 +1330,7 @@ async function probePrimaryAndRecoverIfReady(trigger: string): Promise<{
   // Zero unsynced writes on fallback: safe to switch back automatically in auto mode if writable & schema OK
   if (dbSwitchMode === "auto" && health.canWrite && health.schemaCompatible) {
     const wasFallback = activeDbRole === "fallback";
+    dbFailoverController.setStateManual("PRIMARY_NEON", "neon_recovered_no_pending_writes");
     activeDbRole = "primary";
     recoveredDetectedAtMs = null;
     recoveredCheck = null;
@@ -7832,65 +7844,101 @@ export function registerPostgresSyncRoutes(app: Express): void {
   // ========================================================================
 
   app.get("/api/admin/db-sync/recovery/status", requireAdminAuth, async (_req, res) => {
-    const fb = getFallbackPool();
-    const openConflictsCount = fb ? await countOpenConflicts(fb).catch(() => 0) : 0;
-    return res.json({
-      success: true,
-      haState: dbFailoverController.getState(),
-      singleWriterDb: dbFailoverController.getSingleWriterDb(),
-      pendingFallbackSync: pendingFallbackSyncToPrimary,
-      openConflictsCount,
-      recovery: { ...recoveryStatus, policy: failbackConflictPolicy },
-    });
-  });
-
-  app.post("/api/admin/db-sync/recovery/policy", requireAdminAuth, (req, res) => {
-    const raw = String(req.body?.policy || "").trim();
-    if (raw !== "auto_when_clean" && raw !== "always_confirm") {
-      return res.status(400).json({
+    try {
+      const fb = getFallbackPool();
+      const openConflictsCount = fb ? await countOpenConflicts(fb).catch(() => 0) : 0;
+      return res.json({
+        success: true,
+        haState: dbFailoverController.getState(),
+        singleWriterDb: dbFailoverController.getSingleWriterDb(),
+        pendingFallbackSync: pendingFallbackSyncToPrimary,
+        openConflictsCount,
+        recovery: { ...recoveryStatus, policy: failbackConflictPolicy },
+      });
+    } catch (err) {
+      return res.status(500).json({
         success: false,
-        error: "Chính sách không hợp lệ (chỉ chấp nhận auto_when_clean hoặc always_confirm).",
+        error: sanitizePublicServerError(err, "Không thể đọc trạng thái khôi phục."),
       });
     }
-    failbackConflictPolicy = raw;
-    recoveryStatus.policy = raw;
-    return res.json({ success: true, policy: failbackConflictPolicy });
+  });
+
+  app.post("/api/admin/db-sync/recovery/policy", requireAdminAuth, async (req, res) => {
+    try {
+      const raw = String(req.body?.policy || "").trim();
+      if (raw !== "auto_when_clean" && raw !== "always_confirm") {
+        return res.status(400).json({
+          success: false,
+          error: "Chính sách không hợp lệ (chỉ chấp nhận auto_when_clean hoặc always_confirm).",
+        });
+      }
+      failbackConflictPolicy = raw;
+      recoveryStatus.policy = raw;
+      const pPool = getPrimaryPool();
+      const fbPool = getFallbackPool();
+      await Promise.all([
+        pPool ? savePersistedSyncState(pPool, { failbackConflictPolicy: raw }).catch(() => {}) : null,
+        fbPool ? savePersistedSyncState(fbPool, { failbackConflictPolicy: raw }).catch(() => {}) : null,
+      ]);
+      return res.json({ success: true, policy: failbackConflictPolicy });
+    } catch (err) {
+      return res.status(500).json({
+        success: false,
+        error: sanitizePublicServerError(err, "Không thể lưu chính sách khôi phục."),
+      });
+    }
   });
 
   app.post("/api/admin/db-sync/recovery/run", requireAdminAuth, async (req, res) => {
-    const actor = await resolveSyncActor(req);
-    const allowAutoSwitchBack = req.body?.allowAutoSwitchBack !== false;
-    const rawPolicy = String(req.body?.policy || "").trim();
-    const policyOverride =
-      rawPolicy === "auto_when_clean" || rawPolicy === "always_confirm"
-        ? (rawPolicy as FailbackConflictPolicy)
-        : undefined;
-    const result = await executeVerifiedRecovery("admin_manual_recovery", {
-      actor,
-      allowAutoSwitchBack,
-      policyOverride,
-    });
-    return res.status(result.success ? 200 : 409).json({
-      ...result,
-      status: buildFailoverStatusPayload(),
-    });
+    try {
+      const actor = await resolveSyncActor(req);
+      const allowAutoSwitchBack = req.body?.allowAutoSwitchBack !== false;
+      const allowRowCountDriftOverride = Boolean(req.body?.allowRowCountDriftOverride);
+      const rawPolicy = String(req.body?.policy || "").trim();
+      const policyOverride =
+        rawPolicy === "auto_when_clean" || rawPolicy === "always_confirm"
+          ? (rawPolicy as FailbackConflictPolicy)
+          : undefined;
+      const result = await executeVerifiedRecovery("admin_manual_recovery", {
+        actor,
+        allowAutoSwitchBack,
+        allowRowCountDriftOverride,
+        policyOverride,
+      });
+      return res.status(result.success ? 200 : 409).json({
+        ...result,
+        status: buildFailoverStatusPayload(),
+      });
+    } catch (err) {
+      return res.status(500).json({
+        success: false,
+        error: sanitizePublicServerError(err, "Không thể chạy quy trình khôi phục về Neon."),
+      });
+    }
   });
 
   app.get("/api/admin/db-sync/conflicts", requireAdminAuth, async (req, res) => {
-    const fb = getFallbackPool();
-    if (!fb) {
-      return res.json({ success: true, openConflictsCount: 0, conflicts: [] });
+    try {
+      const fb = getFallbackPool();
+      if (!fb) {
+        return res.json({ success: true, openConflictsCount: 0, conflicts: [] });
+      }
+      await ensureConflictTable(fb);
+      const rawStatus = String(req.query.status || "open").trim();
+      const allowed = new Set(["open", "resolved_source", "resolved_target", "resolved_skipped", "all"]);
+      const status = (allowed.has(rawStatus) ? rawStatus : "open") as SyncConflictStatus | "all";
+      const limit = Number(req.query.limit || 50);
+      const [conflicts, openConflictsCount] = await Promise.all([
+        listSyncConflicts(fb, { status, limit }),
+        countOpenConflicts(fb),
+      ]);
+      return res.json({ success: true, openConflictsCount, conflicts });
+    } catch (err) {
+      return res.status(500).json({
+        success: false,
+        error: sanitizePublicServerError(err, "Không thể tải danh sách xung đột dữ liệu."),
+      });
     }
-    await ensureConflictTable(fb);
-    const rawStatus = String(req.query.status || "open").trim();
-    const allowed = new Set(["open", "resolved_source", "resolved_target", "resolved_skipped", "all"]);
-    const status = (allowed.has(rawStatus) ? rawStatus : "open") as SyncConflictStatus | "all";
-    const limit = Number(req.query.limit || 50);
-    const [conflicts, openConflictsCount] = await Promise.all([
-      listSyncConflicts(fb, { status, limit }),
-      countOpenConflicts(fb),
-    ]);
-    return res.json({ success: true, openConflictsCount, conflicts });
   });
 
   app.post("/api/admin/db-sync/conflicts/:id/resolve", requireAdminAuth, async (req, res) => {
@@ -8227,8 +8275,10 @@ export function registerPostgresSyncRoutes(app: Express): void {
         ? getFallbackPool()
         : getPrimaryPool() || getFallbackPool();
     if (!pool) return res.json({ success: true, items: [] });
+    const rawLimit = Number(req.query?.limit);
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(100, Math.floor(rawLimit)) : 40;
     try {
-      const items = await listSyncHistory(pool, 40);
+      const items = await listSyncHistory(pool, limit);
       return res.json({ success: true, items });
     } catch {
       return res.json({ success: true, items: [] });
@@ -8323,7 +8373,14 @@ export function registerPostgresSyncRoutes(app: Express): void {
     if (mode === "fallback") {
       dbFailoverController.setStateManual("BACKUP_SUPABASE", "admin_manual_switch");
       activateFallbackRole("admin_manual_switch");
+      pendingFallbackSyncToPrimary = true;
+      lastFailoverAtMs = Date.now();
+      lastFailoverReason = "admin_manual_switch";
       stopPrimaryProbeTimer();
+      const fb = getFallbackPool();
+      if (fb) {
+        void installOutboxTriggersOnPool(fb, { onlyMissing: true }).catch(() => {});
+      }
     } else if (mode === "primary") {
       dbFailoverController.setStateManual("PRIMARY_NEON", "admin_manual_switch");
       activeDbRole = "primary";
@@ -8381,183 +8438,222 @@ export function registerPostgresSyncRoutes(app: Express): void {
   });
 
   app.post("/api/admin/db-sync/incremental/install-triggers", requireAdminAuth, async (_req, res) => {
-    const pPool = getPrimaryPool();
-    if (!pPool) {
-      return res.status(400).json({
+    try {
+      const pPool = getPrimaryPool();
+      if (!pPool) {
+        return res.status(400).json({
+          success: false,
+          error: "Chưa cấu hình EXTERNAL_DATABASE_URL (Neon).",
+        });
+      }
+      await ensureAll24DomainTablesOnPool(pPool);
+      const result = await installOutboxTriggersOnPool(pPool);
+      return res.status(result.error ? 500 : 200).json({
+        success: !result.error,
+        ...result,
+      });
+    } catch (err) {
+      return res.status(500).json({
         success: false,
-        error: "Chưa cấu hình EXTERNAL_DATABASE_URL (Neon).",
+        error: sanitizePublicServerError(err, "Không thể cài đặt trigger outbox trên Neon."),
       });
     }
-    await ensureAll24DomainTablesOnPool(pPool);
-    const result = await installOutboxTriggersOnPool(pPool);
-    return res.status(result.error ? 500 : 200).json({
-      success: !result.error,
-      ...result,
-    });
   });
 
   app.post("/api/admin/db-sync/incremental/config", requireAdminAuth, async (req, res) => {
-    const pPool = getPrimaryPool();
-    if (!pPool) {
-      return res.status(400).json({
+    try {
+      const pPool = getPrimaryPool();
+      if (!pPool) {
+        return res.status(400).json({
+          success: false,
+          error: "Chưa cấu hình EXTERNAL_DATABASE_URL (Neon).",
+        });
+      }
+      const existing = await loadIncrementalCheckpoint(pPool);
+      const body = req.body || {};
+      const parseOptionalNum = (val: unknown, fallback: number): number => {
+        if (val === undefined || val === null || val === "") return fallback;
+        const n = Number(val);
+        return Number.isFinite(n) ? n : fallback;
+      };
+      const nextConfig = normalizeIncrementalConfig(
+        {
+          enabled: typeof body.enabled === "boolean" ? body.enabled : existing.config.enabled,
+          hourVn: parseOptionalNum(body.hourVn, existing.config.hourVn),
+          minuteVn: parseOptionalNum(body.minuteVn, existing.config.minuteVn),
+          batchSize: parseOptionalNum(body.batchSize, existing.config.batchSize),
+          maxEventsPerRun: parseOptionalNum(body.maxEventsPerRun, existing.config.maxEventsPerRun),
+          maxAttempts: parseOptionalNum(body.maxAttempts, existing.config.maxAttempts),
+          baseRetryMs: parseOptionalNum(body.baseRetryMs, existing.config.baseRetryMs),
+          retentionDays: parseOptionalNum(body.retentionDays, existing.config.retentionDays),
+          bootstrapCompleted: existing.config.bootstrapCompleted,
+        },
+        existing.config
+      );
+      const updated = { ...existing, config: nextConfig };
+      await saveIncrementalCheckpoint(pPool, updated);
+      return res.json({
+        success: true,
+        checkpoint: updated,
+        nextScheduledRunAtMs: computeNextScheduledRunAtMs(nextConfig, updated.lastRunDateVn),
+      });
+    } catch (err) {
+      return res.status(500).json({
         success: false,
-        error: "Chưa cấu hình EXTERNAL_DATABASE_URL (Neon).",
+        error: sanitizePublicServerError(err, "Không thể lưu lịch đồng bộ."),
       });
     }
-    const existing = await loadIncrementalCheckpoint(pPool);
-    const body = req.body || {};
-    const nextConfig = normalizeIncrementalConfig(
-      {
-        enabled: typeof body.enabled === "boolean" ? body.enabled : existing.config.enabled,
-        hourVn: body.hourVn !== undefined ? Number(body.hourVn) : existing.config.hourVn,
-        minuteVn: body.minuteVn !== undefined ? Number(body.minuteVn) : existing.config.minuteVn,
-        batchSize: body.batchSize !== undefined ? Number(body.batchSize) : existing.config.batchSize,
-        maxEventsPerRun:
-          body.maxEventsPerRun !== undefined
-            ? Number(body.maxEventsPerRun)
-            : existing.config.maxEventsPerRun,
-        maxAttempts:
-          body.maxAttempts !== undefined ? Number(body.maxAttempts) : existing.config.maxAttempts,
-        baseRetryMs:
-          body.baseRetryMs !== undefined ? Number(body.baseRetryMs) : existing.config.baseRetryMs,
-        retentionDays:
-          body.retentionDays !== undefined
-            ? Number(body.retentionDays)
-            : existing.config.retentionDays,
-        bootstrapCompleted: existing.config.bootstrapCompleted,
-      },
-      existing.config
-    );
-    const updated = { ...existing, config: nextConfig };
-    await saveIncrementalCheckpoint(pPool, updated);
-    return res.json({
-      success: true,
-      checkpoint: updated,
-      nextScheduledRunAtMs: computeNextScheduledRunAtMs(nextConfig, updated.lastRunDateVn),
-    });
   });
 
   app.post("/api/admin/db-sync/incremental/run", requireAdminAuth, async (req, res) => {
-    const pPool = getPrimaryPool();
-    const fbPool = getFallbackPool();
-    if (!pPool || !fbPool) {
-      return res.status(400).json({
+    try {
+      const pPool = getPrimaryPool();
+      const fbPool = getFallbackPool();
+      if (!pPool || !fbPool) {
+        return res.status(400).json({
+          success: false,
+          error: "Cần cấu hình đầy đủ cả Neon (Primary) và Supabase (Standby) để đồng bộ gia tăng.",
+        });
+      }
+      const mode = String(req.body?.mode || "incremental").trim();
+      const forceBootstrap = mode === "bootstrap";
+      const actor = await resolveSyncActor(req);
+      await ensureAll24DomainTablesOnPool(pPool);
+      await ensureAll24DomainTablesOnPool(fbPool);
+      const result = await runNeonToSupabaseIncrementalSync({
+        sourcePool: pPool,
+        targetPool: fbPool,
+        triggerMode: forceBootstrap ? "admin_bootstrap" : "admin_manual",
+        actor,
+        forceBootstrap,
+        ensureTriggers: true,
+      });
+      return res.status(result.skipped ? 409 : result.success ? 200 : 500).json({
+        ...result,
+      });
+    } catch (err) {
+      return res.status(500).json({
         success: false,
-        error: "Cần cấu hình đầy đủ cả Neon (Primary) và Supabase (Standby) để đồng bộ gia tăng.",
+        error: sanitizePublicServerError(err, "Không thể chạy đồng bộ Neon -> Supabase."),
       });
     }
-    const mode = String(req.body?.mode || "incremental").trim();
-    const forceBootstrap = mode === "bootstrap";
-    const actor = await resolveSyncActor(req);
-    await ensureAll24DomainTablesOnPool(pPool);
-    await ensureAll24DomainTablesOnPool(fbPool);
-    const result = await runNeonToSupabaseIncrementalSync({
-      sourcePool: pPool,
-      targetPool: fbPool,
-      triggerMode: forceBootstrap ? "admin_bootstrap" : "admin_manual",
-      actor,
-      forceBootstrap,
-      ensureTriggers: true,
-    });
-    return res.status(result.skipped ? 409 : result.success ? 200 : 500).json({
-      ...result,
-    });
   });
 
   app.get("/api/admin/db-sync/incremental/outbox", requireAdminAuth, async (req, res) => {
-    const pPool = getPrimaryPool();
-    if (!pPool) {
-      return res.status(400).json({
+    try {
+      const pPool = getPrimaryPool();
+      if (!pPool) {
+        return res.status(400).json({
+          success: false,
+          error: "Chưa cấu hình EXTERNAL_DATABASE_URL (Neon).",
+        });
+      }
+      const rawStatus = String(req.query.status || "actionable").trim();
+      const allowed = new Set([
+        "actionable",
+        "pending",
+        "processing",
+        "synced",
+        "failed",
+        "dead_letter",
+        "skipped",
+      ]);
+      const status = (allowed.has(rawStatus) ? rawStatus : "actionable") as
+        | OutboxEventStatus
+        | "actionable";
+      const limit = Number(req.query.limit || 50);
+      const [queue, events] = await Promise.all([
+        getOutboxQueueSummary(pPool),
+        listOutboxEvents(pPool, { status, limit }),
+      ]);
+      return res.json({ success: true, queue, events });
+    } catch (err) {
+      return res.status(500).json({
         success: false,
-        error: "Chưa cấu hình EXTERNAL_DATABASE_URL (Neon).",
+        error: sanitizePublicServerError(err, "Không thể đọc hàng chờ Outbox."),
       });
     }
-    const rawStatus = String(req.query.status || "actionable").trim();
-    const allowed = new Set([
-      "actionable",
-      "pending",
-      "processing",
-      "synced",
-      "failed",
-      "dead_letter",
-      "skipped",
-    ]);
-    const status = (allowed.has(rawStatus) ? rawStatus : "actionable") as
-      | OutboxEventStatus
-      | "actionable";
-    const limit = Number(req.query.limit || 50);
-    const [queue, events] = await Promise.all([
-      getOutboxQueueSummary(pPool),
-      listOutboxEvents(pPool, { status, limit }),
-    ]);
-    return res.json({ success: true, queue, events });
   });
 
   app.post("/api/admin/db-sync/incremental/retry-failed", requireAdminAuth, async (req, res) => {
-    const pPool = getPrimaryPool();
-    const fbPool = getFallbackPool();
-    if (!pPool) {
-      return res.status(400).json({
+    try {
+      const pPool = getPrimaryPool();
+      const fbPool = getFallbackPool();
+      if (!pPool) {
+        return res.status(400).json({
+          success: false,
+          error: "Chưa cấu hình EXTERNAL_DATABASE_URL (Neon).",
+        });
+      }
+      const includeDeadLetter = Boolean(req.body?.includeDeadLetter);
+      const ids = Array.isArray(req.body?.ids)
+        ? req.body.ids.map((n: unknown) => Number(n)).filter((n: number) => Number.isInteger(n) && n > 0)
+        : undefined;
+      const { requeuedCount } = await requeueFailedOutboxEvents(pPool, { includeDeadLetter, ids });
+      let runResult = null;
+      if (req.body?.runImmediately && fbPool && requeuedCount > 0) {
+        const actor = await resolveSyncActor(req);
+        runResult = await runNeonToSupabaseIncrementalSync({
+          sourcePool: pPool,
+          targetPool: fbPool,
+          triggerMode: "admin_manual",
+          actor,
+          ensureTriggers: false,
+        });
+      }
+      return res.json({ success: true, requeuedCount, runResult });
+    } catch (err) {
+      return res.status(500).json({
         success: false,
-        error: "Chưa cấu hình EXTERNAL_DATABASE_URL (Neon).",
+        error: sanitizePublicServerError(err, "Không thể xếp lại các sự kiện lỗi."),
       });
     }
-    const includeDeadLetter = Boolean(req.body?.includeDeadLetter);
-    const ids = Array.isArray(req.body?.ids)
-      ? req.body.ids.map((n: unknown) => Number(n)).filter((n: number) => Number.isInteger(n) && n > 0)
-      : undefined;
-    const { requeuedCount } = await requeueFailedOutboxEvents(pPool, { includeDeadLetter, ids });
-    let runResult = null;
-    if (req.body?.runImmediately && fbPool && requeuedCount > 0) {
-      const actor = await resolveSyncActor(req);
-      runResult = await runNeonToSupabaseIncrementalSync({
-        sourcePool: pPool,
-        targetPool: fbPool,
-        triggerMode: "admin_manual",
-        actor,
-        ensureTriggers: false,
-      });
-    }
-    return res.json({ success: true, requeuedCount, runResult });
   });
 
   // External Cron Webhook (Supabase pg_cron + pg_net, GitHub Actions, Cloud Scheduler)
   // Protected strictly by DB_SYNC_CRON_SECRET using constant-time comparison; fails closed (503) if unset.
   app.post("/api/internal/db-sync/scheduled-run", async (req, res) => {
-    const authHeader = String(req.headers.authorization || "");
-    const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
-    const provided = String(req.headers["x-cron-secret"] || bearer || "");
-    const check = verifyCronWebhookSecret(provided);
-    if (check.ok === false) {
-      return res.status(check.status).json({ success: false, error: check.error });
-    }
-    const pPool = getPrimaryPool();
-    const fbPool = getFallbackPool();
-    if (!pPool || !fbPool) {
-      return res.status(503).json({
+    try {
+      const authHeader = String(req.headers.authorization || "");
+      const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+      const provided = String(req.headers["x-cron-secret"] || bearer || "");
+      const check = verifyCronWebhookSecret(provided);
+      if (check.ok === false) {
+        return res.status(check.status).json({ success: false, error: check.error });
+      }
+      const pPool = getPrimaryPool();
+      const fbPool = getFallbackPool();
+      if (!pPool || !fbPool) {
+        return res.status(503).json({
+          success: false,
+          error: "Cơ sở dữ liệu kép Neon/Supabase chưa được cấu hình đầy đủ.",
+        });
+      }
+      if (activeDbRole === "fallback" || isPostgresQuotaCircuitOpen()) {
+        return res.status(409).json({
+          success: false,
+          skipped: true,
+          error: "Hệ thống đang chạy trên Supabase (Standby) nên tạm bỏ qua đồng bộ Neon -> Supabase.",
+        });
+      }
+      await ensureAll24DomainTablesOnPool(pPool);
+      await ensureAll24DomainTablesOnPool(fbPool);
+      const result = await runNeonToSupabaseIncrementalSync({
+        sourcePool: pPool,
+        targetPool: fbPool,
+        triggerMode: "scheduled_cron",
+        actor: { id: "SYS-PG-CRON", name: "Lịch ngoài (VN)" },
+        ensureTriggers: true,
+      });
+      return res.status(result.skipped ? 409 : result.success ? 200 : 500).json({
+        ...result,
+      });
+    } catch (err) {
+      return res.status(500).json({
         success: false,
-        error: "Cơ sở dữ liệu kép Neon/Supabase chưa được cấu hình đầy đủ.",
+        error: sanitizePublicServerError(err, "Lỗi xử lý webhook đồng bộ tự động."),
       });
     }
-    if (activeDbRole === "fallback" || isPostgresQuotaCircuitOpen()) {
-      return res.status(409).json({
-        success: false,
-        skipped: true,
-        error: "Hệ thống đang chạy trên Supabase (Standby) nên tạm bỏ qua đồng bộ Neon -> Supabase.",
-      });
-    }
-    await ensureAll24DomainTablesOnPool(pPool);
-    await ensureAll24DomainTablesOnPool(fbPool);
-    const result = await runNeonToSupabaseIncrementalSync({
-      sourcePool: pPool,
-      targetPool: fbPool,
-      triggerMode: "scheduled_cron",
-      actor: { id: "SYS-PG-CRON", name: "Lịch ngoài 01:00 (VN)" },
-      ensureTriggers: true,
-    });
-    return res.status(result.skipped ? 409 : result.success ? 200 : 500).json({
-      ...result,
-    });
   });
 }
 

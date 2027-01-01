@@ -598,53 +598,59 @@ export class DbFailoverController {
     return evt;
   }
 
-  private async persistTransition(evt: FailoverTransitionEvent): Promise<void> {
-    const targetPool =
-      this.haState === "BACKUP_SUPABASE" || this.haState === "RECOVERING" || this.haState === "VERIFYING"
-        ? this.deps.getFallbackPool()
-        : this.deps.getPrimaryPool() || this.deps.getFallbackPool();
+  private persistQueue: Promise<void> = Promise.resolve();
 
-    if (targetPool) {
-      await persistAuditEntry(targetPool, {
-        id: evt.id,
-        direction: evt.toState === "PRIMARY_NEON" ? "fallback_to_primary" : "primary_to_fallback",
-        startedAtMs: evt.atMs,
-        finishedAtMs: evt.atMs,
-        durationMs: 0,
-        actorId: "SYS-FAILOVER",
-        actorName: "Bộ giám sát Automatic Failover",
-        status: evt.eventType,
-        groups: [],
-        beforeCounts: { haState: evt.fromState },
-        afterCounts: { haState: evt.toState },
-        summary: {
-          totalScanned: evt.checksPerformed,
-          totalUpserted: 0,
-          totalSkipped: 0,
-          totalDeleted: 0,
-          totalConflictsHandled: 0,
-          eventType: evt.eventType,
-          category: evt.category,
-          consecutiveFailures: evt.consecutiveFailures,
-          consecutiveHealthy: evt.consecutiveHealthy,
-          standbyHealthy: evt.standbyHealthy,
-        },
-        snapshotId: null,
-        errorMessage: evt.eventType.includes("failover") || evt.eventType === "both_dbs_failed" ? evt.detail : null,
-        conflicts: [],
-        verification: {
-          passed: evt.eventType !== "both_dbs_failed",
-          checks: [
-            { name: "Phân loại nguyên nhân", ok: true, detail: evt.category },
-            { name: "Số lần kiểm tra xác nhận", ok: evt.checksPerformed > 0, detail: `${evt.checksPerformed} lần` },
-          ],
-        },
-      } as never).catch(() => {});
-    }
+  private persistTransition(evt: FailoverTransitionEvent): Promise<void> {
+    const task = async () => {
+      const targetPool =
+        evt.toState === "BACKUP_SUPABASE" || evt.toState === "RECOVERING" || evt.toState === "VERIFYING"
+          ? this.deps.getFallbackPool()
+          : this.deps.getPrimaryPool() || this.deps.getFallbackPool();
 
-    if (this.deps.onPersistState) {
-      await Promise.resolve(this.deps.onPersistState(this.getSnapshot(evt.atMs))).catch(() => {});
-    }
+      if (targetPool) {
+        await persistAuditEntry(targetPool, {
+          id: evt.id,
+          direction: evt.toState === "PRIMARY_NEON" ? "fallback_to_primary" : "primary_to_fallback",
+          startedAtMs: evt.atMs,
+          finishedAtMs: evt.atMs,
+          durationMs: 0,
+          actorId: "SYS-FAILOVER",
+          actorName: "Bộ giám sát Automatic Failover",
+          status: evt.eventType,
+          groups: [],
+          beforeCounts: { haState: evt.fromState },
+          afterCounts: { haState: evt.toState },
+          summary: {
+            totalScanned: evt.checksPerformed,
+            totalUpserted: 0,
+            totalSkipped: 0,
+            totalDeleted: 0,
+            totalConflictsHandled: 0,
+            eventType: evt.eventType,
+            category: evt.category,
+            consecutiveFailures: evt.consecutiveFailures,
+            consecutiveHealthy: evt.consecutiveHealthy,
+            standbyHealthy: evt.standbyHealthy,
+          },
+          snapshotId: null,
+          errorMessage: evt.eventType.includes("failover") || evt.eventType === "both_dbs_failed" ? evt.detail : null,
+          conflicts: [],
+          verification: {
+            passed: evt.eventType !== "both_dbs_failed",
+            checks: [
+              { name: "Phân loại nguyên nhân", ok: true, detail: evt.category },
+              { name: "Số lần kiểm tra xác nhận", ok: evt.checksPerformed > 0, detail: `${evt.checksPerformed} lần` },
+            ],
+          },
+        } as never).catch(() => {});
+      }
+
+      if (this.deps.onPersistState) {
+        await Promise.resolve(this.deps.onPersistState(this.getSnapshot(evt.atMs))).catch(() => {});
+      }
+    };
+    this.persistQueue = this.persistQueue.then(task, task);
+    return this.persistQueue;
   }
 
   /**

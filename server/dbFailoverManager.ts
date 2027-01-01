@@ -655,12 +655,18 @@ export function buildUpsertSql(spec: SyncTableSpec, activeColumns: readonly stri
   }
 
   const setClause = updateCols.map((c) => `${c} = EXCLUDED.${c}`).join(", ");
-  let whereClause = "";
+  const conditions: string[] = [];
   if (spec.updatedAtMsColumn && activeColumns.includes(spec.updatedAtMsColumn)) {
-    whereClause = ` WHERE COALESCE(EXCLUDED.${spec.updatedAtMsColumn}, 0) >= COALESCE(${spec.table}.${spec.updatedAtMsColumn}, 0)`;
+    conditions.push(
+      `COALESCE(EXCLUDED.${spec.updatedAtMsColumn}, 0) >= COALESCE(${spec.table}.${spec.updatedAtMsColumn}, 0)`
+    );
   } else if (spec.updatedAtTsColumn && activeColumns.includes(spec.updatedAtTsColumn)) {
-    whereClause = ` WHERE EXCLUDED.${spec.updatedAtTsColumn} >= ${spec.table}.${spec.updatedAtTsColumn}`;
+    conditions.push(`EXCLUDED.${spec.updatedAtTsColumn} >= ${spec.table}.${spec.updatedAtTsColumn}`);
   }
+  if (spec.table === "his_report_cells" && activeColumns.includes("is_manual")) {
+    conditions.push(`(EXCLUDED.is_manual = TRUE OR ${spec.table}.is_manual IS DISTINCT FROM TRUE)`);
+  }
+  const whereClause = conditions.length > 0 ? ` WHERE ${conditions.join(" AND ")}` : "";
 
   return `INSERT INTO ${spec.table} (${colList}) VALUES (${placeholders}) ON CONFLICT (${pkList}) DO UPDATE SET ${setClause}${whereClause}`;
 }

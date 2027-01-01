@@ -79,6 +79,8 @@ export interface RecoveryTableReconciliation {
   neonCount: number;
   delta: number;
   ok: boolean;
+  insertOnly?: boolean;
+  note?: string;
 }
 
 export interface RecoveryRunResult {
@@ -102,6 +104,8 @@ export interface RecoveryRunResult {
   failedEvents: number;
   conflictsCreated: number;
   openConflictsCount: number;
+  deadLetterOutboxCount?: number;
+  canOverrideDrift?: boolean;
   rebuiltBucketTypes: string[];
   rebuiltArchiveKeys: string[];
   reconciliation: RecoveryTableReconciliation[];
@@ -578,6 +582,7 @@ export interface RunRecoveryOptions {
   conflictPolicy: FailbackConflictPolicy;
   actor?: { id: string; name: string };
   allowAutoSwitchBack?: boolean;
+  allowRowCountDriftOverride?: boolean;
   skipSnapshot?: boolean;
   nowMs?: number;
   customProbe?: (pool: Pool | null, role: "primary" | "fallback") => Promise<DbHealthProbeResult>;
@@ -944,6 +949,25 @@ export async function runSupabaseToNeonRecovery(
           : `Còn ${openConflictsCount} xung đột chờ xử lý (giữ nguyên Supabase).`,
     });
 
+    // Check dead-letter rows on Supabase outbox (never silently jump checkpoint past them!)
+    let deadLetterOutboxCount = 0;
+    try {
+      const dlRes = await fallbackPool.query<{ cnt: string | number }>(
+        `SELECT COUNT(*)::bigint AS cnt FROM his_db_change_outbox WHERE status = 'dead_letter'`
+      );
+      deadLetterOutboxCount = Number(dlRes.rows[0]?.cnt || 0);
+    } catch {
+      deadLetterOutboxCount = 0;
+    }
+    integrityChecks.push({
+      name: "Kiểm tra sự kiện dead-letter trên Supabase",
+      ok: deadLetterOutboxCount === 0,
+      detail:
+        deadLetterOutboxCount === 0
+          ? "Không có sự kiện dead-letter chưa đồng bộ."
+          : `Phát hiện ${deadLetterOutboxCount} sự kiện dead-letter chưa đồng bộ về Neon (giữ Supabase).`,
+    });
+
     // ------------------------------------------------------------------------
     // STEP 6: Logical integrity & relationships on Neon
     // ------------------------------------------------------------------------
@@ -952,18 +976,45 @@ export async function runSupabaseToNeonRecovery(
 
     // ------------------------------------------------------------------------
     // STEP 7: Reconcile row counts across affected tables (skip app_meta due to local keys)
+    // For append-only (insertOnly) tables, allow Neon >= Supabase so pre-existing history
+    // rows never trap the system in BACKUP_SUPABASE forever.
+    // For mutable tables, require exact match unless Admin explicitly passes allowRowCountDriftOverride.
     // ------------------------------------------------------------------------
     let reconcileOk = true;
+    let hasOnlyOverridableDrift = false;
+    const driftTables: string[] = [];
     for (const tableName of affectedTables) {
       if (tableName === "app_meta") continue;
+      const spec = TABLE_SPEC_BY_NAME.get(tableName);
+      const isInsertOnly = Boolean(spec?.insertOnly);
       try {
         const [sbCnt, neonCnt] = await Promise.all([
           countTableRows(fallbackPool, tableName),
           countTableRows(primaryPool, tableName),
         ]);
-        const ok = sbCnt === neonCnt;
-        if (!ok) reconcileOk = false;
-        reconciliation.push({ table: tableName, supabaseCount: sbCnt, neonCount: neonCnt, delta: sbCnt - neonCnt, ok });
+        const delta = sbCnt - neonCnt;
+        let ok = sbCnt === neonCnt;
+        let note: string | undefined;
+        if (!ok && isInsertOnly && neonCnt >= sbCnt) {
+          ok = true;
+          note = `Bảng chỉ ghi thêm (insert-only): Neon có thêm ${neonCnt - sbCnt} bản ghi lịch sử.`;
+        } else if (!ok && options.allowRowCountDriftOverride) {
+          ok = true;
+          note = `Admin đã xác nhận bỏ qua chênh lệch số dòng cũ (delta ${delta}).`;
+        } else if (!ok) {
+          reconcileOk = false;
+          driftTables.push(tableName);
+          hasOnlyOverridableDrift = true;
+        }
+        reconciliation.push({
+          table: tableName,
+          supabaseCount: sbCnt,
+          neonCount: neonCnt,
+          delta,
+          ok,
+          ...(isInsertOnly ? { insertOnly: true } : {}),
+          ...(note ? { note } : {}),
+        });
       } catch {
         // Non-blocking if mock pool lacks table
       }
@@ -975,8 +1026,12 @@ export async function runSupabaseToNeonRecovery(
         reconciliation.length === 0
           ? "Không phát sinh bảng cần đối chiếu thêm."
           : reconcileOk
-          ? `Khớp 100% trên ${reconciliation.length} bảng thay đổi.`
-          : `Lệch số dòng trên ${reconciliation.filter((r) => !r.ok).map((r) => r.table).join(", ")}.`,
+          ? options.allowRowCountDriftOverride && reconciliation.some((r) => r.delta !== 0 && !r.insertOnly)
+            ? `Đạt theo xác nhận ghi đè chênh lệch của Admin trên ${reconciliation.length} bảng.`
+            : reconciliation.some((r) => r.delta !== 0 && r.insertOnly)
+            ? `Đạt trên ${reconciliation.length} bảng thay đổi (Neon đủ toàn bộ bản ghi insert-only).`
+            : `Khớp 100% trên ${reconciliation.length} bảng thay đổi.`
+          : `Lệch số dòng trên ${driftTables.join(", ")}.`,
     });
 
     // Re-verify Neon write probe right before failback decision
@@ -995,10 +1050,21 @@ export async function runSupabaseToNeonRecovery(
     const allChecksPassed =
       failedEvents === 0 &&
       openConflictsCount === 0 &&
+      deadLetterOutboxCount === 0 &&
       integrity.ok &&
       reconcileOk &&
       finalNeonOk &&
       integrityChecks.every((c) => c.ok);
+
+    const canOverrideDrift = Boolean(
+      !allChecksPassed &&
+      hasOnlyOverridableDrift &&
+      failedEvents === 0 &&
+      openConflictsCount === 0 &&
+      deadLetterOutboxCount === 0 &&
+      integrity.ok &&
+      finalNeonOk
+    );
 
     const canAutoSwitch =
       allChecksPassed &&
@@ -1122,6 +1188,8 @@ export async function runSupabaseToNeonRecovery(
       failedEvents,
       conflictsCreated,
       openConflictsCount,
+      deadLetterOutboxCount,
+      canOverrideDrift,
       rebuiltBucketTypes,
       rebuiltArchiveKeys,
       reconciliation,
@@ -1132,8 +1200,12 @@ export async function runSupabaseToNeonRecovery(
       ...(!allChecksPassed
         ? {
             error:
-              openConflictsCount > 0
+              deadLetterOutboxCount > 0
+                ? `Còn ${deadLetterOutboxCount} sự kiện dead-letter trên Supabase chưa đồng bộ — giữ Supabase để tránh mất dữ liệu.`
+                : openConflictsCount > 0
                 ? `Còn ${openConflictsCount} xung đột dữ liệu — giữ Supabase và không xóa nhật ký thay đổi.`
+                : canOverrideDrift
+                ? `Dữ liệu mới đã đồng bộ sạch nhưng lệch số dòng lịch sử trên ${driftTables.join(", ")}. Có thể xác nhận ghi đè chênh lệch để chuyển về Neon.`
                 : "Đối soát hoặc kiểm tra toàn vẹn chưa đạt — giữ Supabase và tự động thử lại.",
           }
         : {}),

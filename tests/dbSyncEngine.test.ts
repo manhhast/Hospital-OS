@@ -7,7 +7,10 @@ import {
   canonicalJsonStringify,
   createTargetSnapshot,
   executeControlledDatabaseSync,
+  loadPersistedSyncState,
   restoreFromSnapshot,
+  savePersistedSyncState,
+  upsertRowInTx,
   withDbSyncAdvisoryLock,
 } from '../server/dbSyncEngine';
 import {
@@ -491,4 +494,65 @@ test('createTargetSnapshot & restoreFromSnapshot verify SHA-256 and reject tampe
   const rejected = await restoreFromSnapshot(pool, snap.id, { id: 'ADMIN-1', name: 'Admin' });
   assert.equal(rejected.success, false);
   assert.equal(rejected.checksumVerified, false);
+});
+
+test('savePersistedSyncState and loadPersistedSyncState persist failbackConflictPolicy across restarts', async () => {
+  let row: Record<string, unknown> | null = null;
+  const pool = {
+    async query(sql: string, params: unknown[] = []) {
+      const trimmed = sql.trim();
+      if (trimmed.startsWith('SELECT * FROM his_db_sync_state')) {
+        return { rows: row ? [row] : [], rowCount: row ? 1 : 0 };
+      }
+      if (trimmed.startsWith('INSERT INTO his_db_sync_state')) {
+        assert.ok(trimmed.includes('failback_conflict_policy'));
+        row = {
+          id: 'singleton',
+          active_mode: params[0],
+          pending_fallback_sync: params[1],
+          last_fallback_write_ms: params[2],
+          last_fallback_write_group: params[3],
+          last_failover_at_ms: params[4],
+          last_failover_reason: params[5],
+          recovered_detected_at_ms: params[6],
+          recovered_check_json: params[7] ? JSON.parse(String(params[7])) : null,
+          recovery_dismissed_at_ms: params[8],
+          failback_conflict_policy: params[9],
+          updated_at_ms: params[10],
+        };
+        return { rows: [], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    },
+  } as unknown as Pool;
+
+  await savePersistedSyncState(pool, { failbackConflictPolicy: 'always_confirm' });
+  const loaded = await loadPersistedSyncState(pool);
+  assert.equal(loaded?.failbackConflictPolicy, 'always_confirm');
+
+  // Updating another field preserves failbackConflictPolicy
+  await savePersistedSyncState(pool, { pendingFallbackSync: true });
+  const loadedAfter = await loadPersistedSyncState(pool);
+  assert.equal(loadedAfter?.pendingFallbackSync, true);
+  assert.equal(loadedAfter?.failbackConflictPolicy, 'always_confirm');
+});
+
+test('upsertRowInTx with protectManualCells adds manual-cell guard for his_report_cells', async () => {
+  const seenSql: string[] = [];
+  const client = {
+    async query(sql: string) {
+      seenSql.push(sql);
+      return { rowCount: 1, rows: [] };
+    },
+  } as unknown as import('pg').PoolClient;
+  const spec = SYNC_TABLE_SPECS.find((s) => s.table === 'his_report_cells')!;
+  await upsertRowInTx(
+    client,
+    spec,
+    spec.columns,
+    { archive_key: '2026_m12', service_id: 's1', day: 1, bh: {}, nd: {}, is_manual: false, updated_at_ms: 2000 },
+    'overwrite',
+    { protectManualCells: true }
+  );
+  assert.ok(seenSql[0].includes('(EXCLUDED.is_manual = TRUE OR his_report_cells.is_manual IS DISTINCT FROM TRUE)'));
 });

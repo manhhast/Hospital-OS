@@ -286,3 +286,35 @@ test("query_error (unique/fk/syntax) NEVER triggers failover or increments failu
   assert.equal(controller.getState(), "PRIMARY_NEON");
   assert.equal(controller.getSnapshot().consecutivePrimaryFailures, 0);
 });
+
+test("rapid sequential setStateManual transitions persist in order using evt.toState pool", async () => {
+  const order: string[] = [];
+  const makeAuditPool = (label: string) => ({
+    async query(sql: string, params: unknown[] = []) {
+      if (sql.includes("INSERT INTO his_db_sync_history")) {
+        const after = typeof params[10] === "string" ? JSON.parse(params[10]) : params[10];
+        if (label === "fallback") await new Promise((r) => setTimeout(r, 20));
+        order.push(`${label}:${after?.haState}`);
+      }
+      return { rows: [], rowCount: 0 };
+    },
+  }) as unknown as Pool;
+
+  const controller = new DbFailoverController({
+    getPrimaryPool: () => makeAuditPool("primary"),
+    getFallbackPool: () => makeAuditPool("fallback"),
+    isAutoMode: () => true,
+    hasPendingFallbackSync: () => false,
+  });
+
+  controller.setStateManual("BACKUP_SUPABASE", "test_1", 1000);
+  controller.setStateManual("VERIFYING", "test_2", 1001);
+  controller.setStateManual("PRIMARY_NEON", "test_3", 1002);
+
+  await new Promise((r) => setTimeout(r, 120));
+  assert.deepEqual(order, [
+    "fallback:BACKUP_SUPABASE",
+    "fallback:VERIFYING",
+    "primary:PRIMARY_NEON",
+  ]);
+});

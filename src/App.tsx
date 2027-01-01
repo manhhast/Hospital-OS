@@ -1091,7 +1091,6 @@ export default function App() {
       {/* Main Content Area */}
       <div className="flex-1 flex flex-col min-h-dvh md:h-dvh md:overflow-hidden min-w-0 print:h-auto print:overflow-visible">
         <Header
-          onSearchChange={(q) => console.log("Search query:", q)}
           onOpenSearchModal={(query) => {
             setGlobalSearchQuery(query || '');
             setIsGlobalSearchOpen(true);

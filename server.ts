@@ -1803,7 +1803,7 @@ async function startServer() {
           try {
             if (!telegramManager.getStatus().configured) return;
             const icon = evt.eventType === "both_dbs_failed" ? "🚨" : "⚠️";
-            const msg = `${icon} <b>[CẢNH BÁO CSDL]</b>\n• Sự kiện: ${evt.fromState} → <b>${evt.toState}</b>\n• Phân loại: <code>${evt.category}</code>\n• Chi tiết: ${evt.detail}\n• Thời điểm: ${new Date(evt.atMs).toLocaleString("vi-VN", { timeZone: "Asia/Ho_Chi_Minh" })}`;
+            const msg = `${icon} **[CẢNH BÁO CSDL]**\n• Sự kiện: ${evt.fromState} → **${evt.toState}**\n• Phân loại: \`${evt.category}\`\n• Chi tiết: ${evt.detail}\n• Thời điểm: ${new Date(evt.atMs).toLocaleString("vi-VN", { timeZone: "Asia/Ho_Chi_Minh" })}`;
             const defaultChatId = String(process.env.TELEGRAM_DEFAULT_CHAT_ID || "").trim();
             if (defaultChatId && typeof (telegramManager as { sendMessage?: (chatId: string, text: string) => Promise<unknown> }).sendMessage === "function") {
               await (telegramManager as { sendMessage: (chatId: string, text: string) => Promise<unknown> }).sendMessage(defaultChatId, msg);

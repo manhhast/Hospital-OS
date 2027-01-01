@@ -12,5 +12,9 @@ services:
         sync: false
       - key: EXTERNAL_DATABASE_URL
         sync: false
+      - key: SUPABASE_DATABASE_URL
+        sync: false
+      - key: DB_SYNC_CRON_SECRET
+        sync: false
       - key: AUTH_SESSION_SECRET
         generateValue: true
