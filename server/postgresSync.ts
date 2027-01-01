@@ -79,6 +79,35 @@ import {
   type SyncGroupExecutionOption,
   type SyncGroupId,
 } from "./dbSyncEngine";
+import {
+  computeNextScheduledRunAtMs,
+  createIncrementalSyncScheduler,
+  getOutboxQueueSummary,
+  installOutboxTriggersOnPool,
+  listOutboxEvents,
+  loadIncrementalCheckpoint,
+  normalizeIncrementalConfig,
+  requeueFailedOutboxEvents,
+  runNeonToSupabaseIncrementalSync,
+  saveIncrementalCheckpoint,
+  verifyCronWebhookSecret,
+  type OutboxEventStatus,
+} from "./dbIncrementalSync";
+import {
+  classifyDatabaseError,
+  DbFailoverController,
+  type FailoverTransitionEvent,
+} from "./dbFailoverEngine";
+import {
+  countOpenConflicts,
+  ensureConflictTable,
+  listSyncConflicts,
+  resolveSyncConflict,
+  runSupabaseToNeonRecovery,
+  type FailbackConflictPolicy,
+  type RecoveryRuntimeStatus,
+  type SyncConflictStatus,
+} from "./dbRecoveryEngine";
 
 export const ALLOWED_CLOUD_BUCKETS = new Set<string>([
   "tasks",
@@ -235,6 +264,267 @@ async function hydrateSyncStateFromPool(pool: Pool): Promise<void> {
   if (saved.recoveryDismissedAtMs && !recoveryDismissedAtMs) {
     recoveryDismissedAtMs = saved.recoveryDismissedAtMs;
   }
+  if (saved.pendingFallbackSync && activeDbRole === "fallback") {
+    dbFailoverController.hydrate({
+      haState: "BACKUP_SUPABASE",
+      lastFailoverAtMs: saved.lastFailoverAtMs,
+      lastFailoverReason: saved.lastFailoverReason,
+      standbyEnteredAtMs: saved.lastFailoverAtMs,
+    });
+  }
+}
+
+let failoverAlertNotifier: ((evt: FailoverTransitionEvent) => Promise<void> | void) | null = null;
+
+export function setDbFailoverAlertNotifier(
+  notifier: ((evt: FailoverTransitionEvent) => Promise<void> | void) | null
+): void {
+  failoverAlertNotifier = notifier;
+}
+
+const dbFailoverController = new DbFailoverController({
+  getPrimaryPool,
+  getFallbackPool,
+  isAutoMode: () => dbSwitchMode === "auto",
+  hasPendingFallbackSync: () => pendingFallbackSyncToPrimary,
+  onEnterBackupSupabase: async (evt) => {
+    activateFallbackRole(evt.reason);
+    const fb = getFallbackPool();
+    if (fb) {
+      // Ensure outbox triggers capture all INSERT/UPDATE/DELETE performed on Supabase during failover
+      await installOutboxTriggersOnPool(fb).catch(() => {});
+      await savePersistedSyncState(fb, {
+        activeMode: dbSwitchMode,
+        pendingFallbackSync: true,
+        lastFailoverAtMs: evt.atMs,
+        lastFailoverReason: evt.reason,
+        lastFallbackWriteMs: lastFallbackWriteMs || evt.atMs,
+      }).catch(() => {});
+    }
+  },
+  onPrimaryRecoveredDetected: async (evt, probe) => {
+    recoveredDetectedAtMs = recoveredDetectedAtMs || evt.atMs;
+    const primaryConn = getExternalDatabaseUrl();
+    recoveredCheck = {
+      role: "primary",
+      endpoint: summarizeDbEndpoint(primaryConn),
+      reachable: probe.reachable,
+      canRead: probe.canRead,
+      canWrite: probe.canWrite,
+      quotaBlocked: false,
+      latencyMs: probe.latencyMs,
+      existingTablesCount: 0,
+      expectedTablesCount: 24,
+      missingTables: [],
+      incompatibleTables: [],
+      schemaCompatible: probe.canRead && probe.canWrite,
+      checkedAtMs: probe.checkedAtMs,
+    };
+    const fb = getFallbackPool();
+    if (fb) {
+      await savePersistedSyncState(fb, {
+        pendingFallbackSync: pendingFallbackSyncToPrimary,
+        recoveredDetectedAtMs,
+        recoveredCheck,
+      }).catch(() => {});
+    }
+    // Automatically run Stage 4 recovery pipeline while keeping Supabase serving
+    if (dbSwitchMode === "auto" && pendingFallbackSyncToPrimary && !recoveryStatus.inProgress) {
+      void executeVerifiedRecovery("auto_detected_recovery");
+    }
+  },
+  onAlert: async (evt) => {
+    if (failoverAlertNotifier) {
+      await Promise.resolve(failoverAlertNotifier(evt)).catch(() => {});
+    }
+  },
+});
+
+let failbackConflictPolicy: FailbackConflictPolicy = "auto_when_clean";
+let recoveryRetryTimer: NodeJS.Timeout | null = null;
+const recoveryStatus: RecoveryRuntimeStatus = {
+  policy: failbackConflictPolicy,
+  inProgress: false,
+  attempts: 0,
+  nextRetryAtMs: null,
+  lastAttemptAtMs: null,
+  lastSuccessAtMs: null,
+  lastError: null,
+  lastResult: null,
+};
+
+function clearRecoveryRetryTimer(): void {
+  if (recoveryRetryTimer) {
+    clearTimeout(recoveryRetryTimer);
+    recoveryRetryTimer = null;
+  }
+}
+
+function scheduleRecoveryRetry(delayMs: number): void {
+  clearRecoveryRetryTimer();
+  const safeDelay = Math.min(15 * 60_000, Math.max(15_000, delayMs));
+  recoveryStatus.nextRetryAtMs = Date.now() + safeDelay;
+  recoveryRetryTimer = setTimeout(() => {
+    recoveryRetryTimer = null;
+    if (dbSwitchMode === "auto" && activeDbRole === "fallback" && pendingFallbackSyncToPrimary) {
+      void executeVerifiedRecovery("auto_retry");
+    }
+  }, safeDelay);
+  recoveryRetryTimer.unref?.();
+}
+
+async function executeVerifiedRecovery(
+  trigger: string,
+  options?: { actor?: { id: string; name: string }; allowAutoSwitchBack?: boolean; policyOverride?: FailbackConflictPolicy }
+) {
+  const pPool = getPrimaryPool();
+  const fbPool = getFallbackPool();
+  if (!pPool || !fbPool) {
+    return {
+      success: false,
+      switchedBackToPrimary: false,
+      error: "Chưa cấu hình đầy đủ Neon và Supabase để thực hiện khôi phục.",
+    };
+  }
+  if (recoveryStatus.inProgress) {
+    return {
+      success: false,
+      switchedBackToPrimary: false,
+      skipped: true,
+      skipReason: "Một phiên khôi phục dữ liệu khác đang chạy.",
+    };
+  }
+
+  recoveryStatus.inProgress = true;
+  recoveryStatus.attempts += 1;
+  recoveryStatus.lastAttemptAtMs = Date.now();
+  recoveryStatus.policy = options?.policyOverride || failbackConflictPolicy;
+  clearRecoveryRetryTimer();
+
+  // Enter RECOVERING while strictly keeping Supabase as sole active writer!
+  if (dbFailoverController.getState() === "BACKUP_SUPABASE") {
+    dbFailoverController.setStateManual("RECOVERING", `recovery_started_${trigger}`);
+  }
+
+  try {
+    const result = await runSupabaseToNeonRecovery({
+      fallbackPool: fbPool,
+      primaryPool: pPool,
+      failoverStartedAtMs: lastFailoverAtMs || 0,
+      conflictPolicy: options?.policyOverride || failbackConflictPolicy,
+      actor: options?.actor || { id: "SYS-RECOVERY", name: "Tự động khôi phục Neon" },
+      allowAutoSwitchBack: options?.allowAutoSwitchBack ?? true,
+    });
+    recoveryStatus.lastResult = result;
+
+    if (result.switchedBackToPrimary) {
+      dbFailoverController.setStateManual("VERIFYING", "recovery_final_verification_passed");
+      clearPostgresQuotaCircuit();
+      activeDbRole = "primary";
+      pendingFallbackSyncToPrimary = false;
+      recoveredDetectedAtMs = null;
+      recoveredCheck = null;
+      recoveryDismissedAtMs = null;
+      recoveryStatus.attempts = 0;
+      recoveryStatus.nextRetryAtMs = null;
+      recoveryStatus.lastSuccessAtMs = Date.now();
+      recoveryStatus.lastError = null;
+      dbFailoverController.setStateManual("PRIMARY_NEON", "verified_auto_failback");
+      stopPrimaryProbeTimer();
+      notifyPoolSwitched();
+      serverReadCache.invalidateAll();
+      await installOutboxTriggersOnPool(pPool).catch(() => {});
+      await savePersistedSyncState(pPool, {
+        activeMode: dbSwitchMode,
+        pendingFallbackSync: false,
+        recoveredDetectedAtMs: null,
+        recoveredCheck: null,
+        recoveryDismissedAtMs: null,
+      }).catch(() => {});
+      await savePersistedSyncState(fbPool, {
+        activeMode: dbSwitchMode,
+        pendingFallbackSync: false,
+        recoveredDetectedAtMs: null,
+        recoveredCheck: null,
+        recoveryDismissedAtMs: null,
+      }).catch(() => {});
+      if (failoverAlertNotifier) {
+        void Promise.resolve(
+          failoverAlertNotifier({
+            id: result.runId,
+            atMs: Date.now(),
+            fromState: "VERIFYING",
+            toState: "PRIMARY_NEON",
+            eventType: "state_changed",
+            category: "healthy",
+            reason: "verified_auto_failback",
+            detail: `Đã đồng bộ & xác minh toàn vẹn thành công (${result.upserted} ghi, ${result.deleted} xóa). Ứng dụng đã chuyển an toàn về Neon.`,
+            consecutiveFailures: 0,
+            consecutiveHealthy: 3,
+            standbyHealthy: true,
+            checksPerformed: result.integrityChecks.length,
+          })
+        ).catch(() => {});
+      }
+      return result;
+    }
+
+    // Did NOT switch back -> keep Supabase serving as sole writer!
+    if (dbFailoverController.getState() !== "BACKUP_SUPABASE") {
+      dbFailoverController.setStateManual("BACKUP_SUPABASE", result.error || "recovery_kept_supabase");
+    }
+    recoveryStatus.lastError = result.error || null;
+    if (result.awaitingAdminConfirm) {
+      recoveryStatus.nextRetryAtMs = null;
+    } else {
+      const backoffMs = Math.min(15 * 60_000, 60_000 * Math.pow(2, Math.min(4, recoveryStatus.attempts - 1)));
+      scheduleRecoveryRetry(backoffMs);
+      if (failoverAlertNotifier && result.openConflictsCount > 0) {
+        void Promise.resolve(
+          failoverAlertNotifier({
+            id: result.runId,
+            atMs: Date.now(),
+            fromState: "RECOVERING",
+            toState: "BACKUP_SUPABASE",
+            eventType: "state_changed",
+            category: "healthy",
+            reason: "recovery_conflicts_pending",
+            detail: `Phát hiện ${result.openConflictsCount} xung đột khi khôi phục về Neon. Hệ thống tiếp tục giữ Supabase hoạt động và không xóa nhật ký thay đổi.`,
+            consecutiveFailures: 0,
+            consecutiveHealthy: 3,
+            standbyHealthy: true,
+            checksPerformed: result.integrityChecks.length,
+          })
+        ).catch(() => {});
+      }
+    }
+    return result;
+  } catch (err) {
+    if (dbFailoverController.getState() !== "BACKUP_SUPABASE") {
+      dbFailoverController.setStateManual("BACKUP_SUPABASE", "recovery_exception");
+    }
+    const msg = (err as { message?: string })?.message || "Lỗi trong quá trình khôi phục Neon.";
+    recoveryStatus.lastError = msg;
+    const backoffMs = Math.min(15 * 60_000, 60_000 * Math.pow(2, Math.min(4, recoveryStatus.attempts - 1)));
+    scheduleRecoveryRetry(backoffMs);
+    return {
+      success: false,
+      switchedBackToPrimary: false,
+      error: msg,
+    };
+  } finally {
+    recoveryStatus.inProgress = false;
+  }
+}
+
+export function startDbFailoverMonitor(): void {
+  if (!getExternalDatabaseUrl() || !getFallbackDatabaseUrl()) return;
+  dbFailoverController.startMonitor();
+}
+
+export function stopDbFailoverMonitor(): void {
+  clearRecoveryRetryTimer();
+  dbFailoverController.stopMonitor();
 }
 
 registerFallbackWriteHandler((groupKey) => {
@@ -613,8 +903,11 @@ function recordPrimaryOrFallbackQuota(err: unknown) {
   if (activeDbRole === "primary" || activeDbRole === "none") {
     const quota = recordPostgresQuotaExceeded(err);
     if (dbSwitchMode === "auto" && getFallbackPool()) {
-      const failedOver = activateFallbackRole("neon_quota_exceeded");
-      return { ...quota, failedOver };
+      const alreadyOnStandby = dbFailoverController.getState() === "BACKUP_SUPABASE";
+      if (!alreadyOnStandby) {
+        void dbFailoverController.reportPrimaryError(err, "quota_guard_event");
+      }
+      return { ...quota, failedOver: alreadyOnStandby };
     }
     return { ...quota, failedOver: false };
   }
@@ -658,18 +951,36 @@ function getPool(): Pool | null {
     return pPool;
   }
 
+  // Single-writer fencing: while in BACKUP_SUPABASE / RECOVERING / VERIFYING (or pending sync),
+  // strictly keep serving from Supabase so both DBs never accept independent writes.
+  const haState = dbFailoverController.getState();
+  if (
+    fbPool &&
+    (haState === "BACKUP_SUPABASE" ||
+      haState === "RECOVERING" ||
+      haState === "VERIFYING" ||
+      (activeDbRole === "fallback" && pendingFallbackSyncToPrimary))
+  ) {
+    if (activeDbRole !== "fallback") {
+      activeDbRole = "fallback";
+      notifyPoolSwitched();
+    }
+    return fbPool;
+  }
+
   // Automatic mode: prefer primary unless quota-blocked; seamlessly failover to Supabase fallback
   if (pPool && (!isPostgresQuotaCircuitOpen() || !fbPool)) {
-    if (activeDbRole !== "primary" && !(activeDbRole === "fallback" && pendingFallbackSyncToPrimary && fbPool)) {
+    if (activeDbRole !== "primary") {
       activeDbRole = "primary";
       notifyPoolSwitched();
       stopPrimaryProbeTimer();
     }
-    return activeDbRole === "fallback" && fbPool ? fbPool : pPool;
+    return pPool;
   }
 
   if (fbPool) {
     if (activeDbRole !== "fallback") {
+      dbFailoverController.setStateManual("BACKUP_SUPABASE", pPool ? "neon_quota_exceeded" : "only_fallback_configured");
       activateFallbackRole(pPool ? "neon_quota_exceeded" : "only_fallback_configured");
     }
     return fbPool;
@@ -7403,6 +7714,10 @@ export function registerPostgresSyncRoutes(app: Express): void {
     return {
       mode: dbSwitchMode,
       activeDbRole,
+      haState: dbFailoverController.getState(),
+      singleWriterDb: dbFailoverController.getSingleWriterDb(),
+      failoverEngine: dbFailoverController.getSnapshot(),
+      recovery: { ...recoveryStatus },
       primary: summarizeDbEndpoint(primaryConn),
       fallback: summarizeDbEndpoint(fallbackConn),
       primaryQuotaBlocked: quotaState.open,
@@ -7488,6 +7803,117 @@ export function registerPostgresSyncRoutes(app: Express): void {
       ...result,
       status: buildFailoverStatusPayload(),
     });
+  });
+
+  app.post("/api/admin/db-failover/health-check", requireAdminAuth, async (_req, res) => {
+    const check = await dbFailoverController.runHealthCheckCycle("admin_manual_health_check");
+    res.json({
+      success: true,
+      ...check,
+      status: buildFailoverStatusPayload(),
+    });
+  });
+
+  app.get("/api/admin/db-failover/events", requireAdminAuth, (_req, res) => {
+    const snap = dbFailoverController.getSnapshot();
+    res.json({
+      success: true,
+      haState: snap.haState,
+      singleWriterDb: snap.singleWriterDb,
+      consecutivePrimaryFailures: snap.consecutivePrimaryFailures,
+      consecutivePrimaryHealthy: snap.consecutivePrimaryHealthy,
+      standbyDwellRemainingMs: snap.standbyDwellRemainingMs,
+      events: snap.recentEvents,
+    });
+  });
+
+  // ========================================================================
+  // 20. STAGE 4: AUTOMATIC RECOVERY, FAILBACK & CONFLICT QUEUE
+  // ========================================================================
+
+  app.get("/api/admin/db-sync/recovery/status", requireAdminAuth, async (_req, res) => {
+    const fb = getFallbackPool();
+    const openConflictsCount = fb ? await countOpenConflicts(fb).catch(() => 0) : 0;
+    return res.json({
+      success: true,
+      haState: dbFailoverController.getState(),
+      singleWriterDb: dbFailoverController.getSingleWriterDb(),
+      pendingFallbackSync: pendingFallbackSyncToPrimary,
+      openConflictsCount,
+      recovery: { ...recoveryStatus, policy: failbackConflictPolicy },
+    });
+  });
+
+  app.post("/api/admin/db-sync/recovery/policy", requireAdminAuth, (req, res) => {
+    const raw = String(req.body?.policy || "").trim();
+    if (raw !== "auto_when_clean" && raw !== "always_confirm") {
+      return res.status(400).json({
+        success: false,
+        error: "Chính sách không hợp lệ (chỉ chấp nhận auto_when_clean hoặc always_confirm).",
+      });
+    }
+    failbackConflictPolicy = raw;
+    recoveryStatus.policy = raw;
+    return res.json({ success: true, policy: failbackConflictPolicy });
+  });
+
+  app.post("/api/admin/db-sync/recovery/run", requireAdminAuth, async (req, res) => {
+    const actor = await resolveSyncActor(req);
+    const allowAutoSwitchBack = req.body?.allowAutoSwitchBack !== false;
+    const rawPolicy = String(req.body?.policy || "").trim();
+    const policyOverride =
+      rawPolicy === "auto_when_clean" || rawPolicy === "always_confirm"
+        ? (rawPolicy as FailbackConflictPolicy)
+        : undefined;
+    const result = await executeVerifiedRecovery("admin_manual_recovery", {
+      actor,
+      allowAutoSwitchBack,
+      policyOverride,
+    });
+    return res.status(result.success ? 200 : 409).json({
+      ...result,
+      status: buildFailoverStatusPayload(),
+    });
+  });
+
+  app.get("/api/admin/db-sync/conflicts", requireAdminAuth, async (req, res) => {
+    const fb = getFallbackPool();
+    if (!fb) {
+      return res.json({ success: true, openConflictsCount: 0, conflicts: [] });
+    }
+    await ensureConflictTable(fb);
+    const rawStatus = String(req.query.status || "open").trim();
+    const allowed = new Set(["open", "resolved_source", "resolved_target", "resolved_skipped", "all"]);
+    const status = (allowed.has(rawStatus) ? rawStatus : "open") as SyncConflictStatus | "all";
+    const limit = Number(req.query.limit || 50);
+    const [conflicts, openConflictsCount] = await Promise.all([
+      listSyncConflicts(fb, { status, limit }),
+      countOpenConflicts(fb),
+    ]);
+    return res.json({ success: true, openConflictsCount, conflicts });
+  });
+
+  app.post("/api/admin/db-sync/conflicts/:id/resolve", requireAdminAuth, async (req, res) => {
+    const fb = getFallbackPool();
+    if (!fb) {
+      return res.status(400).json({ success: false, error: "Chưa cấu hình Supabase." });
+    }
+    const conflictId = String(req.params.id || "").trim();
+    const choice = String(req.body?.choice || "").trim();
+    if (choice !== "source" && choice !== "target" && choice !== "skip") {
+      return res.status(400).json({
+        success: false,
+        error: "Lựa chọn xử lý không hợp lệ (source, target hoặc skip).",
+      });
+    }
+    const actor = await resolveSyncActor(req);
+    const note = typeof req.body?.note === "string" ? req.body.note.slice(0, 300) : undefined;
+    const outcome = await resolveSyncConflict(fb, getPrimaryPool(), conflictId, choice, actor, note);
+    if (!outcome.success) {
+      return res.status(400).json(outcome);
+    }
+    const openConflictsCount = await countOpenConflicts(fb);
+    return res.json({ ...outcome, openConflictsCount });
   });
 
   app.post("/api/admin/db-sync/dismiss-recovery", requireAdminAuth, async (_req, res) => {
@@ -7785,6 +8211,7 @@ export function registerPostgresSyncRoutes(app: Express): void {
     clearPostgresQuotaCircuit();
     activeDbRole = "primary";
     dbSwitchMode = "auto";
+    dbFailoverController.setStateManual("PRIMARY_NEON", "admin_verified_switch_to_primary");
     stopPrimaryProbeTimer();
     notifyPoolSwitched();
     serverReadCache.invalidateAll();
@@ -7894,9 +8321,11 @@ export function registerPostgresSyncRoutes(app: Express): void {
     }
     dbSwitchMode = mode;
     if (mode === "fallback") {
+      dbFailoverController.setStateManual("BACKUP_SUPABASE", "admin_manual_switch");
       activateFallbackRole("admin_manual_switch");
       stopPrimaryProbeTimer();
     } else if (mode === "primary") {
+      dbFailoverController.setStateManual("PRIMARY_NEON", "admin_manual_switch");
       activeDbRole = "primary";
       stopPrimaryProbeTimer();
       notifyPoolSwitched();
@@ -7909,6 +8338,255 @@ export function registerPostgresSyncRoutes(app: Express): void {
       status: buildFailoverStatusPayload(),
     });
   });
+
+  // ========================================================================
+  // 19. STAGE 2: INCREMENTAL SYNC (NEON -> SUPABASE, 01:00 ASIA/HO_CHI_MINH)
+  // ========================================================================
+
+  app.get("/api/admin/db-sync/incremental/status", requireAdminAuth, async (_req, res) => {
+    const pPool = getPrimaryPool();
+    const fbPool = getFallbackPool();
+    if (!pPool) {
+      return res.json({
+        success: true,
+        configured: false,
+        dualDbReady: false,
+        reason: "Chưa cấu hình EXTERNAL_DATABASE_URL (Neon).",
+      });
+    }
+    try {
+      const checkpoint = await loadIncrementalCheckpoint(pPool);
+      const queue = await getOutboxQueueSummary(pPool);
+      const nextScheduledRunAtMs = computeNextScheduledRunAtMs(
+        checkpoint.config,
+        checkpoint.lastRunDateVn
+      );
+      return res.json({
+        success: true,
+        configured: true,
+        dualDbReady: Boolean(pPool && fbPool),
+        activeDbRole,
+        timezone: "Asia/Ho_Chi_Minh",
+        cronSecretConfigured: Boolean(String(process.env.DB_SYNC_CRON_SECRET || "").trim()),
+        nextScheduledRunAtMs,
+        checkpoint,
+        queue,
+      });
+    } catch (err) {
+      return res.status(500).json({
+        success: false,
+        error: sanitizePublicServerError(err, "Không thể đọc trạng thái đồng bộ gia tăng."),
+      });
+    }
+  });
+
+  app.post("/api/admin/db-sync/incremental/install-triggers", requireAdminAuth, async (_req, res) => {
+    const pPool = getPrimaryPool();
+    if (!pPool) {
+      return res.status(400).json({
+        success: false,
+        error: "Chưa cấu hình EXTERNAL_DATABASE_URL (Neon).",
+      });
+    }
+    await ensureAll24DomainTablesOnPool(pPool);
+    const result = await installOutboxTriggersOnPool(pPool);
+    return res.status(result.error ? 500 : 200).json({
+      success: !result.error,
+      ...result,
+    });
+  });
+
+  app.post("/api/admin/db-sync/incremental/config", requireAdminAuth, async (req, res) => {
+    const pPool = getPrimaryPool();
+    if (!pPool) {
+      return res.status(400).json({
+        success: false,
+        error: "Chưa cấu hình EXTERNAL_DATABASE_URL (Neon).",
+      });
+    }
+    const existing = await loadIncrementalCheckpoint(pPool);
+    const body = req.body || {};
+    const nextConfig = normalizeIncrementalConfig(
+      {
+        enabled: typeof body.enabled === "boolean" ? body.enabled : existing.config.enabled,
+        hourVn: body.hourVn !== undefined ? Number(body.hourVn) : existing.config.hourVn,
+        minuteVn: body.minuteVn !== undefined ? Number(body.minuteVn) : existing.config.minuteVn,
+        batchSize: body.batchSize !== undefined ? Number(body.batchSize) : existing.config.batchSize,
+        maxEventsPerRun:
+          body.maxEventsPerRun !== undefined
+            ? Number(body.maxEventsPerRun)
+            : existing.config.maxEventsPerRun,
+        maxAttempts:
+          body.maxAttempts !== undefined ? Number(body.maxAttempts) : existing.config.maxAttempts,
+        baseRetryMs:
+          body.baseRetryMs !== undefined ? Number(body.baseRetryMs) : existing.config.baseRetryMs,
+        retentionDays:
+          body.retentionDays !== undefined
+            ? Number(body.retentionDays)
+            : existing.config.retentionDays,
+        bootstrapCompleted: existing.config.bootstrapCompleted,
+      },
+      existing.config
+    );
+    const updated = { ...existing, config: nextConfig };
+    await saveIncrementalCheckpoint(pPool, updated);
+    return res.json({
+      success: true,
+      checkpoint: updated,
+      nextScheduledRunAtMs: computeNextScheduledRunAtMs(nextConfig, updated.lastRunDateVn),
+    });
+  });
+
+  app.post("/api/admin/db-sync/incremental/run", requireAdminAuth, async (req, res) => {
+    const pPool = getPrimaryPool();
+    const fbPool = getFallbackPool();
+    if (!pPool || !fbPool) {
+      return res.status(400).json({
+        success: false,
+        error: "Cần cấu hình đầy đủ cả Neon (Primary) và Supabase (Standby) để đồng bộ gia tăng.",
+      });
+    }
+    const mode = String(req.body?.mode || "incremental").trim();
+    const forceBootstrap = mode === "bootstrap";
+    const actor = await resolveSyncActor(req);
+    await ensureAll24DomainTablesOnPool(pPool);
+    await ensureAll24DomainTablesOnPool(fbPool);
+    const result = await runNeonToSupabaseIncrementalSync({
+      sourcePool: pPool,
+      targetPool: fbPool,
+      triggerMode: forceBootstrap ? "admin_bootstrap" : "admin_manual",
+      actor,
+      forceBootstrap,
+      ensureTriggers: true,
+    });
+    return res.status(result.skipped ? 409 : result.success ? 200 : 500).json({
+      ...result,
+    });
+  });
+
+  app.get("/api/admin/db-sync/incremental/outbox", requireAdminAuth, async (req, res) => {
+    const pPool = getPrimaryPool();
+    if (!pPool) {
+      return res.status(400).json({
+        success: false,
+        error: "Chưa cấu hình EXTERNAL_DATABASE_URL (Neon).",
+      });
+    }
+    const rawStatus = String(req.query.status || "actionable").trim();
+    const allowed = new Set([
+      "actionable",
+      "pending",
+      "processing",
+      "synced",
+      "failed",
+      "dead_letter",
+      "skipped",
+    ]);
+    const status = (allowed.has(rawStatus) ? rawStatus : "actionable") as
+      | OutboxEventStatus
+      | "actionable";
+    const limit = Number(req.query.limit || 50);
+    const [queue, events] = await Promise.all([
+      getOutboxQueueSummary(pPool),
+      listOutboxEvents(pPool, { status, limit }),
+    ]);
+    return res.json({ success: true, queue, events });
+  });
+
+  app.post("/api/admin/db-sync/incremental/retry-failed", requireAdminAuth, async (req, res) => {
+    const pPool = getPrimaryPool();
+    const fbPool = getFallbackPool();
+    if (!pPool) {
+      return res.status(400).json({
+        success: false,
+        error: "Chưa cấu hình EXTERNAL_DATABASE_URL (Neon).",
+      });
+    }
+    const includeDeadLetter = Boolean(req.body?.includeDeadLetter);
+    const ids = Array.isArray(req.body?.ids)
+      ? req.body.ids.map((n: unknown) => Number(n)).filter((n: number) => Number.isInteger(n) && n > 0)
+      : undefined;
+    const { requeuedCount } = await requeueFailedOutboxEvents(pPool, { includeDeadLetter, ids });
+    let runResult = null;
+    if (req.body?.runImmediately && fbPool && requeuedCount > 0) {
+      const actor = await resolveSyncActor(req);
+      runResult = await runNeonToSupabaseIncrementalSync({
+        sourcePool: pPool,
+        targetPool: fbPool,
+        triggerMode: "admin_manual",
+        actor,
+        ensureTriggers: false,
+      });
+    }
+    return res.json({ success: true, requeuedCount, runResult });
+  });
+
+  // External Cron Webhook (Supabase pg_cron + pg_net, GitHub Actions, Cloud Scheduler)
+  // Protected strictly by DB_SYNC_CRON_SECRET using constant-time comparison; fails closed (503) if unset.
+  app.post("/api/internal/db-sync/scheduled-run", async (req, res) => {
+    const authHeader = String(req.headers.authorization || "");
+    const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+    const provided = String(req.headers["x-cron-secret"] || bearer || "");
+    const check = verifyCronWebhookSecret(provided);
+    if (check.ok === false) {
+      return res.status(check.status).json({ success: false, error: check.error });
+    }
+    const pPool = getPrimaryPool();
+    const fbPool = getFallbackPool();
+    if (!pPool || !fbPool) {
+      return res.status(503).json({
+        success: false,
+        error: "Cơ sở dữ liệu kép Neon/Supabase chưa được cấu hình đầy đủ.",
+      });
+    }
+    if (activeDbRole === "fallback" || isPostgresQuotaCircuitOpen()) {
+      return res.status(409).json({
+        success: false,
+        skipped: true,
+        error: "Hệ thống đang chạy trên Supabase (Standby) nên tạm bỏ qua đồng bộ Neon -> Supabase.",
+      });
+    }
+    await ensureAll24DomainTablesOnPool(pPool);
+    await ensureAll24DomainTablesOnPool(fbPool);
+    const result = await runNeonToSupabaseIncrementalSync({
+      sourcePool: pPool,
+      targetPool: fbPool,
+      triggerMode: "scheduled_cron",
+      actor: { id: "SYS-PG-CRON", name: "Lịch ngoài 01:00 (VN)" },
+      ensureTriggers: true,
+    });
+    return res.status(result.skipped ? 409 : result.success ? 200 : 500).json({
+      ...result,
+    });
+  });
+}
+
+// ==========================================
+// STAGE 2 INCREMENTAL SYNC SCHEDULER EXPORTS
+// ==========================================
+
+const dbIncrementalScheduler = createIncrementalSyncScheduler({
+  getPrimaryPool,
+  getFallbackPool,
+  canRunPrimaryToFallback: () =>
+    Boolean(getExternalDatabaseUrl() && getFallbackDatabaseUrl()) &&
+    activeDbRole !== "fallback" &&
+    dbFailoverController.getState() === "PRIMARY_NEON" &&
+    !isPostgresQuotaCircuitOpen(),
+});
+
+export function startDbIncrementalSyncEngine(): void {
+  if (!getExternalDatabaseUrl() || !getFallbackDatabaseUrl()) return;
+  dbIncrementalScheduler.start();
+}
+
+export function stopDbIncrementalSyncEngine(): void {
+  dbIncrementalScheduler.stop();
+}
+
+export function triggerDbIncrementalSyncCatchUp(reason = "health_ping"): void {
+  if (!getExternalDatabaseUrl() || !getFallbackDatabaseUrl()) return;
+  dbIncrementalScheduler.triggerCatchUp(reason);
 }
 
 // ==========================================
@@ -7931,12 +8609,33 @@ async function withServerDbRetry<T>(fn: () => Promise<T>, attempts = 2, delayMs 
       return await fn();
     } catch (err) {
       lastErr = err;
-      if (isPostgresQuotaExceededError(err)) {
-        const quota = recordPrimaryOrFallbackQuota(err);
-        if (quota.failedOver && i + 1 < attempts) {
+      const classified = classifyDatabaseError(err);
+      if (classified.category === "quota_exceeded") {
+        // Confirm via failover engine (retry + health check, never single-blip flip)
+        if (activeDbRole === "primary" || activeDbRole === "none") {
+          const evalRes = await dbFailoverController.reportPrimaryError(err, "server_db_quota");
+          if (evalRes.failedOver && i + 1 < attempts) {
+            continue;
+          }
+          if (!evalRes.failedOver) {
+            recordPostgresQuotaExceeded(err);
+          }
+        }
+        throw err;
+      }
+      if (!classified.failoverEligible) {
+        // Query/SQL/constraint errors never trigger failover
+        if (classified.retryable && i + 1 < attempts) {
+          await new Promise((r) => setTimeout(r, delayMs));
           continue;
         }
         throw err;
+      }
+      if (activeDbRole === "primary" && dbSwitchMode === "auto" && getFallbackPool()) {
+        const evalRes = await dbFailoverController.reportPrimaryError(err, "server_db_retry");
+        if (evalRes.failedOver && i + 1 < attempts) {
+          continue;
+        }
       }
       if (i + 1 < attempts) {
         await new Promise((r) => setTimeout(r, delayMs));

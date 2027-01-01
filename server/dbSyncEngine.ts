@@ -1706,7 +1706,7 @@ function serializeParamValue(value: unknown, isJsonb: boolean): unknown {
   return JSON.stringify(value);
 }
 
-async function upsertRowInTx(
+export async function upsertRowInTx(
   client: PoolClient,
   spec: SyncTableSpec,
   activeColumns: readonly string[],
@@ -1743,7 +1743,7 @@ async function upsertRowInTx(
   return (res.rowCount || 0) > 0 ? "inserted_or_updated" : "skipped";
 }
 
-async function rebuildReportArchiveProjectionInTx(
+export async function rebuildReportArchiveProjectionInTx(
   client: PoolClient,
   archiveKey: string,
   actor: { id: string; name: string },
@@ -1859,7 +1859,7 @@ async function countTableRows(pool: Pool, table: string): Promise<number> {
   }
 }
 
-async function persistAuditEntry(pool: Pool, entry: ControlledSyncAuditEntry): Promise<void> {
+export async function persistAuditEntry(pool: Pool, entry: ControlledSyncAuditEntry): Promise<void> {
   try {
     await ensureSyncControlTables(pool);
     await pool.query(

@@ -50,6 +50,12 @@ import {
   resolveTrustedClientIp,
   sanitizePublicServerError,
   saveTelegramConfigToDb,
+  setDbFailoverAlertNotifier,
+  startDbFailoverMonitor,
+  startDbIncrementalSyncEngine,
+  stopDbFailoverMonitor,
+  stopDbIncrementalSyncEngine,
+  triggerDbIncrementalSyncCatchUp,
 } from "./server/postgresSync";
 import {
   registerScheduledAlertRoutes,
@@ -132,6 +138,7 @@ app.get("/api/health", (req, res) => {
     lastHealthWakeTickAt = nowMs;
     triggerScheduledAlertsCatchUp();
     triggerLeaveSheetAutoSyncCatchUp("health_ping");
+    triggerDbIncrementalSyncCatchUp("health_ping");
   }
   res.json({
     status: "ok",
@@ -1792,8 +1799,23 @@ async function startServer() {
       } catch {
         // ignore startup Telegram autoload error
       } finally {
+        setDbFailoverAlertNotifier(async (evt) => {
+          try {
+            if (!telegramManager.getStatus().configured) return;
+            const icon = evt.eventType === "both_dbs_failed" ? "🚨" : "⚠️";
+            const msg = `${icon} <b>[CẢNH BÁO CSDL]</b>\n• Sự kiện: ${evt.fromState} → <b>${evt.toState}</b>\n• Phân loại: <code>${evt.category}</code>\n• Chi tiết: ${evt.detail}\n• Thời điểm: ${new Date(evt.atMs).toLocaleString("vi-VN", { timeZone: "Asia/Ho_Chi_Minh" })}`;
+            const defaultChatId = String(process.env.TELEGRAM_DEFAULT_CHAT_ID || "").trim();
+            if (defaultChatId && typeof (telegramManager as { sendMessage?: (chatId: string, text: string) => Promise<unknown> }).sendMessage === "function") {
+              await (telegramManager as { sendMessage: (chatId: string, text: string) => Promise<unknown> }).sendMessage(defaultChatId, msg);
+            }
+          } catch {
+            // Never fail failover because of Telegram notification errors
+          }
+        });
         startScheduledAlertsEngine();
         startLeaveSheetAutoSyncEngine();
+        startDbIncrementalSyncEngine();
+        startDbFailoverMonitor();
       }
     })();
   });
@@ -1805,6 +1827,8 @@ async function startServer() {
     console.log(`[CLS WorkHub] Received ${signal}, closing Telegram polling & HTTP server...`);
     stopScheduledAlertsEngine();
     stopLeaveSheetAutoSyncEngine();
+    stopDbIncrementalSyncEngine();
+    stopDbFailoverMonitor();
     try {
       await telegramManager.shutdown();
     } catch {
