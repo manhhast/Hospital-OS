@@ -163,19 +163,90 @@ export function sortStaffIdsByPreset(
   return list.map((s) => s.userId);
 }
 
+export const MAX_ATTENDANCE_PERIOD_EXCLUSION_KEYS = 240;
+const PERIOD_KEY_REGEX = /^\d{4}-(0[1-9]|1[0-2])$/;
+
+export function formatAttendancePeriodKey(year: number, month: number): string {
+  const safeYear = Math.max(1970, Math.min(2200, Math.trunc(year)));
+  const safeMonth = Math.max(1, Math.min(12, Math.trunc(month)));
+  return `${safeYear}-${String(safeMonth).padStart(2, '0')}`;
+}
+
+export function isValidAttendancePeriodKey(key: unknown): key is string {
+  return typeof key === 'string' && PERIOD_KEY_REGEX.test(key.trim());
+}
+
 export function sanitizeAttendanceExcludedStaffIds(rawExcluded: unknown): string[] {
   return sanitizeAttendanceStaffOrder(rawExcluded);
 }
 
+export function sanitizeExcludedStaffIdsByPeriod(
+  rawMap: unknown
+): Record<string, string[]> {
+  if (!rawMap || typeof rawMap !== 'object' || Array.isArray(rawMap)) return {};
+  const cleaned: Record<string, string[]> = {};
+  const entries = Object.entries(rawMap as Record<string, unknown>);
+  let count = 0;
+  for (const [rawKey, rawIds] of entries) {
+    const key = String(rawKey || '').trim();
+    if (!isValidAttendancePeriodKey(key)) continue;
+    const ids = sanitizeAttendanceExcludedStaffIds(rawIds);
+    if (ids.length === 0) continue;
+    cleaned[key] = ids;
+    count += 1;
+    if (count >= MAX_ATTENDANCE_PERIOD_EXCLUSION_KEYS) break;
+  }
+  return cleaned;
+}
+
+export function getEffectiveExcludedStaffIdsForPeriod(
+  settings: {
+    excludedStaffIds?: string[];
+    excludedStaffIdsByPeriod?: Record<string, string[]>;
+  },
+  year: number,
+  month: number
+): string[] {
+  const periodKey = formatAttendancePeriodKey(year, month);
+  const globalIds = sanitizeAttendanceExcludedStaffIds(settings.excludedStaffIds);
+  const periodIds = sanitizeAttendanceExcludedStaffIds(
+    settings.excludedStaffIdsByPeriod?.[periodKey]
+  );
+  return sanitizeAttendanceExcludedStaffIds([...globalIds, ...periodIds]);
+}
+
+export interface FilterAttendanceVisibleStaffOptions {
+  /** Staff IDs that already have recorded cells in the active month (protected from global exclusions). */
+  recordedUserIds?: Set<string>;
+  /** Staff IDs explicitly excluded for the active month specifically (always hidden even if they have cells). */
+  periodExcludedIds?: Set<string> | string[];
+}
+
 export function filterAttendanceVisibleStaff(
   staffList: StaffProfile[],
-  excludedStaffIds?: string[]
+  excludedStaffIds?: string[],
+  options?: FilterAttendanceVisibleStaffOptions
 ): StaffProfile[] {
   if (!Array.isArray(staffList) || staffList.length === 0) return staffList;
-  const cleanExcluded = sanitizeAttendanceExcludedStaffIds(excludedStaffIds);
-  if (cleanExcluded.length === 0) return staffList;
-  const excludedSet = new Set(cleanExcluded);
-  return staffList.filter((s) => !excludedSet.has(s.userId));
+  const cleanGlobalExcluded = sanitizeAttendanceExcludedStaffIds(excludedStaffIds);
+  const periodExcludedSet =
+    options?.periodExcludedIds instanceof Set
+      ? options.periodExcludedIds
+      : new Set(sanitizeAttendanceExcludedStaffIds(options?.periodExcludedIds));
+
+  if (cleanGlobalExcluded.length === 0 && periodExcludedSet.size === 0) {
+    return staffList;
+  }
+  const globalExcludedSet = new Set(cleanGlobalExcluded);
+  const recordedSet = options?.recordedUserIds;
+
+  return staffList.filter((s) => {
+    if (periodExcludedSet.has(s.userId)) return false;
+    if (globalExcludedSet.has(s.userId)) {
+      return Boolean(recordedSet && recordedSet.has(s.userId));
+    }
+    return true;
+  });
 }
 
 /**
@@ -198,3 +269,34 @@ export function mergeExcludedSubsetIntoGlobalExcluded(
   return sanitizeAttendanceExcludedStaffIds([...outOfScopeExcluded, ...inScopeExcluded]);
 }
 
+/**
+ * Updates exclusions for a single period ("YYYY-MM") within the caller's RBAC scope,
+ * leaving other months and out-of-scope staff untouched.
+ */
+export function mergePeriodExcludedSubsetIntoGlobalMap(
+  existingMap: Record<string, string[]> | undefined,
+  periodKey: string,
+  scopedStaffIds: string[],
+  nextScopedExcludedIds: string[]
+): Record<string, string[]> {
+  const cleanedMap = sanitizeExcludedStaffIdsByPeriod(existingMap);
+  const cleanKey = periodKey.trim();
+  if (!isValidAttendancePeriodKey(cleanKey)) return cleanedMap;
+
+  const currentPeriodIds = cleanedMap[cleanKey] || [];
+  const mergedPeriodIds =
+    scopedStaffIds.length > 0
+      ? mergeExcludedSubsetIntoGlobalExcluded(
+          currentPeriodIds,
+          scopedStaffIds,
+          nextScopedExcludedIds
+        )
+      : sanitizeAttendanceExcludedStaffIds(nextScopedExcludedIds);
+
+  if (mergedPeriodIds.length === 0) {
+    delete cleanedMap[cleanKey];
+  } else {
+    cleanedMap[cleanKey] = mergedPeriodIds;
+  }
+  return cleanedMap;
+}

@@ -239,6 +239,7 @@ export interface AttendanceSettingsConfig {
   userPermissionOverrides: Record<string, UserPermissionOverrides>;
   staffDisplayOrder?: string[];
   excludedStaffIds?: string[];
+  excludedStaffIdsByPeriod?: Record<string, string[]>;
   version: number;
   updatedById?: string;
   updatedByName?: string;

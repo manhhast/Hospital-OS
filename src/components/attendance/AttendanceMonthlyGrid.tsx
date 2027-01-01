@@ -75,6 +75,11 @@ import {
   sortStaffIdsByPreset,
 } from '../../utils/attendanceStaffOrder';
 import {
+  getStaffPeriodStatusInfo,
+  type StaffPeriodBadgeTone,
+  type StaffPeriodStatusInfo,
+} from '../../utils/staffStatus';
+import {
   buildBoundsFromCoords,
   buildBulkFillBatch,
   collectSelectedRowAndDaySets,
@@ -96,6 +101,7 @@ interface AttendanceMonthlyGridProps {
   staffList: StaffProfile[];
   allScopedStaffList?: StaffProfile[];
   excludedStaffIds?: string[];
+  recordedUserIds?: Set<string>;
   defaultStaffOrderIds?: string[];
   cells: AttendanceRecordCell[];
   symbols: AttendanceSymbolRule[];
@@ -117,7 +123,8 @@ interface AttendanceMonthlyGridProps {
   onSaveStaffOrder?: (
     reorderedVisibleIds: string[],
     resetToDefault?: boolean,
-    nextExcludedIds?: string[]
+    nextExcludedIds?: string[],
+    options?: { scope?: 'period' | 'all' }
   ) => Promise<void>;
   onUpdatePeriodMeta: (patch: {
     status?: 'open' | 'locked';
@@ -143,6 +150,47 @@ interface PendingDraftChange {
 
 const WEEKDAY_SHORT_VI = ['CN', 'T2', 'T3', 'T4', 'T5', 'T6', 'T7'];
 
+type FluctuationFilterKey = 'ALL' | 'JOINED' | 'RESIGNED' | 'LEAVE' | 'LEGACY' | 'SPECIAL';
+
+function getPeriodBadgeClasses(tone?: StaffPeriodBadgeTone): string {
+  switch (tone) {
+    case 'emerald':
+      return 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800';
+    case 'rose':
+      return 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-800';
+    case 'purple':
+      return 'bg-purple-50 text-purple-700 border-purple-200 dark:bg-purple-950/50 dark:text-purple-300 dark:border-purple-800';
+    case 'amber':
+      return 'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800';
+    case 'sky':
+      return 'bg-sky-50 text-sky-700 border-sky-200 dark:bg-sky-950/50 dark:text-sky-300 dark:border-sky-800';
+    default:
+      return 'bg-slate-100 text-slate-600 border-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700';
+  }
+}
+
+function matchesFluctuationFilter(
+  info: StaffPeriodStatusInfo | undefined,
+  filter: FluctuationFilterKey
+): boolean {
+  if (filter === 'ALL') return true;
+  if (!info) return false;
+  switch (filter) {
+    case 'JOINED':
+      return info.kind === 'joined' || info.kind === 'rehired';
+    case 'RESIGNED':
+      return info.kind === 'resigned';
+    case 'LEAVE':
+      return info.kind === 'maternity' || info.kind === 'unpaid_leave';
+    case 'LEGACY':
+      return info.kind === 'resigned_legacy';
+    case 'SPECIAL':
+      return info.kind === 'probation' || info.kind === 'part_time';
+    default:
+      return true;
+  }
+}
+
 export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
   year,
   month,
@@ -150,6 +198,7 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
   staffList,
   allScopedStaffList,
   excludedStaffIds = [],
+  recordedUserIds,
   defaultStaffOrderIds,
   cells,
   symbols,
@@ -164,6 +213,8 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [departmentFilter, setDepartmentFilter] = useState('ALL');
+  const [fluctuationFilter, setFluctuationFilter] = useState<FluctuationFilterKey>('ALL');
+  const [excludeScope, setExcludeScope] = useState<'period' | 'all'>('period');
   const [mobileDay, setMobileDay] = useState<number>(() =>
     Math.min(getDaysInMonth(year, month), new Date().getDate())
   );
@@ -260,6 +311,8 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
     setDragOverStaffId(null);
     setPendingResetDefaultOrder(false);
     setEditingRankInput(null);
+    setFluctuationFilter('ALL');
+    setExcludeScope('period');
   }, [year, month, daysInMonth]);
 
   // Clear selection whenever visible row indices change via search/filter to avoid editing the wrong staff
@@ -326,11 +379,54 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
     return fullScopedPool.filter((s) => set.has(s.userId)).length;
   }, [fullScopedPool, excludedStaffIds]);
 
+  const periodStatusMap = useMemo(() => {
+    const map = new Map<string, StaffPeriodStatusInfo>();
+    for (const s of fullScopedPool) {
+      map.set(
+        s.userId,
+        getStaffPeriodStatusInfo(s, year, month, {
+          hasRecordedCells: Boolean(recordedUserIds?.has(s.userId)),
+        })
+      );
+    }
+    return map;
+  }, [fullScopedPool, year, month, recordedUserIds]);
+
+  const fluctuationCounts = useMemo(() => {
+    let joined = 0;
+    let resigned = 0;
+    let leave = 0;
+    let legacy = 0;
+    let special = 0;
+    for (const s of staffList) {
+      const info = periodStatusMap.get(s.userId);
+      if (!info) continue;
+      if (info.kind === 'joined' || info.kind === 'rehired') joined += 1;
+      else if (info.kind === 'resigned') resigned += 1;
+      else if (info.kind === 'maternity' || info.kind === 'unpaid_leave') leave += 1;
+      else if (info.kind === 'resigned_legacy') legacy += 1;
+      else if (info.kind === 'probation' || info.kind === 'part_time') special += 1;
+    }
+    return {
+      joined,
+      resigned,
+      leave,
+      legacy,
+      special,
+      total: joined + resigned + leave + legacy + special,
+    };
+  }, [staffList, periodStatusMap]);
+
   const matchesGridFilters = useCallback(
     (s: StaffProfile) => {
       const q = searchQuery.trim().toLowerCase();
       const dept = s.room || s.departmentSection;
       if (departmentFilter !== 'ALL' && dept !== departmentFilter) return false;
+      if (!isReorderingStaff && fluctuationFilter !== 'ALL') {
+        if (!matchesFluctuationFilter(periodStatusMap.get(s.userId), fluctuationFilter)) {
+          return false;
+        }
+      }
       if (!q) return true;
       return (
         s.fullName.toLowerCase().includes(q) ||
@@ -338,7 +434,7 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
         dept.toLowerCase().includes(q)
       );
     },
-    [departmentFilter, searchQuery]
+    [departmentFilter, searchQuery, isReorderingStaff, fluctuationFilter, periodStatusMap]
   );
 
   const filteredStaff = useMemo(
@@ -603,7 +699,9 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
     setEditingRankInput(null);
     setIsSavingStaffOrder(true);
     try {
-      await onSaveStaffOrder(orderedVisibleIds, pendingResetDefaultOrder, draftExcludedStaffIds);
+      await onSaveStaffOrder(orderedVisibleIds, pendingResetDefaultOrder, draftExcludedStaffIds, {
+        scope: excludeScope,
+      });
       setIsReorderingStaff(false);
       setDraftStaffOrderIds(null);
       setDraftExcludedStaffIds([]);
@@ -612,7 +710,9 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
       setPendingResetDefaultOrder(false);
       onShowToast(
         'Đã lưu danh sách & thứ tự chấm công',
-        'Bảng chấm công, sao chép/dán Excel và xuất tệp đã cập nhật theo danh sách mới.',
+        excludeScope === 'period'
+          ? `Thay đổi ẩn/hiện đã áp dụng riêng cho T${month}/${year} (không ảnh hưởng các tháng khác).`
+          : 'Bảng chấm công, sao chép/dán Excel và xuất tệp đã cập nhật cho mọi tháng.',
         'success'
       );
     } catch (err: any) {
@@ -2141,6 +2241,102 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
           </div>
         </div>
 
+        {/* Monthly Fluctuation Quick Filter Strip (only shown when fluctuations exist) */}
+        {!isReorderingStaff && fluctuationCounts.total > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-[#DFE7F0]/80 dark:border-slate-700/60">
+            <span className="text-[11px] font-semibold text-[#718096] dark:text-slate-400 mr-0.5">
+              Biến động T{month}/{year}:
+            </span>
+            <button
+              type="button"
+              onClick={() => setFluctuationFilter('ALL')}
+              className={`px-2 py-0.5 rounded-md border text-[11px] font-semibold cursor-pointer transition-colors ${
+                fluctuationFilter === 'ALL'
+                  ? 'bg-[#0F355B] text-white border-[#0F355B] dark:bg-sky-500 dark:text-slate-950 dark:border-sky-500'
+                  : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-[#DFE7F0] dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700'
+              }`}
+            >
+              Tất cả ({staffList.length})
+            </button>
+            {fluctuationCounts.joined > 0 && (
+              <button
+                type="button"
+                onClick={() =>
+                  setFluctuationFilter((prev) => (prev === 'JOINED' ? 'ALL' : 'JOINED'))
+                }
+                className={`px-2 py-0.5 rounded-md border text-[11px] font-semibold cursor-pointer transition-colors ${
+                  fluctuationFilter === 'JOINED'
+                    ? 'bg-emerald-600 text-white border-emerald-600'
+                    : getPeriodBadgeClasses('emerald')
+                }`}
+              >
+                Mới / Vào lại ({fluctuationCounts.joined})
+              </button>
+            )}
+            {fluctuationCounts.resigned > 0 && (
+              <button
+                type="button"
+                onClick={() =>
+                  setFluctuationFilter((prev) => (prev === 'RESIGNED' ? 'ALL' : 'RESIGNED'))
+                }
+                className={`px-2 py-0.5 rounded-md border text-[11px] font-semibold cursor-pointer transition-colors ${
+                  fluctuationFilter === 'RESIGNED'
+                    ? 'bg-rose-600 text-white border-rose-600'
+                    : getPeriodBadgeClasses('rose')
+                }`}
+              >
+                Nghỉ việc ({fluctuationCounts.resigned})
+              </button>
+            )}
+            {fluctuationCounts.leave > 0 && (
+              <button
+                type="button"
+                onClick={() =>
+                  setFluctuationFilter((prev) => (prev === 'LEAVE' ? 'ALL' : 'LEAVE'))
+                }
+                className={`px-2 py-0.5 rounded-md border text-[11px] font-semibold cursor-pointer transition-colors ${
+                  fluctuationFilter === 'LEAVE'
+                    ? 'bg-purple-600 text-white border-purple-600'
+                    : getPeriodBadgeClasses('purple')
+                }`}
+              >
+                Thai sản / KL ({fluctuationCounts.leave})
+              </button>
+            )}
+            {fluctuationCounts.special > 0 && (
+              <button
+                type="button"
+                onClick={() =>
+                  setFluctuationFilter((prev) => (prev === 'SPECIAL' ? 'ALL' : 'SPECIAL'))
+                }
+                className={`px-2 py-0.5 rounded-md border text-[11px] font-semibold cursor-pointer transition-colors ${
+                  fluctuationFilter === 'SPECIAL'
+                    ? 'bg-sky-600 text-white border-sky-600'
+                    : getPeriodBadgeClasses('sky')
+                }`}
+              >
+                Thử việc / PT ({fluctuationCounts.special})
+              </button>
+            )}
+            {fluctuationCounts.legacy > 0 && (
+              <button
+                type="button"
+                onClick={() =>
+                  setFluctuationFilter((prev) => (prev === 'LEGACY' ? 'ALL' : 'LEGACY'))
+                }
+                className={`px-2 py-0.5 rounded-md border text-[11px] font-semibold cursor-pointer transition-colors ${
+                  fluctuationFilter === 'LEGACY'
+                    ? 'bg-slate-700 text-white border-slate-700'
+                    : getPeriodBadgeClasses('slate')
+                }`}
+                title="Nhân sự đã nghỉ hoặc ẩn toàn cục nhưng vẫn còn dữ liệu chấm công trong tháng này"
+              >
+                Còn công cũ ({fluctuationCounts.legacy})
+              </button>
+            )}
+          </div>
+        )}
+
         {/* Staff Reordering & List Edit Mode Bar */}
         {isReorderingStaff && (
           <div className="space-y-2 pt-2 border-t border-sky-200 dark:border-sky-800/70 bg-sky-50/70 dark:bg-sky-950/30 -mx-3 px-3 pb-2 rounded-b-lg">
@@ -2150,8 +2346,38 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
                   <ArrowUpDown className="w-3.5 h-3.5 text-[#1976D2]" />
                   Chế độ chỉnh sửa danh sách nhân viên
                 </span>
+                <div
+                  className="inline-flex items-center rounded-md border border-sky-200 dark:border-sky-800 bg-white dark:bg-slate-900 p-0.5"
+                  role="group"
+                  aria-label="Phạm vi ẩn hoặc thêm lại nhân viên"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setExcludeScope('period')}
+                    className={`px-2 py-0.5 rounded text-[11px] font-semibold cursor-pointer transition-colors ${
+                      excludeScope === 'period'
+                        ? 'bg-[#1976D2] text-white'
+                        : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                    }`}
+                    title={`Chỉ áp dụng ẩn nhân viên trong tháng ${month}/${year}, giữ nguyên lịch sử các tháng trước`}
+                  >
+                    Chỉ T{month}/{year}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setExcludeScope('all')}
+                    className={`px-2 py-0.5 rounded text-[11px] font-semibold cursor-pointer transition-colors ${
+                      excludeScope === 'all'
+                        ? 'bg-[#1976D2] text-white'
+                        : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                    }`}
+                    title="Áp dụng ẩn nhân viên cho mọi tháng chưa có dữ liệu chấm công"
+                  >
+                    Mọi tháng
+                  </button>
+                </div>
                 <span className="text-[11px] text-[#718096] dark:text-slate-300">
-                  Kéo thả dòng, nhập STT, dùng ↑ ↓ để sắp xếp hoặc bấm xóa khỏi bảng công (hồ sơ nhân sự và công cũ vẫn giữ nguyên).
+                  Kéo thả, nhập STT, ↑ ↓ hoặc ẩn khỏi danh sách (dữ liệu chấm công cũ luôn được giữ nguyên).
                 </span>
               </div>
 
@@ -2229,19 +2455,33 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
                     const roomAbbr = formatAttendanceRoomAbbreviation(
                       emp.room || emp.departmentSection
                     );
+                    const statusInfo = periodStatusMap.get(emp.userId);
                     return (
                       <button
                         key={`restore-${emp.userId}`}
                         type="button"
                         onClick={() => handleRestoreStaffToAttendance(emp.userId)}
                         className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-emerald-200 dark:border-emerald-800 bg-white dark:bg-slate-800 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 text-xs text-slate-800 dark:text-slate-100 cursor-pointer transition-colors"
-                        title={`Thêm lại ${emp.fullName} vào danh sách chấm công`}
+                        title={
+                          statusInfo?.tooltip
+                            ? `Thêm lại ${emp.fullName} — ${statusInfo.tooltip}`
+                            : `Thêm lại ${emp.fullName} vào danh sách chấm công`
+                        }
                       >
                         <UserPlus className="w-3 h-3 text-emerald-600 dark:text-emerald-400 shrink-0" />
                         <span className="font-medium">{emp.fullName}</span>
                         {roomAbbr && (
                           <span className="text-[10px] font-semibold text-slate-500 dark:text-slate-400">
                             ({roomAbbr})
+                          </span>
+                        )}
+                        {statusInfo?.shortBadge && (
+                          <span
+                            className={`px-1 py-0 rounded border text-[9px] font-bold leading-tight whitespace-nowrap ${getPeriodBadgeClasses(
+                              statusInfo.badgeTone
+                            )}`}
+                          >
+                            {statusInfo.shortBadge}
                           </span>
                         )}
                       </button>
@@ -2656,7 +2896,23 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
                       } px-2 py-1 font-medium text-slate-900 dark:text-slate-100`}
                     >
                       <div className="flex items-center justify-between gap-1.5 min-w-0">
-                        <span className="truncate">{emp.fullName}</span>
+                        {(() => {
+                          const statusInfo = periodStatusMap.get(emp.userId);
+                          return (
+                            <div className="flex items-center gap-1 min-w-0 flex-1" title={statusInfo?.tooltip || emp.fullName}>
+                              <span className="truncate">{emp.fullName}</span>
+                              {statusInfo?.shortBadge && (
+                                <span
+                                  className={`shrink-0 px-1 py-0 rounded border text-[9px] font-bold leading-tight whitespace-nowrap ${getPeriodBadgeClasses(
+                                    statusInfo.badgeTone
+                                  )}`}
+                                >
+                                  {statusInfo.shortBadge}
+                                </span>
+                              )}
+                            </div>
+                          );
+                        })()}
                         {isReorderingStaff && (
                           <div className="inline-flex items-center gap-0.5 shrink-0">
                             <button
@@ -2691,8 +2947,12 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
                                 handleRemoveStaffFromAttendance(emp.userId);
                               }}
                               className="p-0.5 rounded border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-300 hover:bg-rose-100 dark:hover:bg-rose-900/60 cursor-pointer"
-                              title={`Xóa ${emp.fullName} khỏi danh sách chấm công (vẫn giữ hồ sơ nhân sự)`}
-                              aria-label={`Xóa ${emp.fullName} khỏi danh sách chấm công`}
+                              title={
+                                excludeScope === 'period'
+                                  ? `Ẩn ${emp.fullName} khỏi riêng bảng công T${month}/${year}`
+                                  : `Ẩn ${emp.fullName} khỏi mọi tháng chưa có dữ liệu công`
+                              }
+                              aria-label={`Ẩn ${emp.fullName} khỏi danh sách chấm công`}
                             >
                               <UserMinus className="w-3 h-3" />
                             </button>
@@ -2727,10 +2987,28 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
                       const rule = cell?.symbolCode
                         ? resolveAttendanceSymbol(cell.symbolCode, allRulesMap)
                         : null;
+                      const empStatusInfo = periodStatusMap.get(emp.userId);
+                      const isBeforeActive = Boolean(
+                        empStatusInfo?.inactiveBeforeDay && day < empStatusInfo.inactiveBeforeDay
+                      );
+                      const isAfterActive = Boolean(
+                        empStatusInfo?.inactiveAfterDay && day > empStatusInfo.inactiveAfterDay
+                      );
+                      const isOutOfEmploymentDay = isBeforeActive || isAfterActive;
+                      const outOfEmploymentTip = isBeforeActive
+                        ? empStatusInfo?.mutedBeforeTooltip
+                        : isAfterActive
+                          ? empStatusInfo?.mutedAfterTooltip
+                          : undefined;
 
                       let bgClass = 'bg-white dark:bg-[#162033]';
-                      if (hol) bgClass = 'bg-rose-50/80 dark:bg-rose-950/25';
-                      else if (wk.isWeekend) bgClass = 'bg-amber-50/85 dark:bg-amber-950/20';
+                      if (isOutOfEmploymentDay) {
+                        bgClass = 'bg-slate-100/90 dark:bg-slate-800/60';
+                      } else if (hol) {
+                        bgClass = 'bg-rose-50/80 dark:bg-rose-950/25';
+                      } else if (wk.isWeekend) {
+                        bgClass = 'bg-amber-50/85 dark:bg-amber-950/20';
+                      }
 
                       if (rule && !selected) {
                         if (rule.category === 'annual_leave') bgClass = 'bg-indigo-50/80 dark:bg-indigo-950/30';
@@ -2792,13 +3070,14 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
                             setEditingCell({ rowIdx, day });
                             setEditingText(cell?.symbolCode || '');
                           }}
-                          title={
-                            rule
+                          title={(() => {
+                            const base = rule
                               ? `${emp.fullName} · ${formatMonthDayLabel(year, month, day)}: ${rule.code} (${rule.description})`
                               : hol
                                 ? `${formatMonthDayLabel(year, month, day)} (${hol.name})`
-                                : `${emp.fullName} · ${formatMonthDayLabel(year, month, day)}`
-                          }
+                                : `${emp.fullName} · ${formatMonthDayLabel(year, month, day)}`;
+                            return outOfEmploymentTip ? `${base} — ${outOfEmploymentTip}` : base;
+                          })()}
                           className={`relative ${
                             isLastDay
                               ? 'border-r-2 border-r-[#64748B] dark:border-r-slate-500'
@@ -3107,6 +3386,7 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
           const rule = cell?.symbolCode
             ? resolveAttendanceSymbol(cell.symbolCode, allRulesMap)
             : null;
+          const statusInfo = periodStatusMap.get(emp.userId);
           return (
             <div
               key={`mob-card-${emp.userId}`}
@@ -3114,8 +3394,20 @@ export const AttendanceMonthlyGrid: React.FC<AttendanceMonthlyGridProps> = ({
             >
               <div className="flex items-start justify-between gap-2">
                 <div className="min-w-0">
-                  <div className="text-sm font-bold text-[#0F355B] dark:text-white truncate">
-                    {emp.fullName}
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className="text-sm font-bold text-[#0F355B] dark:text-white truncate">
+                      {emp.fullName}
+                    </span>
+                    {statusInfo?.shortBadge && (
+                      <span
+                        title={statusInfo.tooltip}
+                        className={`shrink-0 px-1.5 py-0 rounded border text-[10px] font-bold leading-tight whitespace-nowrap ${getPeriodBadgeClasses(
+                          statusInfo.badgeTone
+                        )}`}
+                      >
+                        {statusInfo.shortBadge}
+                      </span>
+                    )}
                   </div>
                   <div className="text-xs text-[#718096] dark:text-slate-400">
                     {emp.room || emp.departmentSection} · Công tháng:{' '}

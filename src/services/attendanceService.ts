@@ -245,7 +245,8 @@ export const attendanceService = {
 
   async saveStaffOrder(
     staffOrder: string[],
-    excludedStaffIds?: string[]
+    excludedStaffIds?: string[],
+    periodOptions?: { periodKey: string; periodExcludedStaffIds: string[] }
   ): Promise<AttendanceSettingsConfig> {
     const res = await fetch('/api/attendance/staff-order', {
       method: 'PUT',
@@ -254,6 +255,12 @@ export const attendanceService = {
       body: JSON.stringify({
         staffOrder,
         ...(excludedStaffIds !== undefined ? { excludedStaffIds } : {}),
+        ...(periodOptions
+          ? {
+              periodKey: periodOptions.periodKey,
+              periodExcludedStaffIds: periodOptions.periodExcludedStaffIds,
+            }
+          : {}),
       }),
     });
     return parseJsonOrThrow<AttendanceSettingsConfig>(res);

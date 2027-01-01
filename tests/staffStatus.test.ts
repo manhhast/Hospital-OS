@@ -5,6 +5,7 @@ import {
   buildStatusTransitionHistory,
   filterActiveLoginUsers,
   filterStaffForAttendancePeriod,
+  getStaffPeriodStatusInfo,
   getStaffTerminationYearMonth,
   getStatusTransitionMeta,
   isResignedOrEndedStaff,
@@ -242,6 +243,134 @@ describe('Login Account Active / Resigned Filtering (staffStatus.ts)', () => {
     assert.deepEqual(
       filterStaffForAttendancePeriod(pool, 2027, 1).map((s) => s.userId),
       ['NV-REHIRE', 'NV-ACT']
+    );
+  });
+
+  it('handles joinDate, rehire gap months, dated unpaid/maternity leave, and recorded-cell preservation', () => {
+    const makeProfile = (
+      userId: string,
+      currentStatus: StaffProfile['currentStatus'],
+      joinDate?: string,
+      statusHistory: StaffProfile['statusHistory'] = []
+    ): StaffProfile => ({
+      userId,
+      fullName: `Nhân sự ${userId}`,
+      title: 'Nhân viên',
+      role: 'Staff',
+      departmentSection: 'Xét nghiệm',
+      room: 'Phòng Xét nghiệm',
+      specialty: '',
+      experienceYears: 1,
+      degrees: [],
+      certificates: [],
+      totalShiftsThisMonth: 0,
+      leaveBalanceDays: 12,
+      currentStatus,
+      joinDate,
+      statusHistory,
+    });
+
+    // 1. Future hire & mid-month joinDate
+    const newHire = makeProfile('NV-NEW', 'Đang thử việc', '2026-12-15');
+    assert.equal(getStaffPeriodStatusInfo(newHire, 2026, 11).visible, false);
+    assert.equal(
+      getStaffPeriodStatusInfo(newHire, 2026, 11, { hasRecordedCells: true }).visible,
+      true
+    );
+    const joinDec = getStaffPeriodStatusInfo(newHire, 2026, 12);
+    assert.equal(joinDec.visible, true);
+    assert.equal(joinDec.kind, 'joined');
+    assert.equal(joinDec.shortBadge, 'Mới 15/12');
+    assert.equal(joinDec.inactiveBeforeDay, 15);
+    const joinJan = getStaffPeriodStatusInfo(newHire, 2027, 1);
+    assert.equal(joinJan.visible, true);
+    assert.equal(joinJan.kind, 'probation');
+    assert.equal(joinJan.shortBadge, 'Thử việc');
+
+    // 2. Rehire gap months
+    const rehired = makeProfile('NV-REHIRE', 'Đang làm việc', '2024-01-01', [
+      {
+        id: 'SH-1',
+        startDate: '15/05/2025',
+        endDate: 'Đã kết thúc',
+        status: 'Đã nghỉ việc',
+        departmentSection: 'Xét nghiệm',
+      },
+      {
+        id: 'SH-2',
+        startDate: '10/03/2026',
+        endDate: 'Hiện tại',
+        status: 'Đang làm việc',
+        departmentSection: 'Xét nghiệm',
+      },
+    ]);
+    const may25 = getStaffPeriodStatusInfo(rehired, 2025, 5);
+    assert.equal(may25.visible, true);
+    assert.equal(may25.kind, 'resigned');
+    assert.equal(may25.inactiveAfterDay, 15);
+    assert.equal(getStaffPeriodStatusInfo(rehired, 2025, 6).visible, false);
+    assert.equal(getStaffPeriodStatusInfo(rehired, 2026, 2).visible, false);
+    const mar26 = getStaffPeriodStatusInfo(rehired, 2026, 3);
+    assert.equal(mar26.visible, true);
+    assert.equal(mar26.kind, 'rehired');
+    assert.equal(mar26.shortBadge, 'Vào lại 10/03');
+    assert.equal(mar26.inactiveBeforeDay, 10);
+    assert.equal(getStaffPeriodStatusInfo(rehired, 2026, 4).kind, 'active');
+
+    // 3. Dated temporary unpaid leave (visible with KL badge during window, active before/after)
+    const unpaidDated = makeProfile('NV-KL', 'Nghỉ không lương', '2023-01-01', [
+      {
+        id: 'SH-KL',
+        startDate: '10/12/2026',
+        endDate: '31/01/2027',
+        status: 'Nghỉ không lương',
+        departmentSection: 'Xét nghiệm',
+      },
+    ]);
+    assert.equal(getStaffPeriodStatusInfo(unpaidDated, 2026, 11).kind, 'active');
+    const klDec = getStaffPeriodStatusInfo(unpaidDated, 2026, 12);
+    assert.equal(klDec.visible, true);
+    assert.equal(klDec.kind, 'unpaid_leave');
+    assert.equal(klDec.shortBadge, 'KL từ 10/12');
+    assert.equal(klDec.inactiveAfterDay, 9);
+    const klJan = getStaffPeriodStatusInfo(unpaidDated, 2027, 1);
+    assert.equal(klJan.visible, true);
+    assert.equal(klJan.shortBadge, 'KL đến 31/01');
+    assert.equal(getStaffPeriodStatusInfo(unpaidDated, 2027, 2).kind, 'active');
+
+    // 4. Dated maternity leave
+    const maternity = makeProfile('NV-TS', 'Nghỉ thai sản', '2023-01-01', [
+      {
+        id: 'SH-TS',
+        startDate: '15/12/2026',
+        endDate: '14/06/2027',
+        status: 'Nghỉ thai sản',
+        departmentSection: 'Xét nghiệm',
+      },
+    ]);
+    assert.equal(getStaffPeriodStatusInfo(maternity, 2026, 11).kind, 'active');
+    assert.equal(getStaffPeriodStatusInfo(maternity, 2026, 12).shortBadge, 'TS từ 15/12');
+    assert.equal(getStaffPeriodStatusInfo(maternity, 2027, 3).shortBadge, 'TS');
+    assert.equal(getStaffPeriodStatusInfo(maternity, 2027, 6).shortBadge, 'TS đến 14/06');
+    assert.equal(getStaffPeriodStatusInfo(maternity, 2027, 7).kind, 'active');
+
+    // 5. Resigned without date still stays visible in historical month if recorded cells exist
+    const resignedNoDate = makeProfile('NV-OLD', 'Đã nghỉ việc');
+    assert.equal(isStaffVisibleInAttendancePeriod(resignedNoDate, 2026, 10), false);
+    const legacy = getStaffPeriodStatusInfo(resignedNoDate, 2026, 10, {
+      recordedUserIds: new Set(['NV-OLD']),
+    });
+    assert.equal(legacy.visible, true);
+    assert.equal(legacy.kind, 'resigned_legacy');
+    assert.equal(legacy.shortBadge, 'Có công');
+
+    // 6. filterStaffForAttendancePeriod preserves staff with recordedUserIds
+    const filtered = filterStaffForAttendancePeriod([newHire, resignedNoDate], 2026, 10, {
+      recordedUserIds: new Set(['NV-OLD']),
+    });
+    assert.deepEqual(
+      filtered.map((s) => s.userId),
+      ['NV-OLD']
     );
   });
 });

@@ -26,10 +26,13 @@ import {
 } from "../src/utils/attendanceEngine";
 import { detectExactOrOverlappingLeave } from "../src/utils/leaveDeduplication";
 import {
+  isValidAttendancePeriodKey,
   mergeExcludedSubsetIntoGlobalExcluded,
+  mergePeriodExcludedSubsetIntoGlobalMap,
   mergeReorderedSubsetIntoGlobalOrder,
   sanitizeAttendanceExcludedStaffIds,
   sanitizeAttendanceStaffOrder,
+  sanitizeExcludedStaffIdsByPeriod,
 } from "../src/utils/attendanceStaffOrder";
 import {
   DEFAULT_TIER_PERMISSIONS,
@@ -119,6 +122,9 @@ function loadFileStore(): AttendanceFileStoreData {
               userPermissionOverrides: parsed.settings.userPermissionOverrides || {},
               staffDisplayOrder: sanitizeAttendanceStaffOrder(parsed.settings.staffDisplayOrder),
               excludedStaffIds: sanitizeAttendanceExcludedStaffIds(parsed.settings.excludedStaffIds),
+              excludedStaffIdsByPeriod: sanitizeExcludedStaffIdsByPeriod(
+                parsed.settings.excludedStaffIdsByPeriod
+              ),
             }
           : { ...DEFAULT_ATTENDANCE_SETTINGS, updatedAtMs: Date.now() },
       };
@@ -566,6 +572,9 @@ async function loadAttendanceSettingsInternal(pool: Pool | null): Promise<Attend
     userPermissionOverrides: row.payload.userPermissionOverrides || {},
     staffDisplayOrder: sanitizeAttendanceStaffOrder(row.payload.staffDisplayOrder),
     excludedStaffIds: sanitizeAttendanceExcludedStaffIds(row.payload.excludedStaffIds),
+    excludedStaffIdsByPeriod: sanitizeExcludedStaffIdsByPeriod(
+      row.payload.excludedStaffIdsByPeriod
+    ),
     version: Number(row.version) || row.payload.version || 1,
     updatedAtMs: Number(row.updated_at_ms) || row.payload.updatedAtMs || Date.now(),
   };
@@ -3303,6 +3312,12 @@ export function registerAttendanceRoutes(app: Express): void {
         excludedStaffIds: Array.isArray(incoming.excludedStaffIds)
           ? sanitizeAttendanceExcludedStaffIds(incoming.excludedStaffIds)
           : sanitizeAttendanceExcludedStaffIds(currentSettings.excludedStaffIds),
+        excludedStaffIdsByPeriod:
+          incoming.excludedStaffIdsByPeriod &&
+          typeof incoming.excludedStaffIdsByPeriod === "object" &&
+          !Array.isArray(incoming.excludedStaffIdsByPeriod)
+            ? sanitizeExcludedStaffIdsByPeriod(incoming.excludedStaffIdsByPeriod)
+            : sanitizeExcludedStaffIdsByPeriod(currentSettings.excludedStaffIdsByPeriod),
         version: currentSettings.version + 1,
         updatedById: actor.actorId,
         updatedByName: actor.actorName,
@@ -3378,6 +3393,8 @@ export function registerAttendanceRoutes(app: Express): void {
 
       const rawStaffOrder = (req.body || {}).staffOrder;
       const rawExcludedStaffIds = (req.body || {}).excludedStaffIds;
+      const rawPeriodKey = (req.body || {}).periodKey;
+      const rawPeriodExcludedStaffIds = (req.body || {}).periodExcludedStaffIds;
       if (!Array.isArray(rawStaffOrder)) {
         return res.status(400).json({
           success: false,
@@ -3390,14 +3407,34 @@ export function registerAttendanceRoutes(app: Express): void {
           error: "Danh sách nhân viên ẩn khỏi bảng chấm công không hợp lệ.",
         });
       }
+      if (rawPeriodExcludedStaffIds !== undefined) {
+        if (!isValidAttendancePeriodKey(rawPeriodKey)) {
+          return res.status(400).json({
+            success: false,
+            error: "Kỳ công áp dụng ẩn nhân viên không hợp lệ (định dạng YYYY-MM).",
+          });
+        }
+        if (!Array.isArray(rawPeriodExcludedStaffIds)) {
+          return res.status(400).json({
+            success: false,
+            error: "Danh sách nhân viên ẩn theo tháng không hợp lệ.",
+          });
+        }
+      }
+
+      const isScopedOnly =
+        !actor.access.isSystemAdmin &&
+        !actor.access.isDepartmentWide &&
+        actor.staffProfiles.length > 0;
+      const scopedStaffIds = isScopedOnly
+        ? actor.staffProfiles
+            .filter((s) => isStaffInAccessScope(actor.access, s, actor.rooms))
+            .map((s) => s.userId)
+        : [];
 
       const incomingOrder = sanitizeAttendanceStaffOrder(rawStaffOrder);
       let finalOrder = incomingOrder;
-      if (
-        !actor.access.isSystemAdmin &&
-        !actor.access.isDepartmentWide &&
-        actor.staffProfiles.length > 0
-      ) {
+      if (isScopedOnly) {
         const scopedIds = incomingOrder.filter((uid) => {
           const staff = actor.staffProfiles.find((s) => s.userId === uid);
           return !staff || isStaffInAccessScope(actor.access, staff, actor.rooms);
@@ -3412,22 +3449,21 @@ export function registerAttendanceRoutes(app: Express): void {
       let finalExcluded = sanitizeAttendanceExcludedStaffIds(currentSettings.excludedStaffIds);
       if (rawExcludedStaffIds !== undefined) {
         const incomingExcluded = sanitizeAttendanceExcludedStaffIds(rawExcludedStaffIds);
-        if (
-          !actor.access.isSystemAdmin &&
-          !actor.access.isDepartmentWide &&
-          actor.staffProfiles.length > 0
-        ) {
-          const scopedStaffIds = actor.staffProfiles
-            .filter((s) => isStaffInAccessScope(actor.access, s, actor.rooms))
-            .map((s) => s.userId);
-          finalExcluded = mergeExcludedSubsetIntoGlobalExcluded(
-            finalExcluded,
-            scopedStaffIds,
-            incomingExcluded
-          );
-        } else {
-          finalExcluded = incomingExcluded;
-        }
+        finalExcluded = isScopedOnly
+          ? mergeExcludedSubsetIntoGlobalExcluded(finalExcluded, scopedStaffIds, incomingExcluded)
+          : incomingExcluded;
+      }
+
+      let finalExcludedByPeriod = sanitizeExcludedStaffIdsByPeriod(
+        currentSettings.excludedStaffIdsByPeriod
+      );
+      if (rawPeriodExcludedStaffIds !== undefined && isValidAttendancePeriodKey(rawPeriodKey)) {
+        finalExcludedByPeriod = mergePeriodExcludedSubsetIntoGlobalMap(
+          finalExcludedByPeriod,
+          rawPeriodKey,
+          isScopedOnly ? scopedStaffIds : [],
+          sanitizeAttendanceExcludedStaffIds(rawPeriodExcludedStaffIds)
+        );
       }
 
       const nowMs = Date.now();
@@ -3436,13 +3472,18 @@ export function registerAttendanceRoutes(app: Express): void {
         ...currentSettings,
         staffDisplayOrder: finalOrder,
         excludedStaffIds: finalExcluded,
+        excludedStaffIdsByPeriod: finalExcludedByPeriod,
         version: currentSettings.version + 1,
         updatedById: actor.actorId,
         updatedByName: actor.actorName,
         updatedAtMs: nowMs,
       };
 
-      const auditDetail = `Cập nhật danh sách & thứ tự nhân viên trên bảng chấm công (${finalOrder.length} hiển thị, ${finalExcluded.length} đã ẩn)`;
+      const periodNote =
+        rawPeriodExcludedStaffIds !== undefined && isValidAttendancePeriodKey(rawPeriodKey)
+          ? `, kỳ ${rawPeriodKey.trim()}: ${(finalExcludedByPeriod[rawPeriodKey.trim()] || []).length} ẩn riêng`
+          : "";
+      const auditDetail = `Cập nhật danh sách & thứ tự nhân viên trên bảng chấm công (${finalOrder.length} hiển thị, ${finalExcluded.length} ẩn toàn cục${periodNote})`;
 
       if (!pool) {
         await runSerializedFileTx((store) => {

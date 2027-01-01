@@ -4,13 +4,17 @@ import type { StaffProfile } from '../src/types/hospital';
 import {
   applyAttendanceStaffOrder,
   filterAttendanceVisibleStaff,
+  formatAttendancePeriodKey,
+  getEffectiveExcludedStaffIdsForPeriod,
   mergeExcludedSubsetIntoGlobalExcluded,
+  mergePeriodExcludedSubsetIntoGlobalMap,
   mergeReorderedSubsetIntoGlobalOrder,
   moveStaffOrderItem,
   moveStaffOrderToPosition,
   reorderStaffOrderIds,
   sanitizeAttendanceExcludedStaffIds,
   sanitizeAttendanceStaffOrder,
+  sanitizeExcludedStaffIdsByPeriod,
   sortStaffIdsByPreset,
 } from '../src/utils/attendanceStaffOrder';
 
@@ -164,5 +168,73 @@ describe('Attendance Staff Order Helpers (attendanceStaffOrder.ts)', () => {
     // Manager restores everyone in scope
     const restoredAll = mergeExcludedSubsetIntoGlobalExcluded(globalExcluded, scopedIds, []);
     assert.deepEqual(restoredAll, ['NV-9']);
+  });
+
+  it('sanitizes per-period exclusion maps, merges RBAC scopes, and protects staff with recorded cells', () => {
+    assert.equal(formatAttendancePeriodKey(2026, 1), '2026-01');
+    assert.equal(formatAttendancePeriodKey(2026, 12), '2026-12');
+
+    assert.deepEqual(
+      sanitizeExcludedStaffIdsByPeriod({
+        '2026-12': [' NV-1 ', 'NV-1', 'NV-2'],
+        '2026-13': ['NV-BAD'],
+        invalid: ['NV-BAD'],
+        '2027-01': [],
+      }),
+      { '2026-12': ['NV-1', 'NV-2'] }
+    );
+
+    const effective = getEffectiveExcludedStaffIdsForPeriod(
+      {
+        excludedStaffIds: ['NV-GLOBAL'],
+        excludedStaffIdsByPeriod: {
+          '2026-12': ['NV-DEC-HIDE'],
+          '2027-01': ['NV-JAN-HIDE'],
+        },
+      },
+      2026,
+      12
+    );
+    assert.deepEqual(effective, ['NV-GLOBAL', 'NV-DEC-HIDE']);
+
+    const staffList = [
+      makeStaff('NV-1', 'Nguyễn A', 'XN'),
+      makeStaff('NV-GLOBAL', 'Trần B', 'NS'),
+      makeStaff('NV-PERIOD', 'Lê C', 'XQ'),
+    ];
+    // Global exclusion does NOT hide someone with recorded cells in that historical month;
+    // explicit per-period exclusion DOES hide them for that specific month.
+    const visible = filterAttendanceVisibleStaff(staffList, ['NV-GLOBAL'], {
+      recordedUserIds: new Set(['NV-GLOBAL', 'NV-PERIOD']),
+      periodExcludedIds: ['NV-PERIOD'],
+    });
+    assert.deepEqual(
+      visible.map((s) => s.userId),
+      ['NV-1', 'NV-GLOBAL']
+    );
+
+    // RBAC-safe period map merge leaves other months and out-of-scope staff untouched
+    const updatedMap = mergePeriodExcludedSubsetIntoGlobalMap(
+      {
+        '2026-11': ['NV-KEEP'],
+        '2026-12': ['NV-OLD', 'NV-OTHER-ROOM'],
+      },
+      '2026-12',
+      ['NV-OLD', 'NV-NEW-HIDE'],
+      ['NV-NEW-HIDE']
+    );
+    assert.deepEqual(updatedMap, {
+      '2026-11': ['NV-KEEP'],
+      '2026-12': ['NV-OTHER-ROOM', 'NV-NEW-HIDE'],
+    });
+
+    // Clearing last ID deletes the empty period key
+    const clearedMap = mergePeriodExcludedSubsetIntoGlobalMap(
+      { '2026-12': ['NV-1'] },
+      '2026-12',
+      ['NV-1'],
+      []
+    );
+    assert.deepEqual(clearedMap, {});
   });
 });

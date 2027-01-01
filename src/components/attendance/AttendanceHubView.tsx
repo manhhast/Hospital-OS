@@ -23,6 +23,7 @@ import { isStaffInAccessScope, resolveEffectiveUserAccess } from '../../utils/rb
 import {
   applyAttendanceStaffOrder,
   filterAttendanceVisibleStaff,
+  formatAttendancePeriodKey,
   mergeExcludedSubsetIntoGlobalExcluded,
   mergeReorderedSubsetIntoGlobalOrder,
 } from '../../utils/attendanceStaffOrder';
@@ -122,9 +123,24 @@ export const AttendanceHubView: React.FC<AttendanceHubViewProps> = ({
     [allStaffProfiles]
   );
 
+  const periodKey = useMemo(() => formatAttendancePeriodKey(year, month), [year, month]);
+
+  const recordedUserIdsInMonth = useMemo(() => {
+    const set = new Set<string>();
+    for (const c of monthCells) {
+      if (c.year === year && c.month === month && c.symbolCode) {
+        set.add(c.userId);
+      }
+    }
+    return set;
+  }, [monthCells, year, month]);
+
   const periodAttendanceStaffDirectory = useMemo(
-    () => filterStaffForAttendancePeriod(allStaffProfiles, year, month),
-    [allStaffProfiles, year, month]
+    () =>
+      filterStaffForAttendancePeriod(allStaffProfiles, year, month, {
+        recordedUserIds: recordedUserIdsInMonth,
+      }),
+    [allStaffProfiles, year, month, recordedUserIdsInMonth]
   );
 
   // Merge per-user Attendance permission overrides configured in AttendanceSettingsTab
@@ -181,9 +197,28 @@ export const AttendanceHubView: React.FC<AttendanceHubViewProps> = ({
     [baseScopedStaffList, settings.staffDisplayOrder]
   );
 
+  const periodExcludedIds = useMemo(
+    () => settings.excludedStaffIdsByPeriod?.[periodKey] || [],
+    [settings.excludedStaffIdsByPeriod, periodKey]
+  );
+
+  const effectiveExcludedIdsForMonth = useMemo(() => {
+    const merged = new Set<string>(periodExcludedIds);
+    for (const id of settings.excludedStaffIds || []) {
+      if (!recordedUserIdsInMonth.has(id)) {
+        merged.add(id);
+      }
+    }
+    return Array.from(merged);
+  }, [periodExcludedIds, settings.excludedStaffIds, recordedUserIdsInMonth]);
+
   const scopedStaffList = useMemo(
-    () => filterAttendanceVisibleStaff(orderedScopedStaffList, settings.excludedStaffIds),
-    [orderedScopedStaffList, settings.excludedStaffIds]
+    () =>
+      filterAttendanceVisibleStaff(orderedScopedStaffList, settings.excludedStaffIds, {
+        recordedUserIds: recordedUserIdsInMonth,
+        periodExcludedIds,
+      }),
+    [orderedScopedStaffList, settings.excludedStaffIds, recordedUserIdsInMonth, periodExcludedIds]
   );
 
   const defaultScopedStaffOrderIds = useMemo(
@@ -393,7 +428,8 @@ export const AttendanceHubView: React.FC<AttendanceHubViewProps> = ({
   const handleSaveStaffOrder = async (
     reorderedVisibleIds: string[],
     resetToDefault = false,
-    nextExcludedIds?: string[]
+    nextExcludedIds?: string[],
+    options?: { scope?: 'period' | 'all' }
   ) => {
     const nextGlobalOrder = resetToDefault
       ? []
@@ -403,15 +439,53 @@ export const AttendanceHubView: React.FC<AttendanceHubViewProps> = ({
           ),
           reorderedVisibleIds
         );
-    const nextGlobalExcluded =
-      nextExcludedIds !== undefined
-        ? mergeExcludedSubsetIntoGlobalExcluded(
-            settings.excludedStaffIds || [],
-            baseScopedStaffList.map((s) => s.userId),
-            nextExcludedIds
-          )
-        : settings.excludedStaffIds;
-    const saved = await attendanceService.saveStaffOrder(nextGlobalOrder, nextGlobalExcluded);
+
+    const scopedIds = baseScopedStaffList.map((s) => s.userId);
+    const scope = options?.scope || 'all';
+    let nextGlobalExcluded = settings.excludedStaffIds || [];
+    let periodOptions: { periodKey: string; periodExcludedStaffIds: string[] } | undefined;
+
+    if (nextExcludedIds !== undefined) {
+      const nextExcludedSet = new Set(nextExcludedIds);
+      const scopedSet = new Set(scopedIds);
+      if (scope === 'period') {
+        const nextPeriodExcluded = mergeExcludedSubsetIntoGlobalExcluded(
+          periodExcludedIds,
+          scopedIds,
+          nextExcludedIds
+        );
+        // If user explicitly restored someone who was globally excluded, remove them from global list so they appear right away
+        nextGlobalExcluded = nextGlobalExcluded.filter(
+          (id) => !(scopedSet.has(id) && !nextExcludedSet.has(id))
+        );
+        periodOptions = {
+          periodKey,
+          periodExcludedStaffIds: nextPeriodExcluded,
+        };
+      } else {
+        nextGlobalExcluded = mergeExcludedSubsetIntoGlobalExcluded(
+          nextGlobalExcluded,
+          scopedIds,
+          nextExcludedIds
+        );
+        // Also clear newly restored staff from the active month's period override so they reappear immediately
+        const cleanedCurrentPeriod = periodExcludedIds.filter(
+          (id) => !(scopedSet.has(id) && !nextExcludedSet.has(id))
+        );
+        if (cleanedCurrentPeriod.length !== periodExcludedIds.length) {
+          periodOptions = {
+            periodKey,
+            periodExcludedStaffIds: cleanedCurrentPeriod,
+          };
+        }
+      }
+    }
+
+    const saved = await attendanceService.saveStaffOrder(
+      nextGlobalOrder,
+      nextGlobalExcluded,
+      periodOptions
+    );
     setSettings(saved);
   };
 
@@ -472,7 +546,8 @@ export const AttendanceHubView: React.FC<AttendanceHubViewProps> = ({
               onChangePeriod={handleChangePeriod}
               staffList={scopedStaffList}
               allScopedStaffList={orderedScopedStaffList}
-              excludedStaffIds={settings.excludedStaffIds || []}
+              excludedStaffIds={effectiveExcludedIdsForMonth}
+              recordedUserIds={recordedUserIdsInMonth}
               defaultStaffOrderIds={defaultScopedStaffOrderIds}
               cells={monthCells}
               symbols={symbols}
