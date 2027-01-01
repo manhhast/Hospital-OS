@@ -13,7 +13,11 @@ import {
 } from './mockData';
 import * as sampleDemoData from './sampleDemoData';
 import { isResignedOrEndedStaff, isUserAccountBlockedOrResigned } from '../utils/staffStatus';
-import { enrichDualForeignKeysForSave, normalizeLinkText } from '../utils/entityLinking';
+import {
+  enrichDualForeignKeysForSave,
+  normalizeExactVietnameseName,
+  normalizeLinkText,
+} from '../utils/entityLinking';
 import {
   DEFAULT_SHARED_REPORT_SPREADSHEET_ID,
   DEFAULT_SHARED_REPORT_SPREADSHEET_URL,
@@ -2511,7 +2515,14 @@ class HospitalStorageService {
         const staffList: StaffProfile[] = JSON.parse(staffRaw);
         for (const s of staffList) {
           const isInactive = isResignedOrEndedStaff(s);
-          const existingIdx = users.findIndex(u => u.id === s.userId || u.name === s.fullName);
+          const staffExactName = normalizeExactVietnameseName(s.fullName);
+          const byIdIdx = users.findIndex(u => u.id === s.userId);
+          const existingIdx =
+            byIdIdx >= 0
+              ? byIdIdx
+              : staffExactName
+                ? users.findIndex(u => normalizeExactVietnameseName(u.name) === staffExactName)
+                : -1;
           if (existingIdx < 0) {
             users.push({
               id: s.userId,

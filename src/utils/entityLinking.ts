@@ -436,3 +436,138 @@ export function enrichDualForeignKeysForSave(params: {
     }),
   };
 }
+
+/**
+ * Chuẩn hóa tên tiếng Việt giữ nguyên dấu (NFC + chữ thường + gọn khoảng trắng)
+ * để tránh tạo bản sao do lệch Unicode NFC/NFD, hoa/thường hoặc dư khoảng trắng,
+ * đồng thời không gộp nhầm hai tên khác nhau chỉ vì khác dấu (vd: An vs Ân, Hoa vs Hòa).
+ */
+export function normalizeExactVietnameseName(raw?: string | null): string {
+  return (raw || '')
+    .normalize('NFC')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+const isSyntheticHospitalEmail = (email?: string | null): boolean => {
+  const clean = (email || '').trim().toLowerCase();
+  if (!clean) return true;
+  if (clean === 'admin@hospital.vn') return true;
+  return /^(nv|usr)[-_][a-z0-9]+@hospital\.vn$/.test(clean);
+};
+
+const normalizePhoneDigits = (phone?: string | null): string => {
+  const digits = (phone || '').replace(/\D+/g, '');
+  return digits.length >= 8 ? digits : '';
+};
+
+const isResignedStatusLabel = (status?: string | null): boolean => {
+  const norm = normalizeLinkText(status);
+  return norm.includes('nghi viec') || norm.includes('da nghi') || norm.includes('ket thuc');
+};
+
+/**
+ * Loại bỏ các bản ghi nhân sự trùng lặp trong thanh chọn nhanh / phân công lịch công tác,
+ * ưu tiên giữ bản ghi chuẩn gắn với hồ sơ nhân sự (StaffProfile) và đầy đủ thông tin nhất.
+ */
+export function deduplicateAssignableUsers(
+  users: User[],
+  staffProfiles: StaffProfile[] = []
+): User[] {
+  if (!Array.isArray(users) || users.length <= 1) {
+    return Array.isArray(users) ? users : [];
+  }
+
+  const staffById = new Map<string, StaffProfile>();
+  for (const s of staffProfiles) {
+    if (s?.userId && !staffById.has(s.userId)) {
+      staffById.set(s.userId, s);
+    }
+  }
+
+  const scoreCandidate = (u: User): number => {
+    const profile = staffById.get(u.id);
+    let score = 0;
+    if (u.status !== 'Inactive') score += 100;
+    if (profile) {
+      score += 50;
+      if (isResignedStatusLabel(profile.currentStatus)) score -= 80;
+    }
+    if (u.id !== 'USR-ADMIN' && u.role !== 'Admin') score += 20;
+    if ((u.room || '').trim()) score += 10;
+    if (normalizePhoneDigits(u.phone)) score += 8;
+    if (!isSyntheticHospitalEmail(u.email)) score += 6;
+    const deptNorm = normalizeLinkText(u.department);
+    if (deptNorm && deptNorm !== 'khoa can lam sang') score += 4;
+    if ((u.title || '').trim() && normalizeExactVietnameseName(u.title) !== 'nhân viên') score += 2;
+    if (u.name && u.name === u.name.trim() && !/\s{2,}/.test(u.name)) score += 1;
+    return score;
+  };
+
+  const indexed = users.map((user, index) => ({
+    user,
+    index,
+    score: scoreCandidate(user),
+    exactName: normalizeExactVietnameseName(user.name),
+    titleKey: normalizeExactVietnameseName(user.title || user.role),
+    deptKey: normalizeLinkText(user.department),
+    roomKey: normalizeLinkText(user.room),
+    phoneKey: normalizePhoneDigits(user.phone),
+    realEmailKey: isSyntheticHospitalEmail(user.email)
+      ? ''
+      : (user.email || '').trim().toLowerCase(),
+    hasStaffProfile: staffById.has(user.id),
+  }));
+
+  // Ưu tiên xét bản ghi có điểm chất lượng cao trước để giữ lại bản ghi chuẩn nhất
+  const byPriority = [...indexed].sort((a, b) => b.score - a.score || a.index - b.index);
+  const kept: typeof indexed = [];
+
+  for (const cand of byPriority) {
+    const isDuplicate = kept.some((existing) => {
+      if (cand.user.id && cand.user.id === existing.user.id) return true;
+      if (
+        (cand.user.linkedStaffUserId && cand.user.linkedStaffUserId === existing.user.id) ||
+        (existing.user.linkedStaffUserId && existing.user.linkedStaffUserId === cand.user.id)
+      ) {
+        return true;
+      }
+
+      if (!cand.exactName || cand.exactName !== existing.exactName) return false;
+
+      if (cand.realEmailKey && existing.realEmailKey && cand.realEmailKey !== existing.realEmailKey) {
+        return false;
+      }
+      if (cand.phoneKey && existing.phoneKey && cand.phoneKey !== existing.phoneKey) {
+        return false;
+      }
+
+      if (cand.titleKey && existing.titleKey && cand.titleKey === existing.titleKey) return true;
+      if (cand.phoneKey && existing.phoneKey && cand.phoneKey === existing.phoneKey) return true;
+      if (cand.realEmailKey && existing.realEmailKey && cand.realEmailKey === existing.realEmailKey) {
+        return true;
+      }
+      if (cand.roomKey && existing.roomKey && cand.roomKey === existing.roomKey) return true;
+      if (
+        cand.deptKey &&
+        existing.deptKey &&
+        cand.deptKey !== 'khoa can lam sang' &&
+        cand.deptKey === existing.deptKey
+      ) {
+        return true;
+      }
+      // Một bản ghi gắn hồ sơ nhân sự chuẩn, bản còn lại là tài khoản trùng mồ côi
+      if (cand.hasStaffProfile !== existing.hasStaffProfile) return true;
+
+      return false;
+    });
+
+    if (!isDuplicate) {
+      kept.push(cand);
+    }
+  }
+
+  return kept.sort((a, b) => a.index - b.index).map((item) => item.user);
+}
+

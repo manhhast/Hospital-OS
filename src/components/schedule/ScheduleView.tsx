@@ -12,7 +12,10 @@ import type { AttendanceLeaveRequest } from '../../types/attendance';
 import { storageService } from '../../services/storageService';
 import { attendanceService } from '../../services/attendanceService';
 import { getTodayISODateVN } from '../../utils/dateUtils';
-import { checkEmployeeLeaveConflictOnDate } from '../../utils/entityLinking';
+import {
+  checkEmployeeLeaveConflictOnDate,
+  deduplicateAssignableUsers,
+} from '../../utils/entityLinking';
 import { SearchableCombobox, ComboboxOption } from '../common/SearchableCombobox';
 
 const addDaysIso = (iso: string, days: number): string => {
@@ -58,7 +61,8 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
   const activeDropCellRef = React.useRef<string | null>(null);
   const isTrashOverRef = React.useRef<boolean>(false);
   const isAnyDragging = Boolean(draggedUser || draggedShift);
-  const [dragToast, setDragToast] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
+  const [dragToast, setDragToast] = useState<{ message: string; type: 'success' | 'error' | 'warning' } | null>(null);
+  const dragToastTimerRef = React.useRef<number | null>(null);
   const [isStaffPopupOpen, setIsStaffPopupOpen] = useState<boolean>(false);
   const [popupFilterRoom, setPopupFilterRoom] = useState<string>('Tất cả');
 
@@ -128,6 +132,25 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
     [workTaskRows]
   );
 
+  const setInlineDragToast = (msg: string, type: 'success' | 'error' | 'warning') => {
+    if (dragToastTimerRef.current) {
+      window.clearTimeout(dragToastTimerRef.current);
+    }
+    setDragToast({ message: msg, type });
+    dragToastTimerRef.current = window.setTimeout(() => {
+      setDragToast(prev => (prev?.message === msg ? null : prev));
+      dragToastTimerRef.current = null;
+    }, 3500);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (dragToastTimerRef.current) {
+        window.clearTimeout(dragToastTimerRef.current);
+      }
+    };
+  }, []);
+
   const showToast = (msg: string, type: 'success' | 'error' | 'info' | 'warning' = 'success') => {
     if (onShowToast) {
       const titleMap = {
@@ -139,10 +162,24 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
       onShowToast(titleMap[type], msg, type);
       return;
     }
-    setDragToast({ message: msg, type: type === 'error' ? 'error' : 'success' });
-    setTimeout(() => {
-      setDragToast(prev => prev?.message === msg ? null : prev);
-    }, 3500);
+    setInlineDragToast(msg, type === 'error' ? 'error' : type === 'warning' ? 'warning' : 'success');
+  };
+
+  // Khi thanh kéo thả nhân sự đang mở, ẩn thông báo popup ở góc dưới để không che khuất thẻ tên nhân viên
+  const showDragFeedback = (msg: string, type: 'success' | 'error' | 'warning' = 'success') => {
+    if (isStaffPopupOpen) {
+      if (type === 'success') {
+        if (dragToastTimerRef.current) {
+          window.clearTimeout(dragToastTimerRef.current);
+          dragToastTimerRef.current = null;
+        }
+        setDragToast(null);
+        return;
+      }
+      setInlineDragToast(msg, type);
+      return;
+    }
+    showToast(msg, type);
   };
 
   // Modals
@@ -212,7 +249,9 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
   const loadData = () => {
     setShifts(storageService.getShifts());
     setMeetings(storageService.getMeetings());
-    setUsers(storageService.getUsers().filter(u => u.status !== 'Inactive'));
+    const activeUsers = storageService.getUsers().filter(u => u.status !== 'Inactive');
+    const staffProfiles = storageService.getStaffProfiles();
+    setUsers(deduplicateAssignableUsers(activeUsers, staffProfiles));
     setWorkTaskRows(storageService.getWorkTaskRows());
     setLegacyLeaves(storageService.getLeaveRequests());
   };
@@ -572,7 +611,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
       if (shiftToDelete) {
         const userName = shiftToDelete.assignedUserName || shiftToDelete.userName || 'nhân sự';
         storageService.deleteShift(shiftToDelete.id);
-        showToast(`🗑️ Đã xóa ca phân công của ${userName} khỏi lịch làm việc!`, 'success');
+        showDragFeedback(`🗑️ Đã xóa ca phân công của ${userName} khỏi lịch làm việc!`, 'success');
       }
     }
     setDraggedUser(null);
@@ -598,7 +637,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
         const isAlreadyInDate = dayShifts.some(s => s.id !== existingShift.id && (s.assignedUserId === personId || s.userId === personId || s.assignedUserName === personName || s.userName === personName));
 
         if (isAlreadyInDate) {
-          showToast(`⚠️ ${personName} đã có ca trực trong ngày ${targetDate} rồi!`, 'error');
+          showDragFeedback(`⚠️ ${personName} đã có ca trực trong ngày ${targetDate} rồi!`, 'error');
           setDraggedUser(null);
           setDraggedShift(null);
           return;
@@ -609,7 +648,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
           date: targetDate
         };
         storageService.saveShift(updatedShift);
-        showToast(`Đã di chuyển ca của ${personName} sang ngày ${targetDate}`, 'success');
+        showDragFeedback(`Đã di chuyển ca của ${personName} sang ngày ${targetDate}`, 'success');
       }
     } else {
       const uId = userId || e.dataTransfer.getData('text/plain');
@@ -621,7 +660,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
       const isAlreadyInDate = dayShifts.some(s => s.assignedUserId === assignedUser.id || s.userId === assignedUser.id || s.assignedUserName === assignedUser.name || s.userName === assignedUser.name);
 
       if (isAlreadyInDate) {
-        showToast(`⚠️ ${assignedUser.name} đã được phân công trong ngày ${targetDate} rồi!`, 'error');
+        showDragFeedback(`⚠️ ${assignedUser.name} đã được phân công trong ngày ${targetDate} rồi!`, 'error');
         setDraggedUser(null);
         setDraggedShift(null);
         return;
@@ -663,9 +702,9 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
       );
       storageService.saveShift(quickShift);
       if (conflict.hasConflict) {
-        showToast(`Đã phân công, lưu ý trùng nghỉ: ${conflict.reason}`, 'warning');
+        showDragFeedback(`Đã phân công, lưu ý trùng nghỉ: ${conflict.reason}`, 'warning');
       } else {
-        showToast(`Đã phân công ${assignedUser.name} vào ngày ${targetDate}`, 'success');
+        showDragFeedback(`Đã phân công ${assignedUser.name} vào ngày ${targetDate}`, 'success');
       }
     }
 
@@ -694,7 +733,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
         const isAlreadyInCell = cellShifts.some(s => s.id !== existingShift.id && (s.assignedUserId === personId || s.userId === personId || s.assignedUserName === personName || s.userName === personName));
 
         if (isAlreadyInCell) {
-          showToast(`⚠️ ${personName} đã có tên trong ô "${taskRow.name}" ngày ${targetDate} rồi!`, 'error');
+          showDragFeedback(`⚠️ ${personName} đã có tên trong ô "${taskRow.name}" ngày ${targetDate} rồi!`, 'error');
           setDraggedUser(null);
           setDraggedShift(null);
           return;
@@ -712,7 +751,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
           color: taskRow.color || existingShift.color
         };
         storageService.saveShift(updatedShift);
-        showToast(`Đã chuyển ca của ${personName} tới "${taskRow.name}" ngày ${targetDate}`, 'success');
+        showDragFeedback(`Đã chuyển ca của ${personName} tới "${taskRow.name}" ngày ${targetDate}`, 'success');
       }
     } else {
       const uId = userId || e.dataTransfer.getData('text/plain');
@@ -724,7 +763,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
       const isAlreadyInCell = cellShifts.some(s => s.assignedUserId === assignedUser.id || s.userId === assignedUser.id || s.assignedUserName === assignedUser.name || s.userName === assignedUser.name);
 
       if (isAlreadyInCell) {
-        showToast(`⚠️ ${assignedUser.name} đã được phân công trong ô "${taskRow.name}" ngày ${targetDate} rồi!`, 'error');
+        showDragFeedback(`⚠️ ${assignedUser.name} đã được phân công trong ô "${taskRow.name}" ngày ${targetDate} rồi!`, 'error');
         setDraggedUser(null);
         setDraggedShift(null);
         return;
@@ -768,9 +807,9 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
       );
       storageService.saveShift(quickShift);
       if (conflict.hasConflict && taskRow.workType !== 'Nghỉ') {
-        showToast(`Đã phân công, lưu ý trùng nghỉ: ${conflict.reason}`, 'warning');
+        showDragFeedback(`Đã phân công, lưu ý trùng nghỉ: ${conflict.reason}`, 'warning');
       } else {
-        showToast(`Đã phân công ${assignedUser.name} vào "${taskRow.name}" ngày ${targetDate}`, 'success');
+        showDragFeedback(`Đã phân công ${assignedUser.name} vào "${taskRow.name}" ngày ${targetDate}`, 'success');
       }
     }
 
@@ -2531,9 +2570,22 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
                 </select>
               </div>
 
-              <span className="text-[11px] font-semibold text-[#718096] dark:text-slate-400 hidden lg:inline">
-                {draggedShift ? '🗑️ Nhả chuột để xóa ca' : '💡 Nhấp giữ & kéo thẻ tên vào các ô trong bảng'}
-              </span>
+              {dragToast && (dragToast.type === 'error' || dragToast.type === 'warning') ? (
+                <span
+                  className={`text-[11px] font-bold px-2 py-0.5 rounded border max-w-[260px] sm:max-w-[340px] truncate ${
+                    dragToast.type === 'error'
+                      ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800'
+                      : 'bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-800'
+                  }`}
+                  title={dragToast.message}
+                >
+                  {dragToast.message}
+                </span>
+              ) : (
+                <span className="text-[11px] font-semibold text-[#718096] dark:text-slate-400 hidden lg:inline">
+                  {draggedShift ? '🗑️ Nhả chuột để xóa ca' : '💡 Nhấp giữ & kéo thẻ tên vào các ô trong bảng'}
+                </span>
+              )}
               <button
                 onClick={() => setIsStaffPopupOpen(false)}
                 className="p-1 text-[#718096] hover:text-[#263445] dark:hover:text-slate-200 rounded-lg bg-[#F4F7FB] dark:bg-slate-800 hover:bg-[#DFE7F0] dark:hover:bg-slate-700 transition-colors flex items-center space-x-1"
@@ -2634,15 +2686,17 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({ onShowToast, onConfi
         </div>
       )}
 
-      {/* Drag & Drop Toast Feedback */}
-      {dragToast && (
-        <div className={`fixed bottom-[calc(4.5rem+env(safe-area-inset-bottom))] md:bottom-6 right-3 sm:right-6 left-3 sm:left-auto z-50 text-white px-4 py-3 rounded-2xl shadow-2xl border flex items-center space-x-2.5 text-xs font-bold animate-in slide-in-from-bottom duration-300 print:hidden ${
-          dragToast.type === 'error' 
-            ? 'bg-rose-950/95 border-rose-500 text-rose-100 shadow-rose-950/50' 
-            : 'bg-slate-900/95 border-emerald-500 text-white shadow-slate-950/50'
+      {/* Drag & Drop Toast Feedback (chỉ hiện ở góc trên khi thanh kéo thả nhân sự đã đóng để không che khuất thẻ tên) */}
+      {!isStaffPopupOpen && dragToast && (
+        <div className={`fixed top-20 right-3 sm:right-6 left-3 sm:left-auto z-50 text-white px-4 py-3 rounded-2xl shadow-2xl border flex items-center space-x-2.5 text-xs font-bold animate-in slide-in-from-top duration-300 print:hidden ${
+          dragToast.type === 'error'
+            ? 'bg-rose-950/95 border-rose-500 text-rose-100 shadow-rose-950/50'
+            : dragToast.type === 'warning'
+              ? 'bg-amber-950/95 border-amber-500 text-amber-100 shadow-amber-950/50'
+              : 'bg-slate-900/95 border-emerald-500 text-white shadow-slate-950/50'
         }`}>
-          {dragToast.type === 'error' ? (
-            <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+          {dragToast.type === 'error' || dragToast.type === 'warning' ? (
+            <AlertCircle className={`w-4 h-4 shrink-0 ${dragToast.type === 'error' ? 'text-rose-400' : 'text-amber-400'}`} />
           ) : (
             <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
           )}
