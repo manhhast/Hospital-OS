@@ -4,7 +4,7 @@ import {
   Archive, Users, Award, Calendar, BookOpen, CheckCircle2, Clock, AlertCircle, 
   Search, Check, X, Edit3, Building2, Grid, Layers, History, Plus, Briefcase, ChevronRight, UserCheck, Phone, Mail,
   Trash2, AlertTriangle, ShieldCheck, Filter, FileText, FileSpreadsheet, Download, Upload, FileUp, Sparkles, CheckSquare, PlusCircle,
-  Shield, KeyRound, Lock, User as UserIcon, Camera, RotateCcw, Smile, GraduationCap, Save, RefreshCw
+  Shield, KeyRound, Lock, User as UserIcon, UserX, Camera, RotateCcw, Smile, GraduationCap, Save, RefreshCw
 } from 'lucide-react';
 import { storageService } from '../../services/storageService';
 import { attendanceService } from '../../services/attendanceService';
@@ -44,6 +44,7 @@ import {
   getInactiveStaffMatchers,
   getStatusTransitionMeta,
   isStrictAdminUser,
+  isTerminationEmploymentStatus,
   normalizeDegreeList,
   normalizeEmploymentStatus,
   validateStatusTransitionDates
@@ -207,6 +208,7 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
   // Filtering & View mode
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedDepartmentFilter, setSelectedDepartmentFilter] = useState<string>('all');
+  const [selectedStatusFilter, setSelectedStatusFilter] = useState<'all' | EmploymentStatus>('all');
   const [viewMode, setViewMode] = useState<'grid' | 'grouped'>('grid');
 
   // Modal States
@@ -1525,28 +1527,29 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
         );
       case 'Part-time':
         return (
-          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-teal-50 text-teal-700 border border-teal-200 dark:bg-teal-950/50 dark:text-teal-300 dark:border-teal-800">
-            <Clock className="w-3 h-3 text-teal-500" />
+          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-teal-600 text-white border border-teal-700 dark:bg-teal-500 dark:text-slate-950 dark:border-teal-400 shadow-2xs">
+            <Clock className="w-3 h-3 text-teal-100 dark:text-slate-900" />
             Part-time
           </span>
         );
       case 'Nghỉ không lương':
         return (
-          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-50 text-amber-700 border border-amber-200">
+          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-50 text-amber-700 border border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800">
             <AlertCircle className="w-3 h-3 text-amber-500" />
             Nghỉ không lương
           </span>
         );
       case 'Nghỉ thai sản':
         return (
-          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-purple-50 text-purple-700 border border-purple-200">
+          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-purple-50 text-purple-700 border border-purple-200 dark:bg-purple-950/50 dark:text-purple-300 dark:border-purple-800">
             <Award className="w-3 h-3 text-purple-500" />
             Nghỉ thai sản
           </span>
         );
       case 'Đã nghỉ việc':
         return (
-          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-slate-100 text-slate-600 border border-slate-300">
+          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-rose-600 text-white border border-rose-700 dark:bg-rose-600 dark:text-white dark:border-rose-500 shadow-2xs">
+            <UserX className="w-3 h-3 text-rose-100" />
             Đã nghỉ việc
           </span>
         );
@@ -1558,6 +1561,24 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
           </span>
         );
     }
+  };
+
+  const getResignationDateText = (staff: StaffProfile): string | null => {
+    if (!isTerminationEmploymentStatus(staff.currentStatus)) return null;
+    const history = Array.isArray(staff.statusHistory) ? staff.statusHistory : [];
+    let bestIso = '';
+    let bestDisplay = '';
+    for (const item of history) {
+      if (!isTerminationEmploymentStatus(item?.status)) continue;
+      const iso = toInputDateFormat(item?.startDate);
+      if (iso && (!bestIso || iso > bestIso)) {
+        bestIso = iso;
+        bestDisplay = formatDateVN(iso, item.startDate);
+      } else if (!bestDisplay && item?.startDate) {
+        bestDisplay = formatDateVN(item.startDate, item.startDate);
+      }
+    }
+    return bestDisplay || null;
   };
 
   // Extract departments & rooms strictly from Quản lý Phòng / Bộ phận
@@ -1584,8 +1605,8 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
 
   const allDepartmentsAndRooms = Array.from(new Set<string>([...allDepartments, ...allRoomNames]));
 
-  // Filter staff profiles
-  const filteredProfiles = profiles.filter(p => {
+  // Filter staff profiles (base match without status filter, used for live status chip counts)
+  const baseMatchedProfiles = profiles.filter(p => {
     const matchSearch = p.fullName.toLowerCase().includes(searchTerm.toLowerCase()) ||
       p.specialty.toLowerCase().includes(searchTerm.toLowerCase()) ||
       p.departmentSection.toLowerCase().includes(searchTerm.toLowerCase()) ||
@@ -1599,6 +1620,17 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
 
     return matchSearch && matchDept && matchScope;
   });
+
+  const profileStatusCounts = baseMatchedProfiles.reduce<Record<string, number>>((acc, p) => {
+    const key = p.currentStatus || 'Đang làm việc';
+    acc[key] = (acc[key] || 0) + 1;
+    return acc;
+  }, {});
+
+  const filteredProfiles =
+    selectedStatusFilter === 'all'
+      ? baseMatchedProfiles
+      : baseMatchedProfiles.filter(p => (p.currentStatus || 'Đang làm việc') === selectedStatusFilter);
 
   // Group profiles by Department / Room when in 'grouped' view mode
   const groupedProfiles = filteredProfiles.reduce<Record<string, StaffProfile[]>>((acc, profile) => {
@@ -2827,11 +2859,12 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
               </>
             )}
 
-            {(searchTerm || selectedDepartmentFilter !== 'all' || scopeOnlyFilter) && (
+            {(searchTerm || selectedDepartmentFilter !== 'all' || selectedStatusFilter !== 'all' || scopeOnlyFilter) && (
               <button
                 onClick={() => {
                   setSearchTerm('');
                   setSelectedDepartmentFilter('all');
+                  setSelectedStatusFilter('all');
                   setScopeOnlyFilter(false);
                 }}
                 className="px-2.5 py-1.5 text-xs font-medium text-[#718096] hover:text-rose-600 dark:text-slate-400 dark:hover:text-rose-400 bg-[#F4F7FB] hover:bg-rose-50 dark:bg-slate-800 dark:hover:bg-rose-950/30 rounded-lg transition-colors shrink-0 border border-[#DFE7F0] dark:border-slate-700"
@@ -2888,15 +2921,147 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
         {/* Tab 2: Staff Profiles (with Filter by Room/Dept, Admin Edit, Status Badges & Career History) */}
         {activeTab === 'profiles' && (
           <div className="p-4 space-y-4">
+            {/* Compact Status Quick Filter Chips */}
+            {baseMatchedProfiles.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 pb-1">
+                <button
+                  type="button"
+                  onClick={() => setSelectedStatusFilter('all')}
+                  className={`px-2.5 py-1 rounded-lg border text-xs font-semibold transition-colors cursor-pointer ${
+                    selectedStatusFilter === 'all'
+                      ? 'bg-[#0F355B] text-white border-[#0F355B] dark:bg-sky-500 dark:text-slate-950 dark:border-sky-500'
+                      : 'bg-white dark:bg-slate-900 text-[#263445] dark:text-slate-300 border-[#DFE7F0] dark:border-slate-700 hover:bg-[#F4F7FB] dark:hover:bg-slate-800'
+                  }`}
+                >
+                  Tất cả ({baseMatchedProfiles.length})
+                </button>
+                {(profileStatusCounts['Đang làm việc'] || 0) > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedStatusFilter(prev => prev === 'Đang làm việc' ? 'all' : 'Đang làm việc')}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-semibold transition-colors cursor-pointer ${
+                      selectedStatusFilter === 'Đang làm việc'
+                        ? 'bg-emerald-600 text-white border-emerald-600'
+                        : 'bg-emerald-50/70 text-emerald-700 border-emerald-200 hover:bg-emerald-100/80 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800'
+                    }`}
+                  >
+                    <span className={`w-1.5 h-1.5 rounded-full ${selectedStatusFilter === 'Đang làm việc' ? 'bg-white' : 'bg-emerald-500'}`} />
+                    Đang làm việc ({profileStatusCounts['Đang làm việc']})
+                  </button>
+                )}
+                {(profileStatusCounts['Part-time'] || 0) > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedStatusFilter(prev => prev === 'Part-time' ? 'all' : 'Part-time')}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-bold transition-colors cursor-pointer ${
+                      selectedStatusFilter === 'Part-time'
+                        ? 'bg-teal-600 text-white border-teal-700 shadow-2xs'
+                        : 'bg-teal-50 text-teal-800 border-teal-300 hover:bg-teal-100 dark:bg-teal-950/50 dark:text-teal-300 dark:border-teal-700'
+                    }`}
+                  >
+                    <Clock className="w-3 h-3" />
+                    Part-time ({profileStatusCounts['Part-time']})
+                  </button>
+                )}
+                {(profileStatusCounts['Đã nghỉ việc'] || 0) > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedStatusFilter(prev => prev === 'Đã nghỉ việc' ? 'all' : 'Đã nghỉ việc')}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-bold transition-colors cursor-pointer ${
+                      selectedStatusFilter === 'Đã nghỉ việc'
+                        ? 'bg-rose-600 text-white border-rose-700 shadow-2xs'
+                        : 'bg-rose-50 text-rose-700 border-rose-300 hover:bg-rose-100 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-800'
+                    }`}
+                  >
+                    <UserX className="w-3 h-3" />
+                    Đã nghỉ việc ({profileStatusCounts['Đã nghỉ việc']})
+                  </button>
+                )}
+                {(profileStatusCounts['Đang thử việc'] || 0) > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedStatusFilter(prev => prev === 'Đang thử việc' ? 'all' : 'Đang thử việc')}
+                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-xs font-semibold transition-colors cursor-pointer ${
+                      selectedStatusFilter === 'Đang thử việc'
+                        ? 'bg-blue-600 text-white border-blue-600'
+                        : 'bg-blue-50 text-blue-700 border-blue-200 hover:bg-blue-100 dark:bg-blue-950/40 dark:text-blue-300 dark:border-blue-800'
+                    }`}
+                  >
+                    Thử việc ({profileStatusCounts['Đang thử việc']})
+                  </button>
+                )}
+                {(profileStatusCounts['Nghỉ thai sản'] || 0) > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedStatusFilter(prev => prev === 'Nghỉ thai sản' ? 'all' : 'Nghỉ thai sản')}
+                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-xs font-semibold transition-colors cursor-pointer ${
+                      selectedStatusFilter === 'Nghỉ thai sản'
+                        ? 'bg-purple-600 text-white border-purple-600'
+                        : 'bg-purple-50 text-purple-700 border-purple-200 hover:bg-purple-100 dark:bg-purple-950/40 dark:text-purple-300 dark:border-purple-800'
+                    }`}
+                  >
+                    Thai sản ({profileStatusCounts['Nghỉ thai sản']})
+                  </button>
+                )}
+                {(profileStatusCounts['Nghỉ không lương'] || 0) > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedStatusFilter(prev => prev === 'Nghỉ không lương' ? 'all' : 'Nghỉ không lương')}
+                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-xs font-semibold transition-colors cursor-pointer ${
+                      selectedStatusFilter === 'Nghỉ không lương'
+                        ? 'bg-amber-600 text-white border-amber-600'
+                        : 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800'
+                    }`}
+                  >
+                    Không lương ({profileStatusCounts['Nghỉ không lương']})
+                  </button>
+                )}
+              </div>
+            )}
+
             {/* View Mode 1: GRID VIEW */}
             {viewMode === 'grid' && (
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-                {filteredProfiles.map((staff, idx) => (
-                  <div key={`${staff.userId}-${idx}`} className="bg-white dark:bg-slate-900 rounded-xl border border-[#DFE7F0] dark:border-slate-800 hover:border-[#1976D2] dark:hover:border-blue-600 hover:shadow-sm transition-all p-4 space-y-3 flex flex-col justify-between">
+                {filteredProfiles.map((staff, idx) => {
+                  const isResigned = isTerminationEmploymentStatus(staff.currentStatus);
+                  const isPartTime = staff.currentStatus === 'Part-time';
+                  const resignationDate = isResigned ? getResignationDateText(staff) : null;
+
+                  const cardSurfaceClass = isResigned
+                    ? 'bg-gradient-to-b from-rose-50/75 via-slate-50/95 to-slate-50/95 dark:from-rose-950/35 dark:via-slate-900/85 dark:to-slate-900/85 border-rose-300 dark:border-rose-800/80 border-t-[4px] border-t-rose-500 hover:border-rose-400 dark:hover:border-rose-600 shadow-xs'
+                    : isPartTime
+                      ? 'bg-gradient-to-b from-teal-50/85 via-white to-white dark:from-teal-950/40 dark:via-slate-900 dark:to-slate-900 border-teal-300 dark:border-teal-700/80 border-t-[4px] border-t-teal-500 hover:border-teal-500 dark:hover:border-teal-400 shadow-xs'
+                      : 'bg-white dark:bg-slate-900 border-[#DFE7F0] dark:border-slate-800 hover:border-[#1976D2] dark:hover:border-blue-600 hover:shadow-sm';
+
+                  const avatarClass = isResigned
+                    ? 'border-rose-200 dark:border-rose-800 bg-rose-100 dark:bg-rose-950/70 text-rose-700 dark:text-rose-300'
+                    : isPartTime
+                      ? 'border-teal-300 dark:border-teal-700 bg-teal-100 dark:bg-teal-950/80 text-teal-800 dark:text-teal-300'
+                      : 'border-[#DFE7F0] dark:border-slate-700 bg-[#EAF4FF] dark:bg-blue-950 text-[#155A9C] dark:text-blue-300';
+
+                  const deptBannerClass = isResigned
+                    ? 'text-rose-800 dark:text-rose-200 bg-rose-100/70 dark:bg-rose-950/40 border-rose-200 dark:border-rose-900/70'
+                    : isPartTime
+                      ? 'text-teal-800 dark:text-teal-200 bg-teal-50/90 dark:bg-teal-950/45 border-teal-200 dark:border-teal-800/70'
+                      : 'text-[#155A9C] dark:text-blue-200 bg-[#EAF4FF] dark:bg-blue-950/40 border-[#DFE7F0] dark:border-blue-900/50';
+
+                  return (
+                  <div
+                    key={`${staff.userId}-${idx}`}
+                    className={`rounded-xl border transition-all p-4 space-y-3 flex flex-col justify-between ${cardSurfaceClass}`}
+                  >
                     <div className="space-y-2.5">
                       {/* Top Row */}
                       <div className="flex items-center justify-between gap-2">
-                        <span className="text-[10px] font-extrabold px-2 py-0.5 bg-[#EAF4FF] text-[#155A9C] dark:bg-blue-950/60 dark:text-blue-300 rounded uppercase whitespace-nowrap shrink-0 border border-[#DFE7F0] dark:border-blue-900/50">
+                        <span
+                          className={`text-[10px] font-extrabold px-2 py-0.5 rounded uppercase whitespace-nowrap shrink-0 border ${
+                            isResigned
+                              ? 'bg-slate-200/80 text-slate-600 border-slate-300 dark:bg-slate-800 dark:text-slate-400 dark:border-slate-700'
+                              : isPartTime
+                                ? 'bg-teal-100/90 text-teal-800 border-teal-300 dark:bg-teal-950/70 dark:text-teal-200 dark:border-teal-700'
+                                : 'bg-[#EAF4FF] text-[#155A9C] border-[#DFE7F0] dark:bg-blue-950/60 dark:text-blue-300 dark:border-blue-900/50'
+                          }`}
+                        >
                           {staff.title?.trim() || 'Nhân viên'}
                         </span>
 
@@ -2936,7 +3101,7 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
 
                       {/* Full Name Row */}
                       <div className="pt-0.5">
-                        <h3 className="text-sm font-bold text-[#263445] dark:text-white leading-tight">
+                        <h3 className="text-sm font-bold leading-tight">
                           <button
                             type="button"
                             onClick={() => handleOpenDetailModal(staff, 'profile')}
@@ -2944,12 +3109,12 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
                             title="Nhấn để mở chi tiết hồ sơ & phân quyền nhân viên"
                           >
                             <div className="flex items-center gap-2.5 min-w-0">
-                              <div className="w-8 h-8 rounded-lg overflow-hidden shrink-0 border border-[#DFE7F0] dark:border-slate-700 bg-[#EAF4FF] dark:bg-blue-950 flex items-center justify-center text-xs font-bold text-[#155A9C] dark:text-blue-300">
+                              <div className={`w-8 h-8 rounded-lg overflow-hidden shrink-0 border flex items-center justify-center text-xs font-bold ${avatarClass}`}>
                                 {staff.avatar ? (
                                   <img 
                                     src={staff.avatar} 
                                     alt={staff.fullName} 
-                                    className="w-full h-full object-cover"
+                                    className={`w-full h-full object-cover ${isResigned ? 'grayscale opacity-75' : ''}`}
                                     onError={(e) => {
                                       (e.target as HTMLElement).style.display = 'none';
                                     }}
@@ -2958,7 +3123,15 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
                                   staff.fullName.charAt(0) || 'NV'
                                 )}
                               </div>
-                              <span className="font-bold text-[#263445] dark:text-white group-hover:text-[#1976D2] dark:group-hover:text-blue-400 group-hover:underline truncate">
+                              <span
+                                className={`font-bold group-hover:text-[#1976D2] dark:group-hover:text-blue-400 group-hover:underline truncate ${
+                                  isResigned
+                                    ? 'text-slate-500 dark:text-slate-400'
+                                    : isPartTime
+                                      ? 'text-teal-950 dark:text-teal-100'
+                                      : 'text-[#263445] dark:text-white'
+                                }`}
+                              >
                                 {staff.fullName}
                               </span>
                             </div>
@@ -2968,23 +3141,42 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
                       </div>
 
                       {/* Current Status Badge & Room */}
-                      <div className="flex items-center justify-between gap-2">
-                        {getEmploymentStatusBadge(staff.currentStatus)}
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          {getEmploymentStatusBadge(staff.currentStatus)}
+                          {isResigned && resignationDate && (
+                            <span className="text-[10px] font-semibold text-rose-700 dark:text-rose-300 tabular-nums">
+                              từ {resignationDate}
+                            </span>
+                          )}
+                        </div>
                         {staff.room && (
-                          <span className="text-[11px] font-medium text-[#263445] dark:text-slate-300 bg-[#F4F7FB] dark:bg-slate-800 px-2 py-0.5 rounded border border-[#DFE7F0] dark:border-slate-700 truncate">
+                          <span className={`text-[11px] font-medium px-2 py-0.5 rounded border truncate ${
+                            isResigned
+                              ? 'text-slate-500 dark:text-slate-400 bg-white/70 dark:bg-slate-800/80 border-slate-200 dark:border-slate-700'
+                              : isPartTime
+                                ? 'text-teal-800 dark:text-teal-200 bg-teal-50/80 dark:bg-teal-950/50 border-teal-200 dark:border-teal-800'
+                                : 'text-[#263445] dark:text-slate-300 bg-[#F4F7FB] dark:bg-slate-800 border-[#DFE7F0] dark:border-slate-700'
+                          }`}>
                             {staff.room}
                           </span>
                         )}
                       </div>
 
                       {/* Department Section */}
-                      <p className="text-xs text-[#155A9C] dark:text-blue-200 font-semibold bg-[#EAF4FF] dark:bg-blue-950/40 px-2.5 py-1.5 rounded-lg border border-[#DFE7F0] dark:border-blue-900/50 flex items-center gap-1.5">
-                        <Building2 className="w-3.5 h-3.5 text-[#1976D2] dark:text-blue-400 shrink-0" />
+                      <p className={`text-xs font-semibold px-2.5 py-1.5 rounded-lg border flex items-center gap-1.5 ${deptBannerClass}`}>
+                        <Building2 className={`w-3.5 h-3.5 shrink-0 ${
+                          isResigned
+                            ? 'text-rose-500 dark:text-rose-400'
+                            : isPartTime
+                              ? 'text-teal-600 dark:text-teal-400'
+                              : 'text-[#1976D2] dark:text-blue-400'
+                        }`} />
                         <span className="truncate">{staff.departmentSection}</span>
                       </p>
 
                       {/* Personal Info Details */}
-                      <div className="grid grid-cols-2 gap-1.5 text-xs bg-[#F4F7FB] dark:bg-slate-800/60 p-2.5 rounded-lg border border-[#DFE7F0] dark:border-slate-700/80">
+                      <div className={`grid grid-cols-2 gap-1.5 text-xs bg-[#F4F7FB] dark:bg-slate-800/60 p-2.5 rounded-lg border border-[#DFE7F0] dark:border-slate-700/80 ${isResigned ? 'opacity-75' : ''}`}>
                         <div className="text-[#718096] dark:text-slate-400 flex items-center gap-1">
                           <span>Giới tính:</span>
                           <strong className="text-[#263445] dark:text-white">{staff.gender || '---'}</strong>
@@ -3004,13 +3196,13 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
                       </div>
 
                       {/* Join Date & Service Years Info */}
-                      <div className="flex items-center justify-between text-xs bg-[#F4F7FB] dark:bg-slate-800/50 px-2.5 py-2 rounded-lg border border-[#DFE7F0] dark:border-slate-800 font-medium">
+                      <div className={`flex items-center justify-between text-xs bg-[#F4F7FB] dark:bg-slate-800/50 px-2.5 py-2 rounded-lg border border-[#DFE7F0] dark:border-slate-800 font-medium ${isResigned ? 'opacity-75' : ''}`}>
                         <span className="text-[#718096] dark:text-slate-400">Vào làm: <strong className="text-[#263445] dark:text-white">{staff.joinDate ? formatDateVN(staff.joinDate) : 'Chưa cập nhật'}</strong></span>
-                        <span className="text-[#718096] dark:text-slate-400">Thâm niên: <strong className="text-[#1976D2] dark:text-blue-400">{staff.experienceYears} năm</strong></span>
+                        <span className="text-[#718096] dark:text-slate-400">Thâm niên: <strong className={isResigned ? 'text-slate-600 dark:text-slate-300' : isPartTime ? 'text-teal-700 dark:text-teal-300' : 'text-[#1976D2] dark:text-blue-400'}>{staff.experienceYears} năm</strong></span>
                       </div>
 
                       {/* Specialty & Degrees */}
-                      <div className="space-y-2 text-xs bg-[#F4F7FB] dark:bg-slate-800/50 p-2.5 rounded-lg border border-[#DFE7F0] dark:border-slate-800">
+                      <div className={`space-y-2 text-xs bg-[#F4F7FB] dark:bg-slate-800/50 p-2.5 rounded-lg border border-[#DFE7F0] dark:border-slate-800 ${isResigned ? 'opacity-75' : ''}`}>
                         <div>
                           <span className="text-[#718096] dark:text-slate-500 block text-[10px] uppercase font-bold">Trình độ chuyên môn:</span>
                           <p className="text-[#263445] dark:text-slate-200 font-medium mt-0.5">
@@ -3036,10 +3228,10 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
                     </div>
 
                     {/* Bottom Actions & Stats */}
-                    <div className="pt-2.5 border-t border-[#DFE7F0] dark:border-slate-800 space-y-2">
+                    <div className={`pt-2.5 border-t space-y-2 ${isResigned ? 'border-rose-200/80 dark:border-rose-900/60' : isPartTime ? 'border-teal-200/80 dark:border-teal-800/60' : 'border-[#DFE7F0] dark:border-slate-800'}`}>
                       <div className="flex items-center justify-between text-xs text-[#718096] dark:text-slate-400">
                         <span>Ca trực tháng này: <strong className="text-[#263445] dark:text-white">{staff.totalShiftsThisMonth} ca</strong></span>
-                        <span>Phép còn: <strong className="text-[#1976D2] dark:text-blue-400">{staff.leaveBalanceDays} ngày</strong></span>
+                        <span>Phép còn: <strong className={isResigned ? 'text-slate-500 dark:text-slate-400' : 'text-[#1976D2] dark:text-blue-400'}>{staff.leaveBalanceDays} ngày</strong></span>
                       </div>
 
                       <div className={`grid gap-2 ${canManageStaffTarget(actorAccess, 'rbac', staff, rooms) ? 'grid-cols-2' : 'grid-cols-1'}`}>
@@ -3067,7 +3259,8 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
                       </button>
                     </div>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             )}
 
@@ -3087,28 +3280,48 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
                       </div>
                       <div className="flex flex-wrap items-center gap-3 text-xs text-[#718096] dark:text-slate-400 font-medium">
                         <span>Đang làm việc: <strong className="text-emerald-600 dark:text-emerald-400">{deptStaffList.filter(s => s.currentStatus === 'Đang làm việc').length}</strong></span>
-                        <span>Part-time: <strong className="text-teal-600 dark:text-teal-400">{deptStaffList.filter(s => s.currentStatus === 'Part-time').length}</strong></span>
+                        <span>Part-time: <strong className="text-teal-700 dark:text-teal-400">{deptStaffList.filter(s => s.currentStatus === 'Part-time').length}</strong></span>
                         <span>Đang thử việc: <strong className="text-[#1976D2] dark:text-blue-400">{deptStaffList.filter(s => s.currentStatus === 'Đang thử việc').length}</strong></span>
                         <span>Nghỉ TS/KL: <strong className="text-purple-600 dark:text-purple-400">{deptStaffList.filter(s => s.currentStatus === 'Nghỉ thai sản' || s.currentStatus === 'Nghỉ không lương').length}</strong></span>
+                        <span>Đã nghỉ việc: <strong className="text-rose-600 dark:text-rose-400">{deptStaffList.filter(s => isTerminationEmploymentStatus(s.currentStatus)).length}</strong></span>
                       </div>
                     </div>
 
                     {/* Mobile Staff Cards inside Department (<768px) */}
                     <div className="md:hidden divide-y divide-[#DFE7F0] dark:divide-slate-800">
-                      {deptStaffList.map((staff, idx) => (
-                        <div key={`m-${staff.userId}-${idx}`} className="p-3.5 space-y-2.5">
+                      {deptStaffList.map((staff, idx) => {
+                        const isResigned = isTerminationEmploymentStatus(staff.currentStatus);
+                        const isPartTime = staff.currentStatus === 'Part-time';
+                        const resignationDate = isResigned ? getResignationDateText(staff) : null;
+                        return (
+                        <div
+                          key={`m-${staff.userId}-${idx}`}
+                          className={`p-3.5 space-y-2.5 ${
+                            isResigned
+                              ? 'bg-rose-50/45 dark:bg-rose-950/20 border-l-4 border-l-rose-500'
+                              : isPartTime
+                                ? 'bg-teal-50/50 dark:bg-teal-950/20 border-l-4 border-l-teal-500'
+                                : ''
+                          }`}
+                        >
                           <div className="flex items-start justify-between gap-2">
                             <button
                               type="button"
                               onClick={() => handleOpenDetailModal(staff, 'profile')}
                               className="flex items-center gap-2.5 text-left min-w-0 flex-1 cursor-pointer"
                             >
-                              <div className="w-10 h-10 rounded-lg overflow-hidden shrink-0 border border-[#DFE7F0] dark:border-slate-700 bg-[#EAF4FF] dark:bg-blue-950 flex items-center justify-center text-xs font-bold text-[#155A9C] dark:text-blue-300">
+                              <div className={`w-10 h-10 rounded-lg overflow-hidden shrink-0 border flex items-center justify-center text-xs font-bold ${
+                                isResigned
+                                  ? 'border-rose-200 dark:border-rose-800 bg-rose-100 dark:bg-rose-950/70 text-rose-700 dark:text-rose-300'
+                                  : isPartTime
+                                    ? 'border-teal-300 dark:border-teal-700 bg-teal-100 dark:bg-teal-950 text-teal-800 dark:text-teal-300'
+                                    : 'border-[#DFE7F0] dark:border-slate-700 bg-[#EAF4FF] dark:bg-blue-950 text-[#155A9C] dark:text-blue-300'
+                              }`}>
                                 {staff.avatar ? (
                                   <img
                                     src={staff.avatar}
                                     alt={staff.fullName}
-                                    className="w-full h-full object-cover"
+                                    className={`w-full h-full object-cover ${isResigned ? 'grayscale opacity-75' : ''}`}
                                     onError={(e) => {
                                       (e.target as HTMLElement).style.display = 'none';
                                     }}
@@ -3118,13 +3331,26 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
                                 )}
                               </div>
                               <div className="min-w-0">
-                                <div className="font-bold text-sm text-[#263445] dark:text-white truncate">{staff.fullName}</div>
+                                <div className={`font-bold text-sm truncate ${
+                                  isResigned
+                                    ? 'text-slate-500 dark:text-slate-400'
+                                    : isPartTime
+                                      ? 'text-teal-950 dark:text-teal-100'
+                                      : 'text-[#263445] dark:text-white'
+                                }`}>{staff.fullName}</div>
                                 <div className="text-[11px] text-[#718096] dark:text-slate-400 truncate">
                                   {staff.title} · {staff.role}
                                 </div>
                               </div>
                             </button>
-                            <div className="shrink-0">{getEmploymentStatusBadge(staff.currentStatus)}</div>
+                            <div className="shrink-0 flex flex-col items-end gap-0.5">
+                              {getEmploymentStatusBadge(staff.currentStatus)}
+                              {isResigned && resignationDate && (
+                                <span className="text-[10px] font-semibold text-rose-700 dark:text-rose-300 tabular-nums">
+                                  từ {resignationDate}
+                                </span>
+                              )}
+                            </div>
                           </div>
 
                           <div className="grid grid-cols-2 gap-2 text-[11px] bg-[#F4F7FB] dark:bg-slate-800/60 p-2.5 rounded-lg border border-[#DFE7F0]/70 dark:border-slate-700/70">
@@ -3201,7 +3427,8 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
                             )}
                           </div>
                         </div>
-                      ))}
+                        );
+                      })}
                     </div>
 
                     {/* Staff List Table inside Department (Desktop >=768px) */}
@@ -3221,21 +3448,40 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-[#DFE7F0] dark:divide-slate-800">
-                          {deptStaffList.map((staff, idx) => (
-                            <tr key={`${staff.userId}-${idx}`} className="hover:bg-[#EAF4FF]/60 dark:hover:bg-slate-800/50 transition-colors">
-                              <td className="p-2.5 font-bold text-[#263445] dark:text-white whitespace-nowrap">
+                          {deptStaffList.map((staff, idx) => {
+                            const isResigned = isTerminationEmploymentStatus(staff.currentStatus);
+                            const isPartTime = staff.currentStatus === 'Part-time';
+                            const resignationDate = isResigned ? getResignationDateText(staff) : null;
+                            return (
+                            <tr
+                              key={`${staff.userId}-${idx}`}
+                              className={`transition-colors ${
+                                isResigned
+                                  ? 'bg-rose-50/40 dark:bg-rose-950/20 hover:bg-rose-50/75 dark:hover:bg-rose-950/35 border-l-4 border-l-rose-500'
+                                  : isPartTime
+                                    ? 'bg-teal-50/50 dark:bg-teal-950/25 hover:bg-teal-50/90 dark:hover:bg-teal-950/40 border-l-4 border-l-teal-500'
+                                    : 'hover:bg-[#EAF4FF]/60 dark:hover:bg-slate-800/50'
+                              }`}
+                            >
+                              <td className="p-2.5 font-bold whitespace-nowrap">
                                 <button
                                   type="button"
                                   onClick={() => handleOpenDetailModal(staff, 'profile')}
                                   className="flex items-center gap-2 text-left group hover:text-[#1976D2] dark:hover:text-blue-400 transition-colors cursor-pointer"
                                   title="Nhấn để mở bảng chi tiết thông tin & phân quyền nhân viên"
                                 >
-                                  <div className="w-7 h-7 rounded-lg overflow-hidden shrink-0 border border-[#DFE7F0] dark:border-slate-700 bg-[#EAF4FF] dark:bg-blue-950 flex items-center justify-center text-[11px] font-bold text-[#155A9C] dark:text-blue-300">
+                                  <div className={`w-7 h-7 rounded-lg overflow-hidden shrink-0 border flex items-center justify-center text-[11px] font-bold ${
+                                    isResigned
+                                      ? 'border-rose-200 dark:border-rose-800 bg-rose-100 dark:bg-rose-950/70 text-rose-700 dark:text-rose-300'
+                                      : isPartTime
+                                        ? 'border-teal-300 dark:border-teal-700 bg-teal-100 dark:bg-teal-950 text-teal-800 dark:text-teal-300'
+                                        : 'border-[#DFE7F0] dark:border-slate-700 bg-[#EAF4FF] dark:bg-blue-950 text-[#155A9C] dark:text-blue-300'
+                                  }`}>
                                     {staff.avatar ? (
                                       <img 
                                         src={staff.avatar} 
                                         alt={staff.fullName} 
-                                        className="w-full h-full object-cover"
+                                        className={`w-full h-full object-cover ${isResigned ? 'grayscale opacity-75' : ''}`}
                                         onError={(e) => {
                                           (e.target as HTMLElement).style.display = 'none';
                                         }}
@@ -3244,7 +3490,13 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
                                       staff.fullName.charAt(0) || 'NV'
                                     )}
                                   </div>
-                                  <span className="font-bold text-[#263445] dark:text-white group-hover:text-[#1976D2] dark:group-hover:text-blue-400 group-hover:underline underline-offset-2">{staff.fullName}</span>
+                                  <span className={`font-bold group-hover:text-[#1976D2] dark:group-hover:text-blue-400 group-hover:underline underline-offset-2 ${
+                                    isResigned
+                                      ? 'text-slate-500 dark:text-slate-400'
+                                      : isPartTime
+                                        ? 'text-teal-950 dark:text-teal-100'
+                                        : 'text-[#263445] dark:text-white'
+                                  }`}>{staff.fullName}</span>
                                   <ChevronRight className="w-3.5 h-3.5 text-slate-400 group-hover:text-[#1976D2] dark:group-hover:text-blue-400 group-hover:translate-x-0.5 transition-all" />
                                 </button>
                               </td>
@@ -3271,7 +3523,14 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
                                 {staff.room || 'Phòng chung khoa'}
                               </td>
                               <td className="p-2.5 whitespace-nowrap">
-                                {getEmploymentStatusBadge(staff.currentStatus)}
+                                <div className="flex flex-col items-start gap-0.5">
+                                  {getEmploymentStatusBadge(staff.currentStatus)}
+                                  {isResigned && resignationDate && (
+                                    <span className="text-[10px] font-semibold text-rose-700 dark:text-rose-300 tabular-nums pl-1">
+                                      từ {resignationDate}
+                                    </span>
+                                  )}
+                                </div>
                               </td>
                               <td className="p-2.5 text-[#263445] dark:text-slate-300 max-w-xs truncate" title={`${staff.educationLevel ? staff.educationLevel + ' - ' : ''}${staff.specialty}`}>
                                 {staff.educationLevel ? `${staff.educationLevel} • ` : ''}{staff.specialty}
@@ -3324,7 +3583,8 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
                                 </div>
                               </td>
                             </tr>
-                          ))}
+                            );
+                          })}
                         </tbody>
                       </table>
                     </div>
