@@ -98,24 +98,115 @@ export function getCandidateTabNames(monthKey: string, year: number): string[] {
   return Array.from(new Set(rawCandidates));
 }
 
+function normalizeHeaderSample(csvText: string): string {
+  return String(csvText || '')
+    .split(/\r?\n/)
+    .slice(0, 15)
+    .join(' ')
+    .normalize('NFC')
+    .replace(/[,;"'\t\u00A0\u200B-\u200D\uFEFF]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 export function detectMonthInSheetCsv(csvText: string): number | null {
-  const headerSample = csvText.split(/\r?\n/).slice(0, 12).join(' ');
-  const thangMatch = headerSample.match(/\b(?:tháng|thang)\s*0?(\d{1,2})\b/i);
+  const headerSample = normalizeHeaderSample(csvText);
+  if (!headerSample) return null;
+
+  const thangMatch = headerSample.match(
+    /(?:^|[\s,(])(?:tháng|thang)\s*0?(\d{1,2})(?=$|[\s,/\-)]|năm|nam)/i
+  );
   if (thangMatch) {
     const num = parseInt(thangMatch[1], 10);
     if (num >= 1 && num <= 12) return num;
   }
-  const monthYearMatch = headerSample.match(/\b0?(\d{1,2})\s*[\/\-]\s*(?:19|20|21)\d{2}\b/);
+  const monthYearMatch = headerSample.match(
+    /(?:^|[\s,(])0?(\d{1,2})\s*[\/\-]\s*(?:19|20|21)\d{2}(?=$|[\s,)])/
+  );
   if (monthYearMatch) {
     const num = parseInt(monthYearMatch[1], 10);
     if (num >= 1 && num <= 12) return num;
   }
-  const shortTMatch = headerSample.match(/\bT0?(\d{1,2})\b/);
+  const shortTMatch = headerSample.match(/(?:^|[\s,(])T0?(\d{1,2})(?=$|[\s,/\-)])/);
   if (shortTMatch) {
     const num = parseInt(shortTMatch[1], 10);
     if (num >= 1 && num <= 12) return num;
   }
   return null;
+}
+
+export function detectYearInSheetCsv(csvText: string): number | null {
+  const headerSample = normalizeHeaderSample(csvText);
+  if (!headerSample) return null;
+
+  const namMatch = headerSample.match(
+    /(?:^|[\s,(\d])(?:năm|nam)\s*((?:19|20|21)\d{2})(?=$|[\s,/\-)])/i
+  );
+  if (namMatch) {
+    const yr = parseInt(namMatch[1], 10);
+    if (yr >= 2000 && yr <= 2100) return yr;
+  }
+  const monthYearMatch = headerSample.match(
+    /(?:tháng|thang)\s*0?\d{1,2}\s*[\/\-]\s*((?:19|20|21)\d{2})(?=$|[\s,)])/i
+  );
+  if (monthYearMatch) {
+    const yr = parseInt(monthYearMatch[1], 10);
+    if (yr >= 2000 && yr <= 2100) return yr;
+  }
+  const slashYearMatch = headerSample.match(
+    /(?:^|[\s,(])0?\d{1,2}\s*[\/\-]\s*((?:19|20|21)\d{2})(?=$|[\s,)])/
+  );
+  if (slashYearMatch) {
+    const yr = parseInt(slashYearMatch[1], 10);
+    if (yr >= 2000 && yr <= 2100) return yr;
+  }
+  return null;
+}
+
+function normalizeServiceIdentityKey(category: string, name: string): string {
+  const cat = String(category || 'Khác')
+    .normalize('NFC')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+  const nm = String(name || '')
+    .normalize('NFC')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+  return `${cat}__${nm}`;
+}
+
+function shortFnvHashHex(input: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < input.length; i++) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(16).padStart(8, '0');
+}
+
+function slugifyAscii(raw: string): string {
+  return String(raw || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/Đ/g, 'D')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+}
+
+/**
+ * Tạo ID ổn định (deterministic) dựa trên (category, name) để tránh sinh ID ngẫu nhiên
+ * khiến PostgreSQL/his_report_services lưu nhiều bản sao của cùng một dịch vụ.
+ */
+export function buildStableReportServiceId(category: string, name: string): string {
+  const identityKey = normalizeServiceIdentityKey(category, name);
+  const catSlug = slugifyAscii(category).slice(0, 24) || 'khac';
+  const nameSlug = slugifyAscii(name).slice(0, 40) || 'service';
+  const hash = shortFnvHashHex(identityKey);
+  return `svc__${catSlug}__${nameSlug}__${hash}`;
 }
 
 export function parseGoogleSheetRowsToCaseReports(rows: any[][]): ArchivedCaseReportItem[] {
@@ -252,8 +343,32 @@ export function parseGoogleSheetRowsToCaseReports(rows: any[][]): ArchivedCaseRe
       }
     }
 
+    const identityKey = normalizeServiceIdentityKey(itemCategory, name);
+    const existingIdx = items.findIndex(
+      (it) => normalizeServiceIdentityKey(it.category, it.name) === identityKey
+    );
+    if (existingIdx >= 0) {
+      const target = items[existingIdx];
+      const mergedDaily = { ...(target.dailyData || {}) };
+      for (const [dKey, val] of Object.entries(dailyData)) {
+        const dNum = Number(dKey);
+        const cur = mergedDaily[dNum];
+        const hasVal =
+          val &&
+          (String(val.bh).toUpperCase() === 'LT' ||
+            String(val.nd).toUpperCase() === 'LT' ||
+            Number(val.bh || 0) > 0 ||
+            Number(val.nd || 0) > 0);
+        if (hasVal || !cur) {
+          mergedDaily[dNum] = val;
+        }
+      }
+      target.dailyData = mergedDaily;
+      continue;
+    }
+
     items.push({
-      id: `item-${r}-${items.length}-${Math.random().toString(36).slice(2, 7)}`,
+      id: buildStableReportServiceId(itemCategory, name),
       category: itemCategory,
       name,
       dailyData
@@ -263,16 +378,27 @@ export function parseGoogleSheetRowsToCaseReports(rows: any[][]): ArchivedCaseRe
   return items;
 }
 
+export function normalizeTabMatchKey(raw: string): string {
+  return String(raw || '')
+    .normalize('NFC')
+    .replace(/[\u00A0\u200B-\u200D\uFEFF]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
 export async function fetchRawTabCsv(
   spreadsheetId: string,
   tabName: string,
-  timeoutMs = 10000
+  timeoutMs = 10000,
+  options?: { headers?: 0 }
 ): Promise<string | null> {
   const cleanId = String(spreadsheetId || '').trim();
   if (!isValidSpreadsheetId(cleanId)) {
     return null;
   }
-  const csvUrl = `https://docs.google.com/spreadsheets/d/${cleanId}/gviz/tq?tqx=out:csv&sheet=${encodeURIComponent(tabName)}`;
+  const headersParam = options?.headers === 0 ? '&headers=0' : '';
+  const csvUrl = `https://docs.google.com/spreadsheets/d/${cleanId}/gviz/tq?tqx=out:csv${headersParam}&sheet=${encodeURIComponent(tabName)}`;
 
   for (let attempt = 0; attempt < 2; attempt++) {
     const controller = new AbortController();
@@ -308,6 +434,14 @@ export async function fetchRawTabCsv(
   return null;
 }
 
+export function fetchRawTabCsvNoHeader(
+  spreadsheetId: string,
+  tabName: string,
+  timeoutMs = 10000
+): Promise<string | null> {
+  return fetchRawTabCsv(spreadsheetId, tabName, timeoutMs, { headers: 0 });
+}
+
 export function parseCsvTextToItems(csvText: string): ArchivedCaseReportItem[] {
   const rows = parseCsvRows(csvText);
   if (rows && rows.length > 0) {
@@ -316,23 +450,48 @@ export function parseCsvTextToItems(csvText: string): ArchivedCaseReportItem[] {
   return [];
 }
 
-export async function fetchSingleSheetTab(
+export type SheetTabFetchErrorReason =
+  | 'invalid_url'
+  | 'year_mismatch'
+  | 'tab_not_found'
+  | 'unreachable';
+
+export interface SheetTabFetchResult {
+  items: ArchivedCaseReportItem[] | null;
+  reason?: SheetTabFetchErrorReason;
+  detectedYear?: number | null;
+  detectedMonth?: number | null;
+  message?: string;
+}
+
+export async function fetchSingleSheetTabDetailed(
   targetUrl: string,
   targetTab: string,
   probeCsv?: string | null,
   targetYear: number = 2026
-): Promise<ArchivedCaseReportItem[] | null> {
+): Promise<SheetTabFetchResult> {
   try {
     const spreadsheetId = resolveSpreadsheetId(targetUrl);
-    if (!spreadsheetId) return null;
+    if (!spreadsheetId) {
+      return {
+        items: null,
+        reason: 'invalid_url',
+        message: `Chưa có liên kết hoặc ID Google Sheet hợp lệ cho Năm ${targetYear}.`
+      };
+    }
 
     const resolvedProbeCsv =
       probeCsv !== undefined
         ? probeCsv
         : await fetchRawTabCsv(spreadsheetId, '__cls_probe_nonexistent__');
-    const normalizedProbe = resolvedProbeCsv ? resolvedProbeCsv.trim() : '';
+    const normalizeCsvForCompare = (raw?: string | null): string =>
+      String(raw || '').replace(/\r\n/g, '\n').trim();
+    const normalizedProbe = normalizeCsvForCompare(resolvedProbeCsv);
     const probeDetectedMonth = resolvedProbeCsv
       ? detectMonthInSheetCsv(resolvedProbeCsv)
+      : null;
+    const probeDetectedYear = resolvedProbeCsv
+      ? detectYearInSheetCsv(resolvedProbeCsv)
       : null;
 
     const targetMonthNum = targetTab.startsWith('Tháng') ? getMonthNumber(targetTab) : null;
@@ -340,25 +499,155 @@ export async function fetchSingleSheetTab(
       ? getCandidateTabNames(targetTab, targetYear)
       : [targetTab];
 
+    let anyCsvFetched = Boolean(normalizedProbe);
+    let mismatchedYearDetected: number | null = null;
+    let mismatchedMonthDetected: number | null = null;
+    let lastParsedCount = 0;
+    let lastDetectedMonth = probeDetectedMonth;
+    let lastDetectedYear = probeDetectedYear;
+    let checkedNoHeaderProbe = false;
+    let noHeaderProbeMonth: number | null = null;
+    let noHeaderProbeYear: number | null = null;
+    let noHeaderProbeCsv: string | null = null;
+
     for (const candidateTab of candidates) {
       const csvText = await fetchRawTabCsv(spreadsheetId, candidateTab);
       if (!csvText) continue;
+      anyCsvFetched = true;
 
-      const isSameAsProbe = normalizedProbe !== '' && csvText.trim() === normalizedProbe;
+      const isSameAsProbe =
+        normalizedProbe !== '' && normalizeCsvForCompare(csvText) === normalizedProbe;
+      let detectedYear = isSameAsProbe ? probeDetectedYear : detectYearInSheetCsv(csvText);
+      let detectedMonth = isSameAsProbe ? probeDetectedMonth : detectMonthInSheetCsv(csvText);
+      let rawCsvForParse = csvText;
+
+      // Google Sheets gviz auto-header mode merges columns vertically (e.g. Row 3 "Tháng"
+      // above Row 5 "10" becomes "Tháng 10 BH", poisoning detectMonthInSheetCsv/detectYearInSheetCsv).
+      // Fetch headers=0 once to read the exact un-concatenated Row 3 month & year.
+      const needsNoHeaderVerify =
+        (isSameAsProbe &&
+          targetMonthNum !== null &&
+          (detectedMonth !== targetMonthNum || detectedYear === null)) ||
+        (!isSameAsProbe && detectedYear === null);
+
+      if (needsNoHeaderVerify) {
+        if (isSameAsProbe) {
+          if (!checkedNoHeaderProbe) {
+            checkedNoHeaderProbe = true;
+            noHeaderProbeCsv = await fetchRawTabCsvNoHeader(spreadsheetId, candidateTab);
+            if (noHeaderProbeCsv) {
+              noHeaderProbeMonth = detectMonthInSheetCsv(noHeaderProbeCsv);
+              noHeaderProbeYear = detectYearInSheetCsv(noHeaderProbeCsv);
+            }
+          }
+          if (noHeaderProbeMonth !== null) detectedMonth = noHeaderProbeMonth;
+          if (noHeaderProbeYear !== null) detectedYear = noHeaderProbeYear;
+          if (noHeaderProbeCsv) {
+            const normalParsed = parseCsvTextToItems(csvText);
+            if (normalParsed.length === 0) {
+              rawCsvForParse = noHeaderProbeCsv;
+            }
+          }
+        } else {
+          const noHeaderCsv = await fetchRawTabCsvNoHeader(spreadsheetId, candidateTab);
+          if (noHeaderCsv) {
+            const nhYear = detectYearInSheetCsv(noHeaderCsv);
+            const nhMonth = detectMonthInSheetCsv(noHeaderCsv);
+            if (nhYear !== null) detectedYear = nhYear;
+            if (nhMonth !== null) detectedMonth = nhMonth;
+            if (parseCsvTextToItems(csvText).length === 0) {
+              rawCsvForParse = noHeaderCsv;
+            }
+          }
+        }
+      }
+
+      lastDetectedMonth = detectedMonth;
+      lastDetectedYear = detectedYear;
+
+      // Chặn tuyệt đối việc nạp nhầm dữ liệu năm khác (vd: tab 2026 nạp vào kho 2027)
+      if (detectedYear !== null && detectedYear !== targetYear) {
+        mismatchedYearDetected = detectedYear;
+        mismatchedMonthDetected = detectedMonth;
+        continue;
+      }
 
       if (isSameAsProbe && targetMonthNum !== null) {
-        if (probeDetectedMonth !== targetMonthNum) {
+        if (detectedMonth !== targetMonthNum) {
           continue;
         }
       }
 
-      const parsed = parseCsvTextToItems(csvText);
+      const parsed = parseCsvTextToItems(rawCsvForParse);
+      lastParsedCount = parsed.length;
       if (parsed.length > 0) {
-        return parsed;
+        return {
+          items: parsed,
+          detectedYear: detectedYear ?? targetYear,
+          detectedMonth: detectedMonth ?? targetMonthNum
+        };
       }
     }
+
+    if (mismatchedYearDetected !== null) {
+      return {
+        items: null,
+        reason: 'year_mismatch',
+        detectedYear: mismatchedYearDetected,
+        detectedMonth: mismatchedMonthDetected,
+        message: `Liên kết Google Sheet đang trỏ tới file Năm ${mismatchedYearDetected}, không phải Năm ${targetYear}. Vui lòng cập nhật liên kết Google Sheet Năm ${targetYear}.`
+      };
+    }
+
+    if (lastDetectedYear !== null && lastDetectedYear !== targetYear) {
+      return {
+        items: null,
+        reason: 'year_mismatch',
+        detectedYear: lastDetectedYear,
+        detectedMonth: lastDetectedMonth,
+        message: `Liên kết Google Sheet đang trỏ tới file Năm ${lastDetectedYear}, không phải Năm ${targetYear}. Vui lòng cập nhật liên kết Google Sheet Năm ${targetYear}.`
+      };
+    }
+
+    if (!anyCsvFetched) {
+      return {
+        items: null,
+        reason: 'unreachable',
+        message: `Không truy cập được Google Sheet Năm ${targetYear} (lỗi mạng hoặc chưa mở quyền "Người xem có thể tải xuống").`
+      };
+    }
+
+    const diagParts: string[] = [];
+    if (lastDetectedMonth !== null) diagParts.push(`tháng đọc được: ${lastDetectedMonth}`);
+    if (lastDetectedYear !== null) diagParts.push(`năm đọc được: ${lastDetectedYear}`);
+    if (lastParsedCount === 0 && lastDetectedMonth === targetMonthNum) {
+      diagParts.push('không tách được dòng dịch vụ');
+    }
+    const diagSuffix = diagParts.length > 0 ? ` (${diagParts.join(', ')})` : '';
+
+    return {
+      items: null,
+      reason: 'tab_not_found',
+      detectedYear: lastDetectedYear,
+      detectedMonth: lastDetectedMonth,
+      message: `Không tìm thấy tab "${targetTab}" hợp lệ trong Google Sheet Năm ${targetYear}${diagSuffix}.`
+    };
   } catch (e) {
     console.warn(`Error fetching tab ${targetTab}:`, e);
+    return {
+      items: null,
+      reason: 'unreachable',
+      message: `Lỗi kết nối Google Sheet Năm ${targetYear}: ${e instanceof Error ? e.message : String(e)}`
+    };
   }
-  return null;
+}
+
+export async function fetchSingleSheetTab(
+  targetUrl: string,
+  targetTab: string,
+  probeCsv?: string | null,
+  targetYear: number = 2026
+): Promise<ArchivedCaseReportItem[] | null> {
+  const res = await fetchSingleSheetTabDetailed(targetUrl, targetTab, probeCsv, targetYear);
+  return res.items;
 }

@@ -1201,6 +1201,13 @@ export function registerLeaveSheetRoutes(app: Express): void {
   app.post("/api/leave-sheet/sync", requireAppAuth, async (req: Request, res: Response) => {
     try {
       const actor = await resolveLeaveSheetActor(req);
+      if (!actor.canEditConfig) {
+        return res.status(403).json({
+          success: false,
+          error:
+            "Chỉ Quản trị viên, Lãnh đạo khoa hoặc người có quyền duyệt nghỉ mới được đồng bộ bảng Lịch đăng ký nghỉ lên Google Sheet.",
+        });
+      }
       const body = (req.body || {}) as Record<string, unknown>;
       const tabTitle = String(body.tabTitle || LEAVE_SHEET_TAB_MAIN)
         .replace(/[\u0000-\u001F\u007F]/g, "")

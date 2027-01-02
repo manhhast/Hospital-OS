@@ -65,6 +65,7 @@ import {
 } from "./server/scheduledAlerts";
 import { registerAttendanceRoutes } from "./server/attendanceStore";
 import { registerWeeklyRosterRoutes } from "./server/weeklyRosterStore";
+import { registerReportSheetProxyRoutes } from "./server/reportSheetProxy";
 import {
   registerLeaveSheetRoutes,
   startLeaveSheetAutoSyncEngine,
@@ -127,6 +128,7 @@ registerPostgresSyncRoutes(app);
 registerScheduledAlertRoutes(app);
 registerAttendanceRoutes(app);
 registerWeeklyRosterRoutes(app);
+registerReportSheetProxyRoutes(app);
 registerLeaveSheetRoutes(app);
 
 // Health Check API (also wakes scheduled-alert catch-up at most once every 15s)
@@ -476,48 +478,52 @@ app.post("/api/telegram/webhook", async (req, res) => {
 // ==========================================
 // TELEGRAM 2-STEP OTP PAIRING ROUTES
 // ==========================================
-async function resolveAuthenticatedActorForHttp(req: express.Request, effectiveContext?: any) {
+async function resolveAuthenticatedActorForHttp(req: express.Request, _effectiveContext?: any) {
   const session = (req as { pgSession?: { userId?: string; name?: string; role?: string } }).pgSession;
   let userId = session?.userId ? String(session.userId).trim() : undefined;
   let userName = session?.name ? String(session.name).trim() : undefined;
   let linkedStaffUserId: string | undefined;
 
   if (isPostgresConfigured()) {
-    try {
-      const pgActor = await resolvePgRequestActor(req);
-      if (pgActor?.actorAccess?.userId) {
-        userId = pgActor.actorAccess.userId;
-      }
-      if (pgActor?.actorAccess?.userName || pgActor?.session?.name) {
-        userName = pgActor.actorAccess.userName || pgActor.session?.name || userName;
-      }
-      const dbLinked = (pgActor?.matchedDbUser as { linkedStaffUserId?: string } | undefined)?.linkedStaffUserId;
-      if (typeof dbLinked === "string" && dbLinked.trim()) {
-        linkedStaffUserId = dbLinked.trim();
-      }
-    } catch {
-      // ignore actor lookup errors
+    const pgActor = await resolvePgRequestActor(req);
+    if (!pgActor || !pgActor.actorAccess?.userId || pgActor.matchedDbUser?.status === "Inactive") {
+      return {
+        userId: "",
+        userName: "",
+        linkedStaffUserId: undefined,
+        pgActor: null,
+      };
     }
+    userId = pgActor.actorAccess.userId;
+    userName = pgActor.actorAccess.userName || pgActor.session?.name || userName;
+    const dbLinked = (pgActor.matchedDbUser as { linkedStaffUserId?: string } | undefined)?.linkedStaffUserId;
+    if (typeof dbLinked === "string" && dbLinked.trim()) {
+      linkedStaffUserId = dbLinked.trim();
+    }
+    return {
+      userId,
+      userName: userName || "Cán bộ Khoa CLS",
+      linkedStaffUserId,
+      pgActor,
+    };
   }
 
-  if (!userId && !isPostgresConfigured()) {
+  // Local dev preview only (no PostgreSQL configured)
+  const serverCtx = telegramManager.getLiveContext();
+  if (!userId) {
     const hdrUid = String(req.headers["x-cls-user-id"] || "").trim();
     if (hdrUid) userId = hdrUid;
   }
-  if (!userId && effectiveContext?.currentUser?.id) {
-    userId = String(effectiveContext.currentUser.id).trim();
+  if (!userId && serverCtx?.currentUser?.id) {
+    userId = String(serverCtx.currentUser.id).trim();
   }
-  if (!userName && effectiveContext?.currentUser?.name) {
-    userName = String(effectiveContext.currentUser.name).trim();
+  if (!userName && serverCtx?.currentUser?.name) {
+    userName = String(serverCtx.currentUser.name).trim();
   }
-  if (!linkedStaffUserId && !isPostgresConfigured()) {
-    if (effectiveContext?.currentUser?.id === userId && effectiveContext?.currentUser?.linkedStaffUserId) {
-      linkedStaffUserId = String(effectiveContext.currentUser.linkedStaffUserId).trim();
-    } else if (Array.isArray(effectiveContext?.users) && userId) {
-      const ctxMatched = effectiveContext.users.find((u: any) => u?.id === userId);
-      if (ctxMatched?.linkedStaffUserId) {
-        linkedStaffUserId = String(ctxMatched.linkedStaffUserId).trim();
-      }
+  if (!linkedStaffUserId && Array.isArray(serverCtx?.users) && userId) {
+    const ctxMatched = serverCtx.users.find((u: any) => u?.id === userId);
+    if (ctxMatched?.linkedStaffUserId) {
+      linkedStaffUserId = String(ctxMatched.linkedStaffUserId).trim();
     }
   }
 
@@ -525,6 +531,94 @@ async function resolveAuthenticatedActorForHttp(req: express.Request, effectiveC
     userId: userId || "",
     userName: userName || "Cán bộ Khoa CLS",
     linkedStaffUserId,
+    pgActor: null,
+  };
+}
+
+async function resolveAuthoritativeAiScope(req: express.Request, candidateContext: any) {
+  const serverCtx = telegramManager.getLiveContext();
+  if (isPostgresConfigured()) {
+    const pgActor = await resolvePgRequestActor(req);
+    if (!pgActor || !pgActor.actorAccess?.userId || pgActor.matchedDbUser?.status === "Inactive") {
+      return {
+        ok: false as const,
+        status: 403,
+        error: "Không xác thực được quyền truy cập tài khoản từ cơ sở dữ liệu.",
+      };
+    }
+    const linkedStaffId =
+      typeof (pgActor.matchedDbUser as { linkedStaffUserId?: string } | undefined)?.linkedStaffUserId === "string"
+        ? String((pgActor.matchedDbUser as { linkedStaffUserId?: string }).linkedStaffUserId).trim() || undefined
+        : undefined;
+    const scope = buildAiActorScopeFromInputs({
+      channel: "web",
+      userId: pgActor.actorAccess.userId,
+      userName: pgActor.actorAccess.userName || pgActor.session?.name || "Cán bộ Khoa CLS",
+      linkedStaffUserId: linkedStaffId,
+      isVerifiedTelegram: true,
+      users: pgActor.users,
+      staffProfiles: pgActor.staffProfiles,
+      departments: pgActor.departments,
+      rooms: pgActor.rooms,
+    });
+    const rbacSafeContext =
+      candidateContext && typeof candidateContext === "object"
+        ? {
+            ...candidateContext,
+            users: pgActor.users,
+            staffProfiles: pgActor.staffProfiles,
+            departments: pgActor.departments,
+            rooms: pgActor.rooms,
+          }
+        : {
+            users: pgActor.users,
+            staffProfiles: pgActor.staffProfiles,
+            departments: pgActor.departments,
+            rooms: pgActor.rooms,
+          };
+    return {
+      ok: true as const,
+      actor: {
+        userId: pgActor.actorAccess.userId,
+        userName: pgActor.actorAccess.userName || pgActor.session?.name || "Cán bộ Khoa CLS",
+        linkedStaffUserId: linkedStaffId,
+      },
+      scope,
+      users: pgActor.users,
+      staffProfiles: pgActor.staffProfiles,
+      departments: pgActor.departments,
+      rooms: pgActor.rooms,
+      rbacSafeContext,
+    };
+  }
+
+  // Local dev preview without PostgreSQL: derive RBAC arrays only from server memory, never req.body.liveContext
+  const actor = await resolveAuthenticatedActorForHttp(req, serverCtx);
+  const authArrays = extractArraysFromLiveContext(serverCtx);
+  const scope = buildAiActorScopeFromInputs({
+    channel: "web",
+    userId: actor.userId || undefined,
+    userName: actor.userName,
+    linkedStaffUserId: actor.linkedStaffUserId,
+    isVerifiedTelegram: true,
+    users: authArrays.users,
+    staffProfiles: authArrays.staffProfiles,
+    departments: authArrays.departments,
+    rooms: authArrays.rooms,
+  });
+  return {
+    ok: true as const,
+    actor: {
+      userId: actor.userId,
+      userName: actor.userName,
+      linkedStaffUserId: actor.linkedStaffUserId,
+    },
+    scope,
+    users: authArrays.users,
+    staffProfiles: authArrays.staffProfiles,
+    departments: authArrays.departments,
+    rooms: authArrays.rooms,
+    rbacSafeContext: candidateContext || serverCtx || {},
   };
 }
 
@@ -635,7 +729,11 @@ app.post("/api/ai/assistant-chat", requireAppAuth, async (req, res) => {
       telegramManager.updateLiveContext(liveContext);
     }
 
-    const actor = await resolveAuthenticatedActorForHttp(req, effectiveContext);
+    const authScope = await resolveAuthoritativeAiScope(req, effectiveContext);
+    if (!authScope.ok) {
+      return res.status(authScope.status).json({ success: false, error: authScope.error });
+    }
+    const { actor, rbacSafeContext } = authScope;
     const userPreferences = actor.userId
       ? await getUserAiPreferences(actor.userId).catch(() => undefined)
       : undefined;
@@ -643,7 +741,7 @@ app.post("/api/ai/assistant-chat", requireAppAuth, async (req, res) => {
     const result = await askHospitalAssistant({
       question: cleanQuestion,
       history: Array.isArray(history) ? history.slice(-20) : [],
-      liveContext: effectiveContext,
+      liveContext: rbacSafeContext,
       learnedMemories: Array.isArray(learnedMemories) ? learnedMemories : undefined,
       useWebSearch: typeof useWebSearch === "boolean" ? useWebSearch : undefined,
       userName: actor.userName,
@@ -801,7 +899,11 @@ app.post("/api/ai/feedback", requireAppAuth, async (req, res) => {
   try {
     const { messageId, question, answerExcerpt, rating, comment, correctionText, liveContext } = req.body || {};
     const effectiveContext = liveContext || telegramManager.getLiveContext();
-    const actor = await resolveAuthenticatedActorForHttp(req, effectiveContext);
+    const authScope = await resolveAuthoritativeAiScope(req, effectiveContext);
+    if (!authScope.ok) {
+      return res.status(authScope.status).json({ success: false, error: authScope.error });
+    }
+    const { actor, scope, rbacSafeContext } = authScope;
     if (!actor.userId) {
       return res.status(401).json({ success: false, error: "Cần đăng nhập để gửi phản hồi." });
     }
@@ -809,19 +911,7 @@ app.post("/api/ai/feedback", requireAppAuth, async (req, res) => {
     if (!validRatings.includes(rating)) {
       return res.status(400).json({ success: false, error: "Mức đánh giá không hợp lệ." });
     }
-    const { rooms, departments, staffProfiles, users } = extractArraysFromLiveContext(effectiveContext);
-    const scope = buildAiActorScopeFromInputs({
-      channel: "web",
-      userId: actor.userId,
-      userName: actor.userName,
-      linkedStaffUserId: actor.linkedStaffUserId,
-      isVerifiedTelegram: true,
-      users,
-      staffProfiles,
-      departments,
-      rooms,
-    });
-    const filteredContext = effectiveContext ? filterLiveContextByScope(effectiveContext, scope) : null;
+    const filteredContext = rbacSafeContext ? filterLiveContextByScope(rbacSafeContext, scope) : null;
     const saved = await recordAiFeedback({
       userId: actor.userId,
       userName: actor.userName,
@@ -843,7 +933,11 @@ const handleProactiveInsights = async (req: express.Request, res: express.Respon
   try {
     const bodyCtx = req.method === "POST" ? req.body?.liveContext : undefined;
     const effectiveContext = bodyCtx || telegramManager.getLiveContext();
-    const actor = await resolveAuthenticatedActorForHttp(req, effectiveContext);
+    const authScope = await resolveAuthoritativeAiScope(req, effectiveContext);
+    if (!authScope.ok) {
+      return res.status(authScope.status).json({ success: false, error: authScope.error });
+    }
+    const { actor, scope, rbacSafeContext } = authScope;
     if (!actor.userId) {
       return res.status(401).json({ success: false, error: "Cần đăng nhập để nhận cảnh báo chủ động." });
     }
@@ -854,19 +948,7 @@ const handleProactiveInsights = async (req: express.Request, res: express.Respon
         data: { generatedAtIso: new Date().toISOString(), generatedAtVN: "", scopeLabel: "", insights: [], disabledByUser: true },
       });
     }
-    const { rooms, departments, staffProfiles, users } = extractArraysFromLiveContext(effectiveContext);
-    const scope = buildAiActorScopeFromInputs({
-      channel: "web",
-      userId: actor.userId,
-      userName: actor.userName,
-      linkedStaffUserId: actor.linkedStaffUserId,
-      isVerifiedTelegram: true,
-      users,
-      staffProfiles,
-      departments,
-      rooms,
-    });
-    const filteredContext = effectiveContext ? filterLiveContextByScope(effectiveContext, scope) : {};
+    const filteredContext = rbacSafeContext ? filterLiveContextByScope(rbacSafeContext, scope) : {};
     const out = buildProactiveOperationalInsights({ filteredContext, scope, maxItems: 6 });
     res.json({ success: true, data: out });
   } catch (error: any) {
@@ -880,22 +962,14 @@ app.post("/api/ai/action-confirm", requireAppAuth, async (req, res) => {
   try {
     const { draftType, payload, liveContext } = req.body || {};
     const effectiveContext = liveContext || telegramManager.getLiveContext();
-    const actor = await resolveAuthenticatedActorForHttp(req, effectiveContext);
+    const authScope = await resolveAuthoritativeAiScope(req, effectiveContext);
+    if (!authScope.ok) {
+      return res.status(authScope.status).json({ success: false, error: authScope.error });
+    }
+    const { actor, scope } = authScope;
     if (!actor.userId) {
       return res.status(401).json({ success: false, error: "Cần đăng nhập để xác nhận thao tác." });
     }
-    const { rooms, departments, staffProfiles, users } = extractArraysFromLiveContext(effectiveContext);
-    const scope = buildAiActorScopeFromInputs({
-      channel: "web",
-      userId: actor.userId,
-      userName: actor.userName,
-      linkedStaffUserId: actor.linkedStaffUserId,
-      isVerifiedTelegram: true,
-      users,
-      staffProfiles,
-      departments,
-      rooms,
-    });
 
     if (draftType === "create_announcement") {
       if (!scope.isDepartmentWide && scope.tier === "staff") {
@@ -980,11 +1054,15 @@ app.post("/api/ai/morning-briefing", requireAppAuth, async (req, res) => {
     if (liveContext && (await canSessionUpdateGlobalContext(req))) {
       telegramManager.updateLiveContext(liveContext);
     }
-    const actor = await resolveAuthenticatedActorForHttp(req, effectiveContext);
+    const authScope = await resolveAuthoritativeAiScope(req, effectiveContext);
+    if (!authScope.ok) {
+      return res.status(authScope.status).json({ success: false, error: authScope.error });
+    }
+    const { actor, rbacSafeContext } = authScope;
 
     const result = await generateLiveMorningBriefing({
       reportDate: reportDate || new Date().toISOString().split("T")[0],
-      liveContext: effectiveContext,
+      liveContext: rbacSafeContext,
       fallbackStats: yesterdayStats,
       actorContext: {
         userId: actor.userId || undefined,
@@ -1009,6 +1087,10 @@ app.post("/api/ai/morning-briefing", requireAppAuth, async (req, res) => {
 // ==========================================
 app.post("/api/ai/meeting-detailed-minutes", requireAppAuth, async (req, res) => {
   try {
+    const authScope = await resolveAuthoritativeAiScope(req, telegramManager.getLiveContext());
+    if (!authScope.ok) {
+      return res.status(authScope.status).json({ success: false, error: authScope.error });
+    }
     const { meeting, clientStats } = req.body || {};
     if (!meeting || !meeting.title) {
       return res.status(400).json({
@@ -1044,10 +1126,15 @@ app.post("/api/ai/meeting-detailed-minutes", requireAppAuth, async (req, res) =>
 app.post("/api/ai/workload-forecast", requireAppAuth, async (req, res) => {
   try {
     const { liveContext } = req.body || {};
-    const effectiveContext = liveContext || telegramManager.getLiveContext();
+    const rawContext = liveContext || telegramManager.getLiveContext();
     if (liveContext && (await canSessionUpdateGlobalContext(req))) {
       telegramManager.updateLiveContext(liveContext);
     }
+    const authScope = await resolveAuthoritativeAiScope(req, rawContext);
+    if (!authScope.ok) {
+      return res.status(authScope.status).json({ success: false, error: authScope.error });
+    }
+    const effectiveContext = filterLiveContextByScope(authScope.rbacSafeContext, authScope.scope);
 
     const weekdayAvgs: Array<{ dayOfWeek: string; avgTotal: number; sampleDays: number }> =
       effectiveContext?.caseReports?.weekdayAverages || [];
@@ -1354,14 +1441,29 @@ app.post("/api/ai/iso-copilot", requireAppAuth, async (req, res) => {
     }
     const question = rawQuestion;
     const { liveContext } = req.body || {};
-    const effectiveContext = liveContext || telegramManager.getLiveContext();
+    const rawContext = liveContext || telegramManager.getLiveContext();
     if (liveContext && (await canSessionUpdateGlobalContext(req))) {
       telegramManager.updateLiveContext(liveContext);
     }
+    const authScope = await resolveAuthoritativeAiScope(req, rawContext);
+    if (!authScope.ok) {
+      return res.status(authScope.status).json({ success: false, error: authScope.error });
+    }
+    const effectiveContext = filterLiveContextByScope(authScope.rbacSafeContext, authScope.scope);
 
     const ai = getGeminiClient();
     const docsList = effectiveContext?.documents?.items || [];
-    const blobMatches = await searchHospitalDocumentsAndBlobs(question, docsList, { limit: 5 }).catch(() => []);
+    const blobMatches =
+      authScope.scope.isDepartmentWide || authScope.scope.tier !== "staff"
+        ? await searchHospitalDocumentsAndBlobs(question, docsList, { limit: 5 }).catch(() => [])
+        : await searchHospitalDocumentsAndBlobs(
+            question,
+            docsList.filter((d: any) => {
+              const t = String(d?.docType || d?.category || "").toLowerCase();
+              return !t.includes("nhân sự") && !t.includes("chứng chỉ") && !t.includes("lương") && !t.includes("hr");
+            }),
+            { limit: 5 }
+          ).catch(() => []);
     const docsDigest =
       docsList.length > 0
         ? `\nHỒ SƠ TÀI LIỆU / SOP HIỆN CÓ TRONG ỨNG DỤNG (${docsList.length} tài liệu):\n` +
@@ -1543,19 +1645,11 @@ app.post("/api/ai/predictive-maintenance", requireAppAuth, async (req, res) => {
       telegramManager.updateLiveContext(liveContext);
     }
 
-    const actor = await resolveAuthenticatedActorForHttp(req, effectiveContext);
-    const { rooms, departments, staffProfiles, users } = extractArraysFromLiveContext(effectiveContext);
-    const actorScope = buildAiActorScopeFromInputs({
-      channel: "web",
-      userId: actor.userId || undefined,
-      userName: actor.userName,
-      linkedStaffUserId: actor.linkedStaffUserId,
-      isVerifiedTelegram: true,
-      users,
-      staffProfiles,
-      departments,
-      rooms,
-    });
+    const authScope = await resolveAuthoritativeAiScope(req, effectiveContext);
+    if (!authScope.ok) {
+      return res.status(authScope.status).json({ success: false, error: authScope.error });
+    }
+    const { scope: actorScope, rooms, departments } = authScope;
 
     const allRawEq: any[] =
       Array.isArray(equipmentItems) && equipmentItems.length > 0

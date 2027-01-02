@@ -42,11 +42,10 @@ import {
   VALID_PRIMARY_MODEL,
 } from "./assistantEngine";
 import {
-  fetchRawTabCsv,
-  fetchSingleSheetTab,
   isValidServiceName,
   resolveSpreadsheetId,
 } from "../src/utils/caseReportParser";
+import { fetchReportSheetTabAuthoritative } from "./reportSheetProxy";
 import { listAttendanceLeaveRequestsForServer } from "./attendanceStore";
 import {
   appendScheduledAlertHistoryToDb,
@@ -1550,7 +1549,72 @@ function isSameCaseCellServer(
 }
 
 function normalizeSvcKeyServer(category: string, name: string): string {
-  return `${String(category || "").trim().toLowerCase()}__${String(name || "").trim().toLowerCase()}`;
+  const cat = String(category || "Khác")
+    .normalize("NFC")
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim();
+  const nm = String(name || "")
+    .normalize("NFC")
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim();
+  return `${cat}__${nm}`;
+}
+
+/**
+ * Khử trùng các dòng dịch vụ trùng lặp (category, name) trong kho báo cáo:
+ * giữ giá trị có dữ liệu/mới nhất cho từng ngày, tuyệt đối không cộng dồn 2 lần.
+ */
+function deduplicateArchiveItemsServer(items: ArchivedCaseReportItem[]): ArchivedCaseReportItem[] {
+  if (!Array.isArray(items) || items.length <= 1) return Array.isArray(items) ? items : [];
+  const byKey = new Map<string, ArchivedCaseReportItem>();
+  const ordered: ArchivedCaseReportItem[] = [];
+
+  for (const raw of items) {
+    if (!raw || !raw.name) continue;
+    const key = normalizeSvcKeyServer(raw.category || "Khác", raw.name);
+    const existing = byKey.get(key);
+    if (!existing) {
+      const cloned: ArchivedCaseReportItem = {
+        ...raw,
+        dailyData: { ...(raw.dailyData || {}) },
+        manualDays: raw.manualDays ? { ...raw.manualDays } : undefined,
+      };
+      byKey.set(key, cloned);
+      ordered.push(cloned);
+      continue;
+    }
+
+    const existingTs = existing.lastSyncedAt ? Date.parse(existing.lastSyncedAt) || 0 : 0;
+    const incomingTs = raw.lastSyncedAt ? Date.parse(raw.lastSyncedAt) || 0 : 0;
+    const preferIncoming = incomingTs > existingTs;
+
+    for (const [dKey, val] of Object.entries(raw.dailyData || {})) {
+      const d = Number(dKey);
+      if (!Number.isInteger(d) || d < 1 || d > 31) continue;
+      const curVal = existing.dailyData?.[d];
+      const curHas = hasRecordedCellValueServer(curVal);
+      const nextHas = hasRecordedCellValueServer(val);
+      const curManual = Boolean(existing.manualDays?.[d]);
+      const nextManual = Boolean(raw.manualDays?.[d]);
+
+      if (nextManual && !curManual && raw.manualDays?.[d]) {
+        existing.dailyData[d] = { ...(val as { bh: number | "LT"; nd: number | "LT" }) };
+        existing.manualDays = { ...(existing.manualDays || {}), [d]: raw.manualDays[d] };
+      } else if (curManual === nextManual) {
+        if (preferIncoming ? nextHas || !curHas : nextHas && !curHas) {
+          existing.dailyData[d] = { ...(val as { bh: number | "LT"; nd: number | "LT" }) };
+        }
+      }
+    }
+
+    if (preferIncoming) {
+      existing.lastSyncedAt = raw.lastSyncedAt;
+    }
+  }
+
+  return ordered;
 }
 
 /**
@@ -1601,7 +1665,7 @@ function overwriteArchiveDaysFromSheet(params: {
     };
   }
 
-  const nextItems: ArchivedCaseReportItem[] = existingItems.map((it) => ({
+  const nextItems: ArchivedCaseReportItem[] = deduplicateArchiveItemsServer(existingItems).map((it) => ({
     ...it,
     dailyData: { ...(it.dailyData || {}) },
     manualDays: it.manualDays ? { ...it.manualDays } : undefined,
@@ -1750,11 +1814,17 @@ function resolveSheetUrlForYear(settings: Partial<AppSettings>, year: number): s
   const byYear = settings.reportGoogleSheetsByYear?.[String(year)];
   if (byYear?.url && String(byYear.url).trim()) return String(byYear.url).trim();
   if (byYear?.sheetId && String(byYear.sheetId).trim()) return String(byYear.sheetId).trim();
-  if (settings.googleSheetUrl && String(settings.googleSheetUrl).trim()) {
-    return String(settings.googleSheetUrl).trim();
-  }
-  if (settings.reportGoogleSheetId && String(settings.reportGoogleSheetId).trim()) {
-    return String(settings.reportGoogleSheetId).trim();
+
+  // Chỉ fallback sang URL cũ (legacy) khi đúng năm cấu hình cũ (mặc định 2026),
+  // tuyệt đối không dùng link năm 2026 để nạp dữ liệu vào kho năm 2027+.
+  const activeLegacyYear = Number(settings.reportSheetYear) || 2026;
+  if (year === activeLegacyYear) {
+    if (settings.googleSheetUrl && String(settings.googleSheetUrl).trim()) {
+      return String(settings.googleSheetUrl).trim();
+    }
+    if (settings.reportGoogleSheetId && String(settings.reportGoogleSheetId).trim()) {
+      return String(settings.reportGoogleSheetId).trim();
+    }
   }
   return "";
 }
@@ -1775,6 +1845,56 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
   });
 }
 
+type ServerSheetYearIssueReason =
+  | "missing_year_link"
+  | "year_mismatch"
+  | "tab_not_found"
+  | "unreachable";
+
+interface ServerSheetYearIssue {
+  year: number;
+  reason: ServerSheetYearIssueReason;
+  detectedYear?: number | null;
+  monthKeys: string[];
+  message: string;
+}
+
+const serverYearIssueInAppNotified = new Set<string>();
+const serverYearIssueTelegramNotified = new Set<string>();
+
+function buildServerYearIssueMessage(issue: {
+  year: number;
+  reason: ServerSheetYearIssueReason;
+  detectedYear?: number | null;
+  monthKeys: string[];
+}): string {
+  const monthLabel = issue.monthKeys.join(", ");
+  if (issue.reason === "missing_year_link") {
+    return `Chưa có liên kết Google Sheet cho Năm ${issue.year} (${monthLabel}). Hệ thống đã chuyển sang năm mới nên không thể tự động cập nhật số liệu — vui lòng vào Menu Cấu Hình → Cấu Hình Hệ Thống, chọn Năm ${issue.year} và cập nhật liên kết Google Sheet mới.`;
+  }
+  if (issue.reason === "year_mismatch") {
+    const det = issue.detectedYear ? `Năm ${issue.detectedYear}` : "năm khác";
+    return `Liên kết Google Sheet đang gắn cho Năm ${issue.year} (${monthLabel}) lại trỏ tới file ${det}. Đã chặn ghi đè nhầm dữ liệu — vui lòng vào Menu Cấu Hình → Cấu Hình Hệ Thống và cập nhật đúng liên kết Năm ${issue.year}.`;
+  }
+  if (issue.reason === "tab_not_found") {
+    return `Không tìm thấy tab ${monthLabel} trong Google Sheet Năm ${issue.year}. Vui lòng kiểm tra lại tên tab tháng hoặc đúng file Google Sheet Năm ${issue.year}.`;
+  }
+  return `Không truy cập được Google Sheet Năm ${issue.year} (${monthLabel}). Vui lòng kiểm tra kết nối mạng, đúng liên kết Năm ${issue.year} và quyền "Người xem có thể tải xuống".`;
+}
+
+function shouldEmitServerYearIssueOncePerDay(
+  bucket: Set<string>,
+  dateISO: string,
+  issue: ServerSheetYearIssue
+): boolean {
+  const key = `${dateISO}__${issue.year}__${issue.reason}`;
+  if (bucket.has(key)) return false;
+  // Prune old keys so set stays bounded
+  if (bucket.size > 120) bucket.clear();
+  bucket.add(key);
+  return true;
+}
+
 interface ServerPreSendSyncSummary {
   ran: boolean;
   sheetConfigured: boolean;
@@ -1782,6 +1902,7 @@ interface ServerPreSendSyncSummary {
   autoWrittenCount: number;
   updatedFromSheetCount: number;
   syncedMonthsCount: number;
+  yearIssues: ServerSheetYearIssue[];
 }
 
 async function syncRecentThreeDaysFromSheetForServer(
@@ -1826,27 +1947,83 @@ async function syncRecentThreeDaysFromSheetForServer(
     }
   }
 
-  const slices = Array.from(sliceMap.values());
-  const hasAnySheet = slices.some((s) =>
-    Boolean(resolveSpreadsheetId(resolveSheetUrlForYear(settings, s.year)))
-  );
-  if (!hasAnySheet) {
-    return {
-      ran: false,
-      sheetConfigured: false,
-      sheetReachable: false,
-      autoWrittenCount: 0,
-      updatedFromSheetCount: 0,
-      syncedMonthsCount: 0,
+  const yearIssues: ServerSheetYearIssue[] = [];
+  const pushYearIssue = (
+    year: number,
+    reason: ServerSheetYearIssueReason,
+    monthKey: string,
+    detectedYear?: number | null
+  ) => {
+    const existing = yearIssues.find((it) => it.year === year && it.reason === reason);
+    if (existing) {
+      if (!existing.monthKeys.includes(monthKey)) {
+        existing.monthKeys.push(monthKey);
+        existing.message = buildServerYearIssueMessage(existing);
+      }
+      if (detectedYear && !existing.detectedYear) {
+        existing.detectedYear = detectedYear;
+        existing.message = buildServerYearIssueMessage(existing);
+      }
+      return;
+    }
+    const created: ServerSheetYearIssue = {
+      year,
+      reason,
+      detectedYear: detectedYear ?? null,
+      monthKeys: [monthKey],
+      message: "",
     };
-  }
+    created.message = buildServerYearIssueMessage(created);
+    yearIssues.push(created);
+  };
 
+  const slices = Array.from(sliceMap.values());
   const actorLabel =
     options?.actorLabel || "Hệ thống Tự động Đồng bộ (Trước khi gửi báo cáo)";
   const displayTime = vnNow.dateTimeLog;
   const startDateIso = targetISOs[0];
   const endDateIso = targetISOs[2];
   const dateRangeLabel = `${formatDateISOToVN(startDateIso)} – ${formatDateISOToVN(endDateIso)}`;
+
+  const hasAnySheet = slices.some((s) =>
+    Boolean(resolveSpreadsheetId(resolveSheetUrlForYear(settings, s.year)))
+  );
+  if (!hasAnySheet) {
+    for (const s of slices) {
+      pushYearIssue(s.year, "missing_year_link", s.monthKey);
+    }
+    const missingSummary = yearIssues.map((it) => it.message).join(" ");
+    await appendSyncHistoryEntryToDb({
+      id: `SRV-SYNC-NOLINK-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`,
+      timestamp: new Date().toISOString(),
+      displayTime,
+      trigger: "startup_3d_auto",
+      dateRangeLabel,
+      startDate: startDateIso,
+      endDate: endDateIso,
+      status: "error",
+      checkedCellsCount: 0,
+      autoWrittenCount: 0,
+      discrepancyCount: 0,
+      updatedFromSheetCount: 0,
+      savedToDatabase: false,
+      databaseNote: `Thiếu liên kết Google Sheet cho năm ${yearIssues.map((i) => i.year).join(", ")}`,
+      performedBy: actorLabel,
+      summary: missingSummary,
+      autoWrittenSamples: [],
+      discrepancies: [],
+    }).catch(() => {});
+
+    return {
+      ran: true,
+      sheetConfigured: false,
+      sheetReachable: false,
+      autoWrittenCount: 0,
+      updatedFromSheetCount: 0,
+      syncedMonthsCount: 0,
+      yearIssues,
+    };
+  }
 
   let checkedCellsCount = 0;
   let autoWrittenCount = 0;
@@ -1865,82 +2042,125 @@ async function syncRecentThreeDaysFromSheetForServer(
     }
 
     for (const [year, yearSlices] of slicesByYear.entries()) {
-      const sheetUrl = resolveSheetUrlForYear(settings, year);
-      const sheetId = resolveSpreadsheetId(sheetUrl);
-      if (!sheetId) {
-        yearSlices.forEach((s) => unreachableTabs.push(`${s.monthKey}/${year}`));
-        continue;
-      }
-
-      const probeCsv = await withTimeout(
-        fetchRawTabCsv(sheetId, "__cls_probe_nonexistent__"),
-        10000,
-        "Google Sheet probe"
-      );
-
-      for (const slice of yearSlices) {
-        const sheetItems = await withTimeout(
-          fetchSingleSheetTab(sheetUrl, slice.monthKey, probeCsv, year),
-          12000,
-          `Google Sheet ${slice.monthKey}/${year}`
-        );
-
-        if (!sheetItems || sheetItems.length === 0) {
-          unreachableTabs.push(`${slice.monthKey}/${year}`);
+      try {
+        const sheetUrl = resolveSheetUrlForYear(settings, year);
+        const sheetId = resolveSpreadsheetId(sheetUrl);
+        if (!sheetId) {
+          yearSlices.forEach((s) => {
+            unreachableTabs.push(`${s.monthKey}/${year} (chưa có link năm ${year})`);
+            pushYearIssue(year, "missing_year_link", s.monthKey);
+          });
           continue;
         }
 
-        syncedMonthsCount += 1;
-        const dbRaw = await loadReportArchiveMonthForServer(year, slice.monthNum);
-        const existingItems = dbRaw as unknown as ArchivedCaseReportItem[];
+        for (const slice of yearSlices) {
+          try {
+            const fetchRes = await withTimeout(
+              fetchReportSheetTabAuthoritative(sheetUrl, slice.monthKey, year),
+              20000,
+              `Google Sheet ${slice.monthKey}/${year}`
+            );
 
-        const diffRes = overwriteArchiveDaysFromSheet({
-          year,
-          monthNum: slice.monthNum,
-          monthKey: slice.monthKey,
-          existingItems,
-          sheetItems,
-          targetDays: slice.days,
-          actorLabel,
-          resolvedAtDisplay: displayTime,
-        });
+            if (!fetchRes.items || fetchRes.items.length === 0) {
+              const reason: ServerSheetYearIssueReason =
+                fetchRes.reason === "year_mismatch"
+                  ? "year_mismatch"
+                  : fetchRes.reason === "tab_not_found"
+                    ? "tab_not_found"
+                    : fetchRes.reason === "invalid_url"
+                      ? "missing_year_link"
+                      : "unreachable";
+              pushYearIssue(year, reason, slice.monthKey, fetchRes.detectedYear);
+              unreachableTabs.push(
+                reason === "year_mismatch" && fetchRes.detectedYear
+                  ? `${slice.monthKey}/${year} (link đang là Năm ${fetchRes.detectedYear})`
+                  : `${slice.monthKey}/${year}`
+              );
+              continue;
+            }
 
-        checkedCellsCount += diffRes.checkedCellsCount;
-        autoWrittenCount += diffRes.autoWrittenCount;
-        updatedFromSheetCount += diffRes.updatedFromSheetCount;
-        autoWrittenSamples.push(...diffRes.autoWrittenSamples);
-        overwrittenDiscrepancies.push(...diffRes.overwrittenDiscrepancies);
+            const sheetItems = fetchRes.items;
+            syncedMonthsCount += 1;
+            const dbRaw = await loadReportArchiveMonthForServer(year, slice.monthNum);
+            const existingItems = dbRaw as unknown as ArchivedCaseReportItem[];
 
-        const changedInMonth =
-          diffRes.autoWrittenCount > 0 ||
-          diffRes.updatedFromSheetCount > 0 ||
-          existingItems.length === 0;
-        if (changedInMonth) {
-          await upsertReportArchiveMonthFromServer(
-            year,
-            slice.monthNum,
-            slice.monthKey,
-            diffRes.merged
-          );
+            const diffRes = overwriteArchiveDaysFromSheet({
+              year,
+              monthNum: slice.monthNum,
+              monthKey: slice.monthKey,
+              existingItems,
+              sheetItems,
+              targetDays: slice.days,
+              actorLabel,
+              resolvedAtDisplay: displayTime,
+            });
+
+            checkedCellsCount += diffRes.checkedCellsCount;
+            autoWrittenCount += diffRes.autoWrittenCount;
+            updatedFromSheetCount += diffRes.updatedFromSheetCount;
+            autoWrittenSamples.push(...diffRes.autoWrittenSamples);
+            overwrittenDiscrepancies.push(...diffRes.overwrittenDiscrepancies);
+
+            const changedInMonth =
+              diffRes.autoWrittenCount > 0 ||
+              diffRes.updatedFromSheetCount > 0 ||
+              existingItems.length === 0;
+            if (changedInMonth) {
+              await upsertReportArchiveMonthFromServer(
+                year,
+                slice.monthNum,
+                slice.monthKey,
+                diffRes.merged
+              );
+            }
+          } catch (sliceErr: any) {
+            console.warn(
+              `[ScheduledAlerts] Slice sync error ${slice.monthKey}/${year}:`,
+              sliceErr?.message || sliceErr
+            );
+            pushYearIssue(year, "unreachable", slice.monthKey);
+            unreachableTabs.push(`${slice.monthKey}/${year}`);
+          }
         }
+      } catch (yearErr: any) {
+        console.warn(`[ScheduledAlerts] Year sync error ${year}:`, yearErr?.message || yearErr);
+        yearSlices.forEach((s) => {
+          pushYearIssue(year, "unreachable", s.monthKey);
+          unreachableTabs.push(`${s.monthKey}/${year}`);
+        });
       }
     }
 
     const totalChanges = autoWrittenCount + updatedFromSheetCount;
+    const hasCriticalYearIssue = yearIssues.some(
+      (i) => i.reason === "missing_year_link" || i.reason === "year_mismatch"
+    );
+    const hasAnyIssue = yearIssues.length > 0;
     const shouldLog =
-      Boolean(options?.recordHistoryAlways) || totalChanges > 0 || syncedMonthsCount === 0;
+      Boolean(options?.recordHistoryAlways) ||
+      totalChanges > 0 ||
+      syncedMonthsCount === 0 ||
+      hasAnyIssue;
 
     if (shouldLog) {
       const status: SyncHistoryEntry["status"] =
-        syncedMonthsCount === 0
+        syncedMonthsCount === 0 || hasAnyIssue
           ? "error"
           : totalChanges > 0
             ? "success"
             : "no_change";
 
       let summary = "";
-      if (syncedMonthsCount === 0) {
+      if (hasCriticalYearIssue) {
+        const issueMsg = yearIssues.map((it) => it.message).join(" ");
+        summary =
+          syncedMonthsCount > 0 && totalChanges > 0
+            ? `${issueMsg} (Các ngày còn lại đã cập nhật: ghi đè ${updatedFromSheetCount} mục, ghi mới ${autoWrittenCount} ô.)`
+            : issueMsg;
+      } else if (syncedMonthsCount === 0) {
         summary = `Cập nhật trước khi gửi báo cáo (${dateRangeLabel}): không đọc được tab Google Sheet (${unreachableTabs.join(", ")}).`;
+      } else if (hasAnyIssue) {
+        summary = `Cập nhật trước khi gửi báo cáo (${dateRangeLabel}) chưa hoàn tất: ${yearIssues.map((it) => it.message).join(" ")}`;
       } else if (updatedFromSheetCount > 0 && autoWrittenCount > 0) {
         summary = `Cập nhật 3 ngày gần nhất trước khi gửi báo cáo (${dateRangeLabel}): đã ghi đè ${updatedFromSheetCount} dịch vụ khác biệt (kèm dữ liệu gốc & thay thế) và ghi mới ${autoWrittenCount} ô để khớp 100% Google Sheet.`;
       } else if (updatedFromSheetCount > 0) {
@@ -1964,8 +2184,10 @@ async function syncRecentThreeDaysFromSheetForServer(
         autoWrittenCount,
         discrepancyCount: overwrittenDiscrepancies.length,
         updatedFromSheetCount,
-        savedToDatabase: true,
-        databaseNote: "Đã cập nhật & lưu cố định trên PostgreSQL trước khi gửi báo cáo",
+        savedToDatabase: !hasCriticalYearIssue && syncedMonthsCount > 0,
+        databaseNote: hasCriticalYearIssue
+          ? `Lỗi liên kết Google Sheet năm ${yearIssues.map((i) => i.year).join(", ")}`
+          : "Đã cập nhật & lưu cố định trên PostgreSQL trước khi gửi báo cáo",
         performedBy: actorLabel,
         summary,
         autoWrittenSamples: autoWrittenSamples.slice(0, 80),
@@ -1978,10 +2200,11 @@ async function syncRecentThreeDaysFromSheetForServer(
     return {
       ran: true,
       sheetConfigured: true,
-      sheetReachable: syncedMonthsCount > 0,
+      sheetReachable: syncedMonthsCount > 0 && !hasCriticalYearIssue,
       autoWrittenCount,
       updatedFromSheetCount,
       syncedMonthsCount,
+      yearIssues,
     };
   } catch (err: any) {
     console.warn("[ScheduledAlerts] Pre-send 3-day sync warning:", err?.message || err);
@@ -1992,6 +2215,7 @@ async function syncRecentThreeDaysFromSheetForServer(
       autoWrittenCount,
       updatedFromSheetCount,
       syncedMonthsCount,
+      yearIssues,
     };
   }
 }
@@ -2007,6 +2231,7 @@ async function loadArchiveMonthWithSheetSync(
   sourceLabel: string;
   dbReachable: boolean;
   sheetConfigured: boolean;
+  sheetIssue?: ServerSheetYearIssue;
 }> {
   const monthKey = `Tháng ${monthNum}`;
   const dbStatus = await loadReportArchiveMonthStatusForServer(year, monthNum);
@@ -2016,29 +2241,65 @@ async function loadArchiveMonthWithSheetSync(
   const sheetId = resolveSpreadsheetId(sheetUrl);
 
   if (!sheetId) {
+    const missingIssue: ServerSheetYearIssue = {
+      year,
+      reason: "missing_year_link",
+      detectedYear: null,
+      monthKeys: [monthKey],
+      message: buildServerYearIssueMessage({
+        year,
+        reason: "missing_year_link",
+        monthKeys: [monthKey],
+      }),
+    };
     return {
       items: dbItems,
-      sourceLabel: dbItems.length > 0 ? "Kho báo cáo PostgreSQL" : "Chưa cấu hình Google Sheet",
+      sourceLabel:
+        dbItems.length > 0
+          ? `Kho báo cáo PostgreSQL (Chưa gắn link Sheet Năm ${year})`
+          : `Chưa cấu hình Google Sheet Năm ${year}`,
       dbReachable: dbStatus.reachable,
       sheetConfigured: false,
+      sheetIssue: missingIssue,
     };
   }
 
+  let lastFetchIssue: ServerSheetYearIssue | undefined;
+
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const sheetItems = await withTimeout(
-        (async () => {
-          const probeCsv = await fetchRawTabCsv(sheetId, "__cls_probe_nonexistent__");
-          return fetchSingleSheetTab(sheetUrl, monthKey, probeCsv, year);
-        })(),
-        12000,
+      const fetchRes = await withTimeout(
+        fetchReportSheetTabAuthoritative(sheetUrl, monthKey, year),
+        25000,
         "Google Sheet sync"
       );
-      if (sheetItems && sheetItems.length > 0) {
-        const targetDays = focusDay
-          ? [Math.max(1, focusDay - 1), focusDay]
-          : Array.from({ length: 31 }, (_, i) => i + 1);
+      if (fetchRes.items && fetchRes.items.length > 0) {
+        const sheetItems = fetchRes.items;
         const vnNow = getVNNowParts();
+        const isCurrentVnMonth = year === vnNow.year && monthNum === vnNow.month;
+        let hasImpossibleFutureDays = false;
+        if (isCurrentVnMonth) {
+          const futureDaySet = new Set<number>();
+          for (const it of dbItems) {
+            for (const [dStr, cell] of Object.entries(it?.dailyData || {})) {
+              const d = Number(dStr);
+              if (
+                Number.isInteger(d) &&
+                d > vnNow.day + 1 &&
+                d <= 31 &&
+                hasRecordedCellValueServer(cell)
+              ) {
+                futureDaySet.add(d);
+              }
+            }
+          }
+          hasImpossibleFutureDays = futureDaySet.size >= 3;
+        }
+
+        const targetDays =
+          focusDay && !hasImpossibleFutureDays
+            ? [Math.max(1, focusDay - 1), focusDay]
+            : Array.from({ length: 31 }, (_, i) => i + 1);
         const res = overwriteArchiveDaysFromSheet({
           year,
           monthNum,
@@ -2063,6 +2324,33 @@ async function loadArchiveMonthWithSheetSync(
           sheetConfigured: true,
         };
       }
+
+      if (fetchRes.reason) {
+        const reason: ServerSheetYearIssueReason =
+          fetchRes.reason === "year_mismatch"
+            ? "year_mismatch"
+            : fetchRes.reason === "tab_not_found"
+              ? "tab_not_found"
+              : fetchRes.reason === "invalid_url"
+                ? "missing_year_link"
+                : "unreachable";
+        lastFetchIssue = {
+          year,
+          reason,
+          detectedYear: fetchRes.detectedYear ?? null,
+          monthKeys: [monthKey],
+          message: buildServerYearIssueMessage({
+            year,
+            reason,
+            detectedYear: fetchRes.detectedYear,
+            monthKeys: [monthKey],
+          }),
+        };
+        // Không cần retry nếu link đang trỏ sai năm hoặc không hợp lệ
+        if (reason === "year_mismatch" || reason === "missing_year_link") {
+          break;
+        }
+      }
     } catch (err: any) {
       console.warn(`[ScheduledAlerts] Google Sheet fetch warning (attempt ${attempt + 1}/2):`, err?.message);
     }
@@ -2074,11 +2362,14 @@ async function loadArchiveMonthWithSheetSync(
   return {
     items: dbItems,
     sourceLabel:
-      dbItems.length > 0
-        ? "Kho báo cáo PostgreSQL (Sheet không phản hồi)"
-        : "Không truy cập được Google Sheet",
+      lastFetchIssue?.reason === "year_mismatch"
+        ? `Sai năm liên kết Google Sheet (cần Năm ${year}${lastFetchIssue.detectedYear ? `, đang trỏ Năm ${lastFetchIssue.detectedYear}` : ""})`
+        : dbItems.length > 0
+          ? "Kho báo cáo PostgreSQL (Sheet không phản hồi)"
+          : "Không truy cập được Google Sheet",
     dbReachable: dbStatus.reachable,
     sheetConfigured: true,
+    sheetIssue: lastFetchIssue,
   };
 }
 
@@ -2107,10 +2398,13 @@ function summarizeMonthDay(items: ArchivedCaseReportItem[], dayNum: number) {
   const serviceTotals: DayServiceSummary[] = [];
   const serviceByKey = new Map<string, DayServiceSummary>();
 
-  for (const item of items) {
+  const dedupedItems = deduplicateArchiveItemsServer(items);
+  for (const item of dedupedItems) {
     if (!item || !item.name || !isValidServiceName(item.name)) continue;
     const cat = item.category || "Khác";
-    const key = `${cat.trim().toLowerCase()}__${item.name.trim().toLowerCase()}`;
+    const key = normalizeSvcKeyServer(cat, item.name);
+    if (serviceByKey.has(key)) continue;
+
     const cell = item?.dailyData?.[dayNum];
     const isLt = Boolean(
       cell &&
@@ -2131,25 +2425,17 @@ function summarizeMonthDay(items: ArchivedCaseReportItem[], dayNum: number) {
     prevCat.total += rowTotal;
     byCategory.set(cat, prevCat);
 
-    const existingSvc = serviceByKey.get(key);
-    if (existingSvc) {
-      existingSvc.bh += bh;
-      existingSvc.nd += nd;
-      existingSvc.total += rowTotal;
-      existingSvc.isLt = existingSvc.isLt || isLt;
-    } else {
-      const entry: DayServiceSummary = {
-        key,
-        name: item.name.trim(),
-        category: cat,
-        bh,
-        nd,
-        total: rowTotal,
-        isLt,
-      };
-      serviceByKey.set(key, entry);
-      serviceTotals.push(entry);
-    }
+    const entry: DayServiceSummary = {
+      key,
+      name: item.name.trim(),
+      category: cat,
+      bh,
+      nd,
+      total: rowTotal,
+      isLt,
+    };
+    serviceByKey.set(key, entry);
+    serviceTotals.push(entry);
   }
 
   const totalCases = totalBh + totalNd;
@@ -2195,7 +2481,7 @@ function computeMonthAverageToDay(items: ArchivedCaseReportItem[], maxDay: numbe
 } {
   let monthTotal = 0;
   const activeDaySet = new Set<number>();
-  for (const item of items) {
+  for (const item of deduplicateArchiveItemsServer(items)) {
     for (const [dStr, cell] of Object.entries(item.dailyData || {})) {
       const d = parseInt(dStr, 10);
       if (!Number.isInteger(d) || d < 1 || d > maxDay) continue;
@@ -2413,6 +2699,17 @@ async function computeServiceReportBundle(
   lines.push(`📅 Ngày báo cáo: **${dateVN}** (${weekday})`);
   lines.push(`👤 Đồng bộ từ: ${syncOriginLabel}`);
   lines.push(`━━━━━━━━━━━━━━━━━━━━━━`);
+
+  if (
+    primaryMonth.sheetIssue?.reason === "missing_year_link" ||
+    primaryMonth.sheetIssue?.reason === "year_mismatch"
+  ) {
+    lines.push(
+      `🚨 **CẢNH BÁO LIÊN KẾT GOOGLE SHEET NĂM ${yYear}**`
+    );
+    lines.push(`• ${primaryMonth.sheetIssue.message}`);
+    lines.push(`━━━━━━━━━━━━━━━━━━━━━━`);
+  }
 
   if (summary.totalCases === 0 && !hasPrevBaseline) {
     lines.push(
@@ -4712,7 +5009,38 @@ export async function executeScheduledAlertRule(params: {
     allowGlobalContextMutation: true,
   });
 
-  if (
+  const criticalYearIssues = preSyncSummary.yearIssues.filter(
+    (i) => i.reason === "missing_year_link" || i.reason === "year_mismatch"
+  );
+
+  if (criticalYearIssues.length > 0) {
+    preview.dataSourceNotes = Array.from(
+      new Set([
+        ...preview.dataSourceNotes,
+        ...criticalYearIssues.map((i) => i.message),
+      ])
+    );
+
+    // Gửi thông báo In-App một lần/ngày/năm/lý do để quản trị viên biết cần cập nhật liên kết năm mới
+    for (const issue of criticalYearIssues) {
+      if (shouldEmitServerYearIssueOncePerDay(serverYearIssueInAppNotified, vnNow.dateISO, issue)) {
+        const yearAlertNotif: NotificationLog = {
+          id: `YR-SHEET-${issue.year}-${Date.now().toString().slice(-6)}`,
+          recipient: "Quản trị & Tổ Thống kê CLS",
+          targetAddress: "In-App / Cấu hình hệ thống",
+          title:
+            issue.reason === "year_mismatch"
+              ? `Sai năm liên kết Google Sheet (Năm ${issue.year})`
+              : `Cần cập nhật liên kết Google Sheet Năm ${issue.year}`,
+          content: issue.message,
+          channel: "In-App",
+          status: "Đã gửi",
+          sentAt: vnNow.dateTimeLog,
+        };
+        await appendSystemNotificationToDb(yearAlertNotif).catch(() => {});
+      }
+    }
+  } else if (
     preSyncSummary.sheetConfigured &&
     (preSyncSummary.updatedFromSheetCount > 0 || preSyncSummary.autoWrittenCount > 0)
   ) {
@@ -4767,6 +5095,26 @@ export async function executeScheduledAlertRule(params: {
         messageCount = sendRes?.messageCount || 1;
       } catch (err: any) {
         errors.push(`Lỗi Telegram: ${err?.message || "Không thể gửi tin nhắn"}`);
+      }
+    }
+  }
+
+  // Nếu không phải báo cáo số ca (vd: nhắc việc/trực) hoặc gửi Telegram không kèm cảnh báo,
+  // gửi thêm 1 cảnh báo ngắn gọn 1 lần/ngày qua Telegram khi chuyển sang năm mới bị thiếu/sai link Sheet.
+  if (
+    criticalYearIssues.length > 0 &&
+    !isServiceRule &&
+    effectiveToken &&
+    effectiveChatId &&
+    params.triggerMode === "auto_schedule"
+  ) {
+    for (const issue of criticalYearIssues) {
+      if (shouldEmitServerYearIssueOncePerDay(serverYearIssueTelegramNotified, vnNow.dateISO, issue)) {
+        const tgAlert = [
+          `🚨 **CẢNH BÁO TỰ ĐỘNG CẬP NHẬT SỐ LIỆU — NĂM ${issue.year}**`,
+          `• ${issue.message}`,
+        ].join("\n");
+        await telegramManager.sendMessage(effectiveChatId, tgAlert, effectiveToken).catch(() => {});
       }
     }
   }

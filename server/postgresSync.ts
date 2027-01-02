@@ -2381,6 +2381,10 @@ const LOGIN_RATE_MAX_PAIR = 10;
 const LOGIN_RATE_MAX_IP = 30;
 const LOGIN_RATE_MAX_ID = 20;
 const authFailureTracker = new Map<string, { count: number; resetAt: number }>();
+const resetRequestIpTracker = new Map<string, { count: number; resetAt: number }>();
+const RESET_REQUEST_IP_WINDOW_MS = 10 * 60 * 1000;
+const RESET_REQUEST_IP_MAX = 5;
+const RESET_REQUEST_ACCOUNT_COOLDOWN_MS = 5 * 60 * 1000;
 
 export interface AuthRateDescriptor {
   pairKey: string;
@@ -2718,6 +2722,18 @@ const RBAC_GUARDED_BUCKETS = new Set<string>([
   "sync_history",
   "integration_endpoints",
   "integration_payloads",
+  "tasks",
+  "documents",
+  "notifications",
+  "shifts",
+  "work_task_rows",
+  "meetings",
+  "meeting_items",
+  "messages",
+  "channels",
+  "announcements",
+  "training_courses",
+  "equipment_duration_defaults",
 ]);
 
 const SETTINGS_NON_PRIVILEGED_KEYS = [
@@ -2826,9 +2842,7 @@ async function resolveServerRbacContext(
     ? matchedDbUser
     : users.length === 0 && (session.userId === "USR-ADMIN" || session.role === "Admin")
       ? { id: session.userId, name: session.name, role: "Admin", managementLevel: "admin" }
-      : session.userId === "USR-ADMIN"
-        ? { id: "USR-ADMIN", name: session.name || "Admin", role: "Admin", managementLevel: "admin" }
-        : null;
+      : null;
 
   const actorAccess = resolveEffectiveUserAccess(effectiveUser, staffProfiles, departments, rooms);
 
@@ -3579,6 +3593,269 @@ export function evaluateBucketRbacPolicy(params: {
     return { allowed: true };
   }
 
+  const isManagerOrHigher =
+    actorAccess.isDepartmentWide ||
+    actorAccess.tier !== "staff" ||
+    Boolean(actorAccess.permissions.canConfigureRBAC);
+  const actorNameNorm = String(actorAccess.userName || "")
+    .normalize("NFC")
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim();
+  const isSelfIdOrName = (record: Record<string, unknown>, idKeys: string[], nameKeys: string[] = []): boolean => {
+    for (const k of idKeys) {
+      const val = typeof record[k] === "string" ? String(record[k]).trim() : "";
+      if (val && val === sessionUserId) return true;
+    }
+    if (actorNameNorm) {
+      for (const k of nameKeys) {
+        const val = typeof record[k] === "string"
+          ? String(record[k]).normalize("NFC").toLowerCase().replace(/\s+/g, " ").trim()
+          : "";
+        if (val && val === actorNameNorm) return true;
+      }
+    }
+    return false;
+  };
+  const buildIdMap = (items: Record<string, unknown>[], bucket: string) => {
+    const map = new Map<string, Record<string, unknown>>();
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      if (!item || typeof item !== "object") continue;
+      map.set(extractEntityRecordId(bucket, item, i), item);
+    }
+    return map;
+  };
+
+  if (
+    bucketKey === "announcements" ||
+    bucketKey === "equipment_duration_defaults" ||
+    bucketKey === "training_courses" ||
+    bucketKey === "documents"
+  ) {
+    if (stableStringify(prevItems) === stableStringify(safeItems)) {
+      return { allowed: true };
+    }
+    if (!isManagerOrHigher) {
+      return {
+        allowed: false,
+        status: 403,
+        error: `Chỉ Quản trị viên hoặc cấp Quản lý mới có quyền thêm, sửa hoặc xóa dữ liệu trong phân hệ "${bucketKey}".`,
+      };
+    }
+    return { allowed: true };
+  }
+
+  if (bucketKey === "meetings" || bucketKey === "meeting_items" || bucketKey === "channels") {
+    if (isManagerOrHigher || stableStringify(prevItems) === stableStringify(safeItems)) {
+      return { allowed: true };
+    }
+    const prevById = buildIdMap(prevItems, bucketKey);
+    const nextById = buildIdMap(safeItems, bucketKey);
+    const ownerIdKeys = ["creatorId", "createdBy", "createdById", "ownerId", "assigneeId", "authorId", "userId"];
+    const ownerNameKeys = ["creatorName", "creator", "ownerName", "assignee", "authorName"];
+
+    for (const [id, nextRec] of nextById.entries()) {
+      const prevRec = prevById.get(id);
+      if (prevRec && stableStringify(prevRec) === stableStringify(nextRec)) continue;
+      if (!prevRec) {
+        if (!isSelfIdOrName(nextRec, ownerIdKeys, ownerNameKeys)) {
+          const hasAnyOwner = ownerIdKeys.some((k) => Boolean(nextRec[k]));
+          if (hasAnyOwner) {
+            return {
+              allowed: false,
+              status: 403,
+              error: `Bạn không có quyền tạo dữ liệu thay mặt nhân sự khác trong "${bucketKey}".`,
+            };
+          }
+        }
+        continue;
+      }
+      if (!isSelfIdOrName(prevRec, ownerIdKeys, ownerNameKeys)) {
+        return {
+          allowed: false,
+          status: 403,
+          error: `Bạn không có quyền chỉnh sửa mục của nhân sự khác trong "${bucketKey}".`,
+        };
+      }
+    }
+    for (const [id, prevRec] of prevById.entries()) {
+      if (!nextById.has(id) && !isSelfIdOrName(prevRec, ownerIdKeys, ownerNameKeys)) {
+        return {
+          allowed: false,
+          status: 403,
+          error: `Bạn không có quyền xóa mục của nhân sự khác trong "${bucketKey}".`,
+        };
+      }
+    }
+    return { allowed: true };
+  }
+
+  if (bucketKey === "messages") {
+    if (isManagerOrHigher || stableStringify(prevItems) === stableStringify(safeItems)) {
+      return { allowed: true };
+    }
+    const prevById = buildIdMap(prevItems, bucketKey);
+    const nextById = buildIdMap(safeItems, bucketKey);
+    const REACTION_READ_KEYS = ["reactions", "readBy", "seenBy", "updatedAt"];
+
+    for (const [id, nextMsg] of nextById.entries()) {
+      const prevMsg = prevById.get(id);
+      if (prevMsg && stableStringify(prevMsg) === stableStringify(nextMsg)) continue;
+      if (!prevMsg) {
+        const senderId = typeof nextMsg.senderId === "string" ? nextMsg.senderId.trim() : "";
+        if (senderId && senderId !== sessionUserId) {
+          return {
+            allowed: false,
+            status: 403,
+            error: "Bạn không thể gửi tin nhắn mạo danh tài khoản khác.",
+          };
+        }
+        continue;
+      }
+      const isOwnMsg = isSelfIdOrName(prevMsg, ["senderId", "userId"], ["senderName"]);
+      if (isOwnMsg) continue;
+      const onlyReactionsChanged =
+        stableStringify(stripObjectKeys(prevMsg, REACTION_READ_KEYS)) ===
+        stableStringify(stripObjectKeys(nextMsg, REACTION_READ_KEYS));
+      if (!onlyReactionsChanged) {
+        return {
+          allowed: false,
+          status: 403,
+          error: "Bạn không có quyền chỉnh sửa nội dung tin nhắn của người khác.",
+        };
+      }
+    }
+    for (const [id, prevMsg] of prevById.entries()) {
+      if (!nextById.has(id) && !isSelfIdOrName(prevMsg, ["senderId", "userId"], ["senderName"])) {
+        return {
+          allowed: false,
+          status: 403,
+          error: "Bạn không có quyền xóa tin nhắn của người khác.",
+        };
+      }
+    }
+    return { allowed: true };
+  }
+
+  if (bucketKey === "notifications") {
+    if (isManagerOrHigher || stableStringify(prevItems) === stableStringify(safeItems)) {
+      return { allowed: true };
+    }
+    const prevById = buildIdMap(prevItems, bucketKey);
+    const nextById = buildIdMap(safeItems, bucketKey);
+    const READ_KEYS = ["isRead", "read", "readBy", "readAt", "updatedAt"];
+
+    for (const [id, nextNote] of nextById.entries()) {
+      const prevNote = prevById.get(id);
+      if (!prevNote || stableStringify(prevNote) === stableStringify(nextNote)) continue;
+      const isOwn = isSelfIdOrName(prevNote, ["userId", "targetUserId", "recipientId"], []);
+      if (isOwn) continue;
+      const onlyReadStateChanged =
+        stableStringify(stripObjectKeys(prevNote, READ_KEYS)) ===
+        stableStringify(stripObjectKeys(nextNote, READ_KEYS));
+      if (!onlyReadStateChanged) {
+        return {
+          allowed: false,
+          status: 403,
+          error: "Bạn không có quyền sửa nội dung thông báo của người khác.",
+        };
+      }
+    }
+    for (const [id, prevNote] of prevById.entries()) {
+      if (!nextById.has(id)) {
+        const isOwn = isSelfIdOrName(prevNote, ["userId", "targetUserId", "recipientId"], []);
+        if (!isOwn) {
+          return {
+            allowed: false,
+            status: 403,
+            error: "Bạn không có quyền xóa thông báo của hệ thống hoặc người khác.",
+          };
+        }
+      }
+    }
+    return { allowed: true };
+  }
+
+  if (bucketKey === "tasks" || bucketKey === "work_task_rows") {
+    if (isManagerOrHigher || stableStringify(prevItems) === stableStringify(safeItems)) {
+      return { allowed: true };
+    }
+    const prevById = buildIdMap(prevItems, bucketKey);
+    const nextById = buildIdMap(safeItems, bucketKey);
+    const ownerIdKeys = ["assigneeId", "creatorId", "createdById", "ownerId", "userId"];
+    const ownerNameKeys = ["assignee", "creator", "creatorName", "staffName"];
+
+    for (const [id, nextTask] of nextById.entries()) {
+      const prevTask = prevById.get(id);
+      if (!prevTask || stableStringify(prevTask) === stableStringify(nextTask)) continue;
+      if (!isSelfIdOrName(prevTask, ownerIdKeys, ownerNameKeys)) {
+        return {
+          allowed: false,
+          status: 403,
+          error: "Bạn chỉ có quyền cập nhật công việc được giao cho mình hoặc do mình tạo.",
+        };
+      }
+    }
+    for (const [id, prevTask] of prevById.entries()) {
+      if (!nextById.has(id) && !isSelfIdOrName(prevTask, ["creatorId", "createdById", "ownerId", "userId"], ["creator", "creatorName"])) {
+        return {
+          allowed: false,
+          status: 403,
+          error: "Chỉ Quản trị viên, Quản lý hoặc người tạo mới có quyền xóa công việc này.",
+        };
+      }
+    }
+    return { allowed: true };
+  }
+
+  if (bucketKey === "shifts") {
+    if (isManagerOrHigher || stableStringify(prevItems) === stableStringify(safeItems)) {
+      return { allowed: true };
+    }
+    const prevById = buildIdMap(prevItems, bucketKey);
+    const nextById = buildIdMap(safeItems, bucketKey);
+    const SWAP_SAFE_KEYS = ["swapRequest", "swapStatus", "swapWithUserId", "swapNote", "note", "updatedAt"];
+    const shiftOwnerIds = ["userId", "staffId", "employeeId", "assignedUserId"];
+    const shiftOwnerNames = ["staffName", "employeeName", "userName"];
+
+    for (const [id, nextShift] of nextById.entries()) {
+      const prevShift = prevById.get(id);
+      if (prevShift && stableStringify(prevShift) === stableStringify(nextShift)) continue;
+      if (!prevShift) {
+        if (!isSelfIdOrName(nextShift, shiftOwnerIds, shiftOwnerNames)) {
+          return {
+            allowed: false,
+            status: 403,
+            error: "Chỉ Quản trị viên hoặc Quản lý mới có quyền phân công lịch trực cho nhân sự khác.",
+          };
+        }
+        continue;
+      }
+      if (isSelfIdOrName(prevShift, shiftOwnerIds, shiftOwnerNames)) continue;
+      const onlySwapChanged =
+        stableStringify(stripObjectKeys(prevShift, SWAP_SAFE_KEYS)) ===
+        stableStringify(stripObjectKeys(nextShift, SWAP_SAFE_KEYS));
+      if (!onlySwapChanged) {
+        return {
+          allowed: false,
+          status: 403,
+          error: "Bạn không có quyền chỉnh sửa lịch trực của nhân sự khác.",
+        };
+      }
+    }
+    for (const [id, prevShift] of prevById.entries()) {
+      if (!nextById.has(id) && !isSelfIdOrName(prevShift, shiftOwnerIds, shiftOwnerNames)) {
+        return {
+          allowed: false,
+          status: 403,
+          error: "Chỉ Quản trị viên hoặc Quản lý mới có quyền xóa lịch trực của nhân sự khác.",
+        };
+      }
+    }
+    return { allowed: true };
+  }
+
   return { allowed: true };
 }
 
@@ -3881,9 +4158,151 @@ function sanitizeReportCellValue(val: unknown): number | "LT" {
   return Math.min(1_000_000, Math.round(num));
 }
 
+function normalizeArchiveTextKey(raw: unknown): string {
+  return String(raw ?? "")
+    .normalize("NFC")
+    .replace(/[\u00A0\u200B-\u200D\uFEFF]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+}
+
+function hasArchiveCellValue(cell: unknown): boolean {
+  if (!cell || typeof cell !== "object" || Array.isArray(cell)) return false;
+  const c = cell as Record<string, unknown>;
+  const bhStr = String(c.bh ?? "").trim().toUpperCase();
+  const ndStr = String(c.nd ?? "").trim().toUpperCase();
+  if (bhStr === "LT" || ndStr === "LT") return true;
+  return Number(c.bh || 0) > 0 || Number(c.nd || 0) > 0;
+}
+
+/**
+ * Deduplicates report archive JSON records by (category, name) and exact normalized service name.
+ * Never sums duplicate rows: prefers manual locks, then newer lastSyncedAt, then non-empty cells.
+ */
+function deduplicateReportArchiveRecords(rawItems: unknown): Record<string, unknown>[] {
+  if (!Array.isArray(rawItems) || rawItems.length === 0) return [];
+
+  const byFullKey = new Map<string, Record<string, unknown>>();
+  const byNameKey = new Map<string, Record<string, unknown>>();
+  const ordered: Record<string, unknown>[] = [];
+
+  const countRecorded = (it: Record<string, unknown>): number => {
+    const daily = it.dailyData;
+    if (!daily || typeof daily !== "object" || Array.isArray(daily)) return 0;
+    return Object.values(daily as Record<string, unknown>).filter(hasArchiveCellValue).length;
+  };
+
+  for (const raw of rawItems) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+    const item = raw as Record<string, unknown>;
+    const rawName = String(item.name || "").trim();
+    if (!rawName) continue;
+    const rawCat = String(item.category || "Khác").trim() || "Khác";
+    const fullKey = `${normalizeArchiveTextKey(rawCat)}___${normalizeArchiveTextKey(rawName)}`;
+    const nameKey = normalizeArchiveTextKey(rawName);
+    const existing = byFullKey.get(fullKey) || byNameKey.get(nameKey);
+
+    const incomingDaily =
+      item.dailyData && typeof item.dailyData === "object" && !Array.isArray(item.dailyData)
+        ? (item.dailyData as Record<string, Record<string, unknown>>)
+        : {};
+    const incomingManual =
+      item.manualDays && typeof item.manualDays === "object" && !Array.isArray(item.manualDays)
+        ? (item.manualDays as Record<string, unknown>)
+        : {};
+
+    if (!existing) {
+      const cloned: Record<string, unknown> = {
+        ...item,
+        category: rawCat,
+        name: rawName,
+        dailyData: { ...incomingDaily },
+      };
+      if (Object.keys(incomingManual).length > 0) {
+        cloned.manualDays = { ...incomingManual };
+      }
+      byFullKey.set(fullKey, cloned);
+      byNameKey.set(nameKey, cloned);
+      ordered.push(cloned);
+      continue;
+    }
+
+    const existingTs = typeof existing.lastSyncedAt === "string" ? Date.parse(existing.lastSyncedAt) || 0 : 0;
+    const incomingTs = typeof item.lastSyncedAt === "string" ? Date.parse(item.lastSyncedAt) || 0 : 0;
+    const preferIncoming =
+      incomingTs !== existingTs
+        ? incomingTs > existingTs
+        : countRecorded(item) > countRecorded(existing);
+
+    const existingCatIsGeneric = normalizeArchiveTextKey(existing.category) === "khác" || !existing.category;
+    const incomingCatIsGeneric = normalizeArchiveTextKey(rawCat) === "khác";
+    if (existingCatIsGeneric && !incomingCatIsGeneric) {
+      existing.category = rawCat;
+      byFullKey.set(`${normalizeArchiveTextKey(rawCat)}___${nameKey}`, existing);
+    }
+
+    const existingId = String(existing.id || "");
+    const incomingId = String(item.id || "");
+    if (!existingId.startsWith("svc__") && incomingId.startsWith("svc__")) {
+      existing.id = incomingId;
+    }
+
+    const mergedDaily: Record<string, Record<string, unknown>> = {
+      ...((existing.dailyData && typeof existing.dailyData === "object" && !Array.isArray(existing.dailyData)
+        ? existing.dailyData
+        : {}) as Record<string, Record<string, unknown>>),
+    };
+    const mergedManual: Record<string, unknown> = {
+      ...((existing.manualDays && typeof existing.manualDays === "object" && !Array.isArray(existing.manualDays)
+        ? existing.manualDays
+        : {}) as Record<string, unknown>),
+    };
+
+    for (const [dKey, val] of Object.entries(incomingDaily)) {
+      const dayNum = Number(dKey);
+      if (!Number.isInteger(dayNum) || dayNum < 1 || dayNum > 31) continue;
+      if (!val || typeof val !== "object" || Array.isArray(val)) continue;
+      const curVal = mergedDaily[String(dayNum)];
+      const curHas = hasArchiveCellValue(curVal);
+      const nextHas = hasArchiveCellValue(val);
+      const curManual = Boolean(mergedManual[String(dayNum)]);
+      const nextManual = Boolean(incomingManual[String(dayNum)]);
+
+      if (nextManual && !curManual) {
+        mergedDaily[String(dayNum)] = { ...val };
+        mergedManual[String(dayNum)] = incomingManual[String(dayNum)];
+      } else if (curManual === nextManual) {
+        if (preferIncoming ? nextHas || !curHas : nextHas && !curHas) {
+          mergedDaily[String(dayNum)] = { ...val };
+        }
+      }
+    }
+
+    for (const [dKey, mVal] of Object.entries(incomingManual)) {
+      if (mVal && !mergedManual[dKey]) {
+        mergedManual[dKey] = mVal;
+      }
+    }
+
+    existing.dailyData = mergedDaily;
+    if (Object.keys(mergedManual).length > 0) {
+      existing.manualDays = mergedManual;
+    } else {
+      delete existing.manualDays;
+    }
+    if (incomingTs > existingTs && typeof item.lastSyncedAt === "string") {
+      existing.lastSyncedAt = item.lastSyncedAt;
+    }
+    byFullKey.set(fullKey, existing);
+  }
+
+  return ordered;
+}
+
 function sanitizeReportArchiveItems(rawItems: unknown): Record<string, unknown>[] {
   if (!Array.isArray(rawItems)) return [];
-  return rawItems
+  const cleaned = rawItems
     .slice(0, 500)
     .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object" && !Array.isArray(item)))
     .map((item, idx) => {
@@ -3930,6 +4349,7 @@ function sanitizeReportArchiveItems(rawItems: unknown): Record<string, unknown>[
       }
       return out;
     });
+  return deduplicateReportArchiveRecords(cleaned);
 }
 
 export async function isSessionSystemAdmin(req: Request): Promise<boolean> {
@@ -4401,6 +4821,50 @@ export function validateUploadFileInput(input: {
     mimeType: cleanMime,
     scope,
     content,
+  };
+}
+
+const RESTRICTED_FILE_SCOPES = new Set<string>([
+  "certificates",
+  "private",
+  "hr",
+  "leave",
+  "attendance",
+  "admin",
+  "backup",
+]);
+
+export function evaluateFileBlobAccessPolicy(params: {
+  scope?: string | null;
+  uploaderId?: string | null;
+  actorUserId?: string | null;
+  actorStatus?: string | null;
+  actorIsSystemAdmin?: boolean;
+  actorIsDepartmentWide?: boolean;
+}): { allowed: true } | { allowed: false; status: number; error: string } {
+  if (String(params.actorStatus || "").trim().toLowerCase() === "inactive") {
+    return {
+      allowed: false,
+      status: 403,
+      error: "Tài khoản đã ngừng hoạt động, không thể truy cập tệp.",
+    };
+  }
+  const cleanScope = String(params.scope || "general").trim().toLowerCase();
+  if (!RESTRICTED_FILE_SCOPES.has(cleanScope)) {
+    return { allowed: true };
+  }
+  if (params.actorIsSystemAdmin || params.actorIsDepartmentWide) {
+    return { allowed: true };
+  }
+  const actorId = String(params.actorUserId || "").trim();
+  const ownerId = String(params.uploaderId || "").trim();
+  if (actorId && ownerId && actorId === ownerId) {
+    return { allowed: true };
+  }
+  return {
+    allowed: false,
+    status: 403,
+    error: "Bạn không có quyền truy cập tệp thuộc phạm vi nhạy cảm này.",
   };
 }
 
@@ -5315,16 +5779,24 @@ export function registerPostgresSyncRoutes(app: Express): void {
         error: "EXTERNAL_DATABASE_URL chưa được cấu hình.",
       });
     }
-    const email = String(req.body?.email || "").trim().toLowerCase();
+    const email = String(req.body?.email || "").trim().toLowerCase().slice(0, 160);
     const note = String(req.body?.note || "Yêu cầu khôi phục mật khẩu từ trang đăng nhập")
+      .replace(/[\u0000-\u001F\u007F]/g, " ")
       .trim()
       .slice(0, 200);
-    if (!email) {
-      return res.status(400).json({ success: false, error: "Vui lòng cung cấp email tài khoản." });
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) {
+      return res.status(400).json({ success: false, error: "Vui lòng cung cấp email tài khoản hợp lệ." });
     }
 
+    const clientIp = resolveTrustedClientIp(req);
+    const ipAllowed = consumeFixedWindowRateLimit(
+      resetRequestIpTracker,
+      `rr_ip::${clientIp}`,
+      RESET_REQUEST_IP_MAX,
+      RESET_REQUEST_IP_WINDOW_MS
+    );
     const rateKey = getAuthRateKey(req, `rr_${email}`);
-    if (checkAuthRateLimited(rateKey)) {
+    if (!ipAllowed || checkAuthRateLimited(rateKey)) {
       return res.status(429).json({
         success: false,
         error: "Quá nhiều yêu cầu. Vui lòng thử lại sau ít phút.",
@@ -5332,6 +5804,9 @@ export function registerPostgresSyncRoutes(app: Express): void {
     }
     recordAuthFailure(rateKey);
 
+    const startedAt = Date.now();
+    const uniformMessage =
+      "Nếu email tồn tại trong hệ thống, yêu cầu khôi phục mật khẩu đã được gửi tới Quản trị viên.";
     const client = await pool.connect();
     try {
       await ensureSchema(pool);
@@ -5343,40 +5818,59 @@ export function registerPostgresSyncRoutes(app: Express): void {
         ? (usersRes.rows[0].items as StaffLoginRecord[])
         : [];
       const idx = list.findIndex((u) => (u?.email || "").toLowerCase().trim() === email);
+      const nowMs = Date.now();
+      let didUpdate = false;
       if (idx >= 0) {
-        const nextUsers = [...list];
-        nextUsers[idx] = {
-          ...nextUsers[idx],
-          resetRequested: true,
-          resetRequestNote: note,
-        };
-        const nowMs = Date.now();
-        await client.query(
-          `UPDATE app_buckets SET items = $1::jsonb, updated_at_ms = $2, updated_at = NOW() WHERE bucket_key = 'users'`,
-          [JSON.stringify(nextUsers), nowMs]
-        );
-        await syncNormalizedRowsFromBucketInTx(
-          client,
-          "users",
-          nextUsers as Record<string, unknown>[],
-          "RESET_REQ",
-          "Password Reset Request",
-          nowMs,
-          false
-        );
-        await client.query("COMMIT");
-        broadcastPostgresChange(pool, {
-          type: "bucket",
-          key: "users",
-          updatedAtMs: nowMs,
-          actorId: "RESET_REQ",
-        });
+        const current = list[idx];
+        const lastReqAt =
+          typeof (current as Record<string, unknown>).resetRequestedAtMs === "number"
+            ? Number((current as Record<string, unknown>).resetRequestedAtMs)
+            : 0;
+        if (!current.resetRequested || nowMs - lastReqAt >= RESET_REQUEST_ACCOUNT_COOLDOWN_MS) {
+          const nextUsers = [...list];
+          nextUsers[idx] = {
+            ...current,
+            resetRequested: true,
+            resetRequestNote: note,
+            resetRequestedAtMs: nowMs,
+          };
+          await client.query(
+            `UPDATE app_buckets SET items = $1::jsonb, updated_at_ms = $2, updated_at = NOW() WHERE bucket_key = 'users'`,
+            [JSON.stringify(nextUsers), nowMs]
+          );
+          await syncNormalizedRowsFromBucketInTx(
+            client,
+            "users",
+            nextUsers as Record<string, unknown>[],
+            "RESET_REQ",
+            "Password Reset Request",
+            nowMs,
+            false
+          );
+          await client.query("COMMIT");
+          didUpdate = true;
+          broadcastPostgresChange(pool, {
+            type: "bucket",
+            key: "users",
+            updatedAtMs: nowMs,
+            actorId: "RESET_REQ",
+          });
+        } else {
+          await client.query("ROLLBACK");
+        }
       } else {
         await client.query("ROLLBACK");
       }
+
+      // Reduce timing discrepancy between existing and non-existing email lookups
+      const elapsed = Date.now() - startedAt;
+      if (!didUpdate && elapsed < 60) {
+        await new Promise((r) => setTimeout(r, 60 - elapsed));
+      }
+
       return res.json({
         success: true,
-        message: "Đã gửi yêu cầu khôi phục mật khẩu tới Admin. Vui lòng liên hệ Quản trị viên để nhận mật khẩu mới.",
+        message: uniformMessage,
       });
     } catch (err: any) {
       await client.query("ROLLBACK").catch(() => {});
@@ -5896,7 +6390,7 @@ export function registerPostgresSyncRoutes(app: Express): void {
             archiveKey: r.archive_key,
             year: Number(r.year),
             monthKey: r.month_key,
-            items: Array.isArray(r.items) ? r.items : [],
+            items: deduplicateReportArchiveRecords(r.items),
             updatedAtMs: Number(r.updated_at_ms || 0),
           }));
           serverReadCache.setAllArchives(mapped);
@@ -6140,7 +6634,7 @@ export function registerPostgresSyncRoutes(app: Express): void {
           archiveKey: row.archive_key,
           year: Number(row.year),
           monthKey: row.month_key,
-          items: Array.isArray(row.items) ? row.items : [],
+          items: deduplicateReportArchiveRecords(row.items),
           updatedAtMs: Number(row.updated_at_ms || 0),
         });
         dataTransferMonitor.recordDbRead({
@@ -6591,7 +7085,9 @@ export function registerPostgresSyncRoutes(app: Express): void {
           const archiveKey = String(arch.archiveKey || "").trim();
           const year = Number(arch.year);
           const monthKey = String(arch.monthKey || "").trim().slice(0, 24);
-          const safeItems = Array.isArray(arch.items) ? arch.items.slice(0, 500) : [];
+          const safeItems = deduplicateReportArchiveRecords(
+            Array.isArray(arch.items) ? arch.items.slice(0, 500) : []
+          );
           if (!ARCHIVE_KEY_REGEX.test(archiveKey) || !Number.isInteger(year) || !monthKey) continue;
 
           await client.query(
@@ -6854,7 +7350,7 @@ export function registerPostgresSyncRoutes(app: Express): void {
           archiveKey: r.archive_key,
           year: Number(r.year),
           monthKey: r.month_key,
-          items: Array.isArray(r.items) ? r.items : [],
+          items: deduplicateReportArchiveRecords(r.items),
           updatedAtMs: Number(r.updated_at_ms || 0),
         }));
       } else if (archiveMetaRes.rows.length > 0) {
@@ -6947,7 +7443,7 @@ export function registerPostgresSyncRoutes(app: Express): void {
             archiveKey: r.archive_key,
             year: Number(r.year),
             monthKey: r.month_key,
-            items: Array.isArray(r.items) ? r.items : [],
+            items: deduplicateReportArchiveRecords(r.items),
             updatedAtMs: Number(r.updated_at_ms || 0),
           }));
         }
@@ -7667,6 +8163,28 @@ export function registerPostgresSyncRoutes(app: Express): void {
       }
 
       const { meta, content } = found;
+      if (pool) {
+        const session = (req as AuthedRequest).pgSession;
+        if (!session) {
+          return res.status(401).json({ success: false, error: "Cần đăng nhập để truy cập tệp." });
+        }
+        const actorCtx = await resolveServerRbacContext(pool, session);
+        const accessCheck = evaluateFileBlobAccessPolicy({
+          scope: meta.scope,
+          uploaderId: meta.uploaderId,
+          actorUserId: actorCtx.actorAccess.userId || session.userId,
+          actorStatus: actorCtx.matchedDbUser?.status,
+          actorIsSystemAdmin: actorCtx.actorAccess.isSystemAdmin,
+          actorIsDepartmentWide: actorCtx.actorAccess.isDepartmentWide,
+        });
+        if (accessCheck.allowed === false) {
+          return res.status(accessCheck.status).json({
+            success: false,
+            error: accessCheck.error,
+          });
+        }
+      }
+
       const forceDownload = req.query.download === "1" || req.query.download === "true";
       const headers = resolveFileDownloadHeaders({
         filename: meta.filename,
@@ -8893,7 +9411,9 @@ export async function upsertReportArchiveMonthFromServer(
 
   try {
     await ensureSchema(pool);
-    const safeItems = Array.isArray(items) ? items.slice(0, 500) : [];
+    const safeItems = deduplicateReportArchiveRecords(
+      Array.isArray(items) ? items.slice(0, 500) : []
+    );
     const nowMs = Date.now();
     const client = await pool.connect();
     try {

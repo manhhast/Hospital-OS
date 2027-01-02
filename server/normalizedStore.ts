@@ -75,6 +75,28 @@ export interface CellUpdateInput {
   forceOverwrite?: boolean;
 }
 
+const normalizeReportServiceIdentity = (category: string, name: string): string => {
+  const cat = String(category || "Khác")
+    .normalize("NFC")
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim();
+  const nm = String(name || "")
+    .normalize("NFC")
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim();
+  return `${cat}__${nm}`;
+};
+
+const hasCellData = (cell?: { bh?: number | string; nd?: number | string }): boolean => {
+  if (!cell) return false;
+  const bhStr = String(cell.bh ?? "").trim().toUpperCase();
+  const ndStr = String(cell.nd ?? "").trim().toUpperCase();
+  if (bhStr === "LT" || ndStr === "LT") return true;
+  return Number(cell.bh || 0) > 0 || Number(cell.nd || 0) > 0;
+};
+
 export function decomposeReportItemsToRows(
   archiveKey: string,
   year: number,
@@ -87,17 +109,18 @@ export function decomposeReportItemsToRows(
 } {
   const services: NormalizedReportServiceRow[] = [];
   const cells: NormalizedReportCellRow[] = [];
+  const serviceByIdentity = new Map<string, NormalizedReportServiceRow>();
+  const cellByServiceDay = new Map<string, NormalizedReportCellRow>();
   const seenIds = new Set<string>();
 
   items.forEach((raw, idx) => {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
     const item = raw as Record<string, unknown>;
     const rawId = typeof item.id === "string" && item.id.trim() ? item.id.trim() : `srv_${idx}`;
-    const serviceId = seenIds.has(rawId) ? `${rawId}__${idx}` : rawId;
-    seenIds.add(serviceId);
-
     const category = typeof item.category === "string" ? item.category : "Khác";
-    const name = typeof item.name === "string" ? item.name : serviceId;
+    const name = typeof item.name === "string" ? item.name : rawId;
+    const identityKey = normalizeReportServiceIdentity(category, name);
+
     const manualDays =
       item.manualDays && typeof item.manualDays === "object" && !Array.isArray(item.manualDays)
         ? (item.manualDays as Record<string, boolean>)
@@ -122,18 +145,28 @@ export function decomposeReportItemsToRows(
       extraMeta[k] = v;
     }
 
-    services.push({
-      archiveKey,
-      year,
-      monthKey,
-      serviceId,
-      category,
-      name,
-      sortOrder: idx,
-      meta: extraMeta,
-      updatedAtMs: nowMs,
-      deletedAtMs: null,
-    });
+    let srvRow = serviceByIdentity.get(identityKey);
+    if (!srvRow) {
+      const serviceId = seenIds.has(rawId) ? `${rawId}__${idx}` : rawId;
+      seenIds.add(serviceId);
+      srvRow = {
+        archiveKey,
+        year,
+        monthKey,
+        serviceId,
+        category,
+        name,
+        sortOrder: idx,
+        meta: extraMeta,
+        updatedAtMs: nowMs,
+        deletedAtMs: null,
+      };
+      serviceByIdentity.set(identityKey, srvRow);
+      services.push(srvRow);
+    } else {
+      // Giữ metadata mới nhất nếu có bản ghi trùng lặp (category, name)
+      srvRow.meta = { ...srvRow.meta, ...extraMeta };
+    }
 
     const dailyData =
       item.dailyData && typeof item.dailyData === "object" && !Array.isArray(item.dailyData)
@@ -154,9 +187,11 @@ export function decomposeReportItemsToRows(
       const isManual = Boolean(manualDays[String(dayNum)]);
       const mInfo = manualMeta[String(dayNum)];
 
-      cells.push({
+      const cellMapKey = `${srvRow.serviceId}__${dayNum}`;
+      const existingCell = cellByServiceDay.get(cellMapKey);
+      const nextCell: NormalizedReportCellRow = {
         archiveKey,
-        serviceId,
+        serviceId: srvRow.serviceId,
         day: dayNum,
         bh,
         nd,
@@ -164,10 +199,20 @@ export function decomposeReportItemsToRows(
         manualBy: mInfo?.updatedBy || null,
         manualAt: mInfo?.updatedAt || null,
         updatedAtMs: nowMs,
-      });
+      };
+
+      if (!existingCell) {
+        cellByServiceDay.set(cellMapKey, nextCell);
+      } else if (
+        nextCell.isManual ||
+        (!existingCell.isManual && (hasCellData(nextCell) || !hasCellData(existingCell)))
+      ) {
+        cellByServiceDay.set(cellMapKey, nextCell);
+      }
     }
   });
 
+  cells.push(...cellByServiceDay.values());
   return { services, cells };
 }
 
@@ -182,16 +227,65 @@ export function composeReportItemsFromRows(
     cellsByService.set(c.serviceId, list);
   }
 
-  return [...services]
+  // Khử trùng theo (category, name) khi tái tạo JSON từ his_report_services:
+  // ưu tiên bản ghi mới hơn và tuyệt đối không nhân đôi số ca của cùng một dịch vụ.
+  const activeServices = [...services]
     .filter((s) => !s.deletedAtMs)
-    .sort((a, b) => a.sortOrder - b.sortOrder)
-    .map((srv) => {
-      const srvCells = cellsByService.get(srv.serviceId) || [];
+    .sort((a, b) => a.sortOrder - b.sortOrder);
+
+  const canonicalByIdentity = new Map<
+    string,
+    {
+      canonical: NormalizedReportServiceRow;
+      cellsByDay: Map<number, NormalizedReportCellRow>;
+    }
+  >();
+
+  for (const srv of activeServices) {
+    const identityKey = normalizeReportServiceIdentity(srv.category, srv.name);
+    const srvCells = cellsByService.get(srv.serviceId) || [];
+    const existingGroup = canonicalByIdentity.get(identityKey);
+
+    if (!existingGroup) {
+      const cellsByDay = new Map<number, NormalizedReportCellRow>();
+      for (const c of srvCells) {
+        cellsByDay.set(c.day, c);
+      }
+      canonicalByIdentity.set(identityKey, { canonical: srv, cellsByDay });
+    } else {
+      const useNewCanonical = srv.updatedAtMs > existingGroup.canonical.updatedAtMs;
+      if (useNewCanonical) {
+        existingGroup.canonical = srv;
+      }
+      for (const c of srvCells) {
+        const prevCell = existingGroup.cellsByDay.get(c.day);
+        if (!prevCell) {
+          existingGroup.cellsByDay.set(c.day, c);
+          continue;
+        }
+        if (c.isManual && !prevCell.isManual) {
+          existingGroup.cellsByDay.set(c.day, c);
+        } else if (c.isManual === prevCell.isManual) {
+          if (c.updatedAtMs > prevCell.updatedAtMs) {
+            existingGroup.cellsByDay.set(c.day, c);
+          } else if (c.updatedAtMs === prevCell.updatedAtMs && hasCellData(c) && !hasCellData(prevCell)) {
+            existingGroup.cellsByDay.set(c.day, c);
+          }
+        }
+      }
+    }
+  }
+
+  return Array.from(canonicalByIdentity.values())
+    .sort((a, b) => a.canonical.sortOrder - b.canonical.sortOrder)
+    .map(({ canonical: srv, cellsByDay }) => {
       const dailyData: Record<number, { bh: number | string; nd: number | string }> = {};
       const manualDays: Record<number, boolean> = {};
       const manualMeta: Record<number, { updatedAt: string; updatedBy: string }> = {};
 
-      for (const c of srvCells) {
+      const sortedDays = Array.from(cellsByDay.keys()).sort((a, b) => a - b);
+      for (const d of sortedDays) {
+        const c = cellsByDay.get(d)!;
         dailyData[c.day] = { bh: c.bh, nd: c.nd };
         if (c.isManual) {
           manualDays[c.day] = true;
@@ -611,6 +705,21 @@ export async function upsertReportCellsAndRebuildArchiveInTx(
     const cell = cells[i];
     if (!cell.serviceId || !Number.isInteger(cell.day) || cell.day < 1 || cell.day > 31) continue;
 
+    const cellCategory = cell.category || "Khác";
+    const cellName = cell.name || cell.serviceId;
+
+    // Xóa mềm mọi bản ghi dịch vụ cũ bị trùng (category, name) nhưng khác service_id (do ID ngẫu nhiên trước đây)
+    await client.query(
+      `UPDATE his_report_services
+       SET deleted_at_ms = $4, updated_at_ms = $4
+       WHERE archive_key = $1
+         AND deleted_at_ms IS NULL
+         AND service_id <> $2
+         AND LOWER(BTRIM(category)) = LOWER(BTRIM($3))
+         AND LOWER(BTRIM(name)) = LOWER(BTRIM($5))`,
+      [archiveKey, cell.serviceId, cellCategory, nowMs, cellName]
+    );
+
     await client.query(
       `INSERT INTO his_report_services (
          archive_key, year, month_key, service_id, category, name, sort_order, meta, updated_at_ms, deleted_at_ms
@@ -627,8 +736,8 @@ export async function upsertReportCellsAndRebuildArchiveInTx(
         year,
         monthKey,
         cell.serviceId,
-        cell.category || "Khác",
-        cell.name || cell.serviceId,
+        cellCategory,
+        cellName,
         cell.sortOrder ?? 999 + i,
         nowMs,
       ]

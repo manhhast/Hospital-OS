@@ -635,6 +635,14 @@ async function resolveWeeklyRosterActor(req: Request): Promise<{
   };
 }
 
+function normalizeRosterActorName(name: string): string {
+  return String(name || "")
+    .normalize("NFC")
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 function sendError(res: Response, err: unknown, fallback: string) {
   const statusCode =
     typeof (err as { statusCode?: number })?.statusCode === "number"
@@ -805,6 +813,15 @@ export function registerWeeklyRosterRoutes(app: Express): void {
       }
 
       const payload = validation.payload;
+      if (
+        !actor.canEditConfig &&
+        normalizeRosterActorName(payload.employeeName) !== normalizeRosterActorName(actor.actorName)
+      ) {
+        return res.status(403).json({
+          success: false,
+          error: "Bạn chỉ có quyền đăng ký lịch làm việc của chính mình. Quản trị viên hoặc Lãnh đạo khoa mới được chỉnh sửa lịch của nhân sự khác.",
+        });
+      }
       const pool = getSharedPgPool();
       const store = await loadStoreState(pool);
 
@@ -880,6 +897,12 @@ export function registerWeeklyRosterRoutes(app: Express): void {
   app.post("/api/weekly-roster/submit-batch", requireAppAuth, async (req: Request, res: Response) => {
     try {
       const actor = await resolveWeeklyRosterActor(req);
+      if (!actor.canEditConfig) {
+        return res.status(403).json({
+          success: false,
+          error: "Chỉ Quản trị viên hoặc Lãnh đạo khoa mới có quyền cập nhật hàng loạt lịch làm việc.",
+        });
+      }
       const rawItems = (req.body as { items?: unknown })?.items;
       if (!Array.isArray(rawItems) || rawItems.length === 0 || rawItems.length > 200) {
         return res.status(400).json({
@@ -1003,7 +1026,13 @@ export function registerWeeklyRosterRoutes(app: Express): void {
 
   app.post("/api/weekly-roster/reset", requireAppAuth, async (req: Request, res: Response) => {
     try {
-      await resolveWeeklyRosterActor(req);
+      const actor = await resolveWeeklyRosterActor(req);
+      if (!actor.canEditConfig) {
+        return res.status(403).json({
+          success: false,
+          error: "Chỉ Quản trị viên hoặc Lãnh đạo khoa mới có quyền khôi phục dữ liệu gốc của bảng lịch.",
+        });
+      }
       const rawSheetName = String((req.body as { sheetName?: unknown })?.sheetName || "")
         .replace(/[\u0000-\u001F\u007F]/g, "")
         .trim();
@@ -1048,6 +1077,12 @@ export function registerWeeklyRosterRoutes(app: Express): void {
   app.post("/api/weekly-roster/sync-google", requireAppAuth, async (req: Request, res: Response) => {
     try {
       const actor = await resolveWeeklyRosterActor(req);
+      if (!actor.canEditConfig) {
+        return res.status(403).json({
+          success: false,
+          error: "Chỉ Quản trị viên hoặc Lãnh đạo khoa mới có quyền đồng bộ bảng lịch làm việc lên Google Sheet.",
+        });
+      }
       const body = (req.body || {}) as {
         sheetName?: unknown;
         scope?: unknown;

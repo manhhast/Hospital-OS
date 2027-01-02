@@ -944,6 +944,35 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             Trang tính Google Sheets này dùng riêng để <strong className="text-slate-700 dark:text-slate-200">đọc dữ liệu giao ban số ca thực tế theo từng năm</strong> cho menu <strong className="text-slate-700 dark:text-slate-200">"Báo cáo &amp; Thống kê"</strong>. Hệ thống hỗ trợ đồng bộ tất cả 12 tháng (tên tab dạng <strong>Tháng 1</strong>..<strong>Tháng 12</strong>, <strong>Tháng 11/{selectedSheetYear}</strong>, <strong>T11</strong>, <strong>11/{selectedSheetYear}</strong>).
           </p>
 
+          {(() => {
+            const calYear = new Date().getFullYear();
+            const prevYear = calYear - 1;
+            const hasCur = Boolean(getReportSheetConfigForYear(settings, calYear).sheetId);
+            const hasPrev = Boolean(getReportSheetConfigForYear(settings, prevYear).sheetId);
+            if (!hasCur && hasPrev) {
+              return (
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 p-3 rounded-xl bg-rose-50 dark:bg-rose-950/60 border border-rose-300 dark:border-rose-800 text-xs text-rose-900 dark:text-rose-100">
+                  <div className="flex items-start gap-2">
+                    <AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                    <span>
+                      Hệ thống đã chuyển sang <strong>Năm {calYear}</strong> nhưng chưa có liên kết Google Sheet cho năm mới (mới chỉ có link Năm {prevYear}). Vui lòng gắn link Năm {calYear} để tự động cập nhật số liệu hoạt động chính xác.
+                    </span>
+                  </div>
+                  {selectedSheetYear !== calYear && (
+                    <button
+                      type="button"
+                      onClick={() => handleSelectReportYear(calYear)}
+                      className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      Chọn Năm {calYear}
+                    </button>
+                  )}
+                </div>
+              );
+            }
+            return null;
+          })()}
+
           {/* Year Selector (Direct Numeric Entry + Dynamic Configured Chips) */}
           <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end bg-slate-50 dark:bg-slate-800/60 p-3.5 rounded-xl border border-slate-200/80 dark:border-slate-700/80 text-xs">
             <div className="md:col-span-5">

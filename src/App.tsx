@@ -698,7 +698,25 @@ export default function App() {
       const outcome = await runThreeDaySmartSync('startup_3d_auto');
       if (cancelled || !outcome.ran) return;
 
-      if (outcome.updatedFromSheetCount > 0 || outcome.autoWrittenCount > 0) {
+      const criticalYearIssue = outcome.yearIssues.find(
+        (i) => i.reason === 'missing_year_link' || i.reason === 'year_mismatch'
+      );
+
+      if (criticalYearIssue) {
+        showToast(
+          criticalYearIssue.reason === 'year_mismatch'
+            ? `Sai năm liên kết Google Sheet (${criticalYearIssue.year})`
+            : `Cần cập nhật liên kết Google Sheet Năm ${criticalYearIssue.year}`,
+          criticalYearIssue.message,
+          'error'
+        );
+      } else if (outcome.entry?.status === 'error') {
+        showToast(
+          'Lỗi cập nhật số liệu tự động',
+          outcome.entry.summary,
+          'warning'
+        );
+      } else if (outcome.updatedFromSheetCount > 0 || outcome.autoWrittenCount > 0) {
         const parts: string[] = [];
         if (outcome.updatedFromSheetCount > 0) {
           parts.push(`ghi đè ${outcome.updatedFromSheetCount} mục dịch vụ khớp Google Sheet (đã lưu lịch sử dữ liệu gốc & thay thế)`);
@@ -1246,6 +1264,7 @@ export default function App() {
               pendingAuditRequest={pendingAuditRequest}
               onClearPendingAuditRequest={() => setPendingAuditRequest(null)}
               onShowToast={showToast}
+              onOpenSettings={() => setActiveModule('settings')}
             />
           )}
 

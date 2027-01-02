@@ -224,8 +224,136 @@ function hasRecordedDayValue(dayCount?: DailyCaseCount): boolean {
   return bh > 0 || nd > 0;
 }
 
+function normalizeTextKey(raw: string): string {
+  return String(raw || '')
+    .normalize('NFC')
+    .replace(/[\u00A0\u200B-\u200D\uFEFF]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
 function normalizeServiceKey(category: string, name: string): string {
-  return `${(category || '').trim().toLowerCase()}___${(name || '').trim().toLowerCase()}`;
+  return `${normalizeTextKey(category || 'Khác')}___${normalizeTextKey(name)}`;
+}
+
+function normalizeNameKey(name: string): string {
+  return normalizeTextKey(name);
+}
+
+/**
+ * Deduplicates report archive rows by (category, name) and exact normalized service name.
+ * Never sums duplicate rows: preserves manual locks, then newer sync timestamps, then non-empty cells.
+ */
+export function deduplicateArchiveItems(
+  items: ArchivedCaseReportItem[]
+): ArchivedCaseReportItem[] {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  if (items.length === 1) {
+    const only = items[0];
+    if (!only || !only.name) return [];
+    return [
+      {
+        ...only,
+        dailyData: { ...(only.dailyData || {}) },
+        manualDays: only.manualDays ? { ...only.manualDays } : undefined
+      }
+    ];
+  }
+
+  const byFullKey = new Map<string, ArchivedCaseReportItem>();
+  const byNameKey = new Map<string, ArchivedCaseReportItem>();
+  const ordered: ArchivedCaseReportItem[] = [];
+
+  const countRecordedDays = (it: ArchivedCaseReportItem): number =>
+    Object.values(it.dailyData || {}).filter(hasRecordedDayValue).length;
+
+  const isStableId = (id?: string): boolean => Boolean(id && id.startsWith('svc__'));
+
+  for (const raw of items) {
+    if (!raw || !raw.name) continue;
+    const cat = String(raw.category || 'Khác').trim() || 'Khác';
+    const name = String(raw.name).trim();
+    if (!name) continue;
+
+    const fullKey = normalizeServiceKey(cat, name);
+    const nameKey = normalizeNameKey(name);
+    const existing = byFullKey.get(fullKey) || byNameKey.get(nameKey);
+
+    if (!existing) {
+      const cloned: ArchivedCaseReportItem = {
+        ...raw,
+        category: cat,
+        name,
+        dailyData: { ...(raw.dailyData || {}) },
+        manualDays: raw.manualDays ? { ...raw.manualDays } : undefined
+      };
+      byFullKey.set(fullKey, cloned);
+      byNameKey.set(nameKey, cloned);
+      ordered.push(cloned);
+      continue;
+    }
+
+    const existingTs = existing.lastSyncedAt ? Date.parse(existing.lastSyncedAt) || 0 : 0;
+    const incomingTs = raw.lastSyncedAt ? Date.parse(raw.lastSyncedAt) || 0 : 0;
+    const preferIncoming =
+      incomingTs !== existingTs
+        ? incomingTs > existingTs
+        : countRecordedDays(raw) > countRecordedDays(existing);
+
+    const existingCatIsGeneric = normalizeTextKey(existing.category) === 'khác' || !existing.category;
+    const incomingCatIsGeneric = normalizeTextKey(raw.category || '') === 'khác' || !raw.category;
+    if (existingCatIsGeneric && !incomingCatIsGeneric) {
+      existing.category = cat;
+      byFullKey.set(normalizeServiceKey(existing.category, existing.name), existing);
+    }
+
+    // Converge legacy/random IDs toward deterministic svc__ IDs so future cell deltas match directly
+    if (!isStableId(existing.id) && isStableId(raw.id)) {
+      existing.id = raw.id;
+    }
+
+    const mergedDaily: { [day: number]: DailyCaseCount } = { ...(existing.dailyData || {}) };
+    const mergedManual: { [day: number]: ManualDayAudit } = { ...(existing.manualDays || {}) };
+
+    for (const [dKey, rawVal] of Object.entries(raw.dailyData || {})) {
+      const d = Number(dKey);
+      if (!Number.isInteger(d) || d < 1 || d > 31 || !rawVal) continue;
+      const curVal = mergedDaily[d];
+      const curHas = hasRecordedDayValue(curVal);
+      const nextHas = hasRecordedDayValue(rawVal);
+      const curManual = Boolean(mergedManual[d]);
+      const nextManual = Boolean(raw.manualDays?.[d]);
+
+      if (nextManual && !curManual && raw.manualDays?.[d]) {
+        mergedDaily[d] = { ...rawVal };
+        mergedManual[d] = raw.manualDays[d];
+      } else if (curManual === nextManual) {
+        if (preferIncoming ? nextHas || !curHas : nextHas && !curHas) {
+          mergedDaily[d] = { ...rawVal };
+        }
+      }
+    }
+
+    if (raw.manualDays) {
+      for (const [dKey, mVal] of Object.entries(raw.manualDays)) {
+        const d = Number(dKey);
+        if (!Number.isInteger(d) || d < 1 || d > 31 || !mVal) continue;
+        if (!mergedManual[d]) {
+          mergedManual[d] = mVal;
+        }
+      }
+    }
+
+    existing.dailyData = mergedDaily;
+    existing.manualDays = Object.keys(mergedManual).length > 0 ? mergedManual : undefined;
+    if (incomingTs > existingTs && raw.lastSyncedAt) {
+      existing.lastSyncedAt = raw.lastSyncedAt;
+    }
+    byFullKey.set(fullKey, existing);
+  }
+
+  return ordered;
 }
 
 export function extractSpreadsheetIdFromInput(input?: string): string {
@@ -409,7 +537,11 @@ export const reportArchiveService = {
       if (memoryArchives.has(memKey)) {
         const items = memoryArchives.get(memKey);
         if (items && items.length > 0) {
-          store[monthKey] = items;
+          const clean = deduplicateArchiveItems(items);
+          if (clean.length !== items.length) {
+            memoryArchives.set(memKey, clean);
+          }
+          store[monthKey] = clean;
         }
         return;
       }
@@ -449,8 +581,16 @@ export const reportArchiveService = {
         try {
           const parsed = JSON.parse(raw);
           if (Array.isArray(parsed) && parsed.length > 0) {
-            store[monthKey] = parsed;
-            memoryArchives.set(memKey, parsed);
+            const clean = deduplicateArchiveItems(parsed);
+            store[monthKey] = clean;
+            memoryArchives.set(memKey, clean);
+            if (clean.length !== parsed.length) {
+              try {
+                localStorage.setItem(yearKey, JSON.stringify(clean));
+              } catch {
+                // ignore quota error
+              }
+            }
           }
         } catch {
           // ignore
@@ -474,10 +614,11 @@ export const reportArchiveService = {
 
     for (const monthKey of REPORT_MONTHS) {
       if ((!combined[monthKey] || combined[monthKey].length === 0) && idbStore[monthKey]?.length) {
-        combined[monthKey] = idbStore[monthKey];
-        memoryArchives.set(getIdbKey(year, monthKey), idbStore[monthKey]);
+        const clean = deduplicateArchiveItems(idbStore[monthKey]);
+        combined[monthKey] = clean;
+        memoryArchives.set(getIdbKey(year, monthKey), clean);
         try {
-          localStorage.setItem(getYearMonthStorageKey(year, monthKey), JSON.stringify(idbStore[monthKey]));
+          localStorage.setItem(getYearMonthStorageKey(year, monthKey), JSON.stringify(clean));
         } catch {
           // ignore quota error; IDB remains authoritative
         }
@@ -525,19 +666,20 @@ export const reportArchiveService = {
     skipCloudPush = false
   ): void {
     rememberKnownYear(year, skipCloudPush);
-    memoryArchives.set(getIdbKey(year, monthKey), items);
+    const cleanItems = deduplicateArchiveItems(items);
+    memoryArchives.set(getIdbKey(year, monthKey), cleanItems);
 
     if (!serverArchiveModeEnabled) {
       try {
-        localStorage.setItem(getYearMonthStorageKey(year, monthKey), JSON.stringify(items));
+        localStorage.setItem(getYearMonthStorageKey(year, monthKey), JSON.stringify(cleanItems));
       } catch (err) {
         console.warn(`Unable to persist ${monthKey}/${year} in localStorage:`, err);
       }
-      void writeToIDB(year, monthKey, items);
+      void writeToIDB(year, monthKey, cleanItems);
     }
 
     if (!skipCloudPush && cloudReportArchiveHandler) {
-      cloudReportArchiveHandler(year, monthKey, items);
+      cloudReportArchiveHandler(year, monthKey, cleanItems);
     }
   },
 
@@ -554,11 +696,13 @@ export const reportArchiveService = {
       return this.loadYearArchiveSync(year)[monthKey] || [];
     }
 
-    const normalizedCloud = cloudItems.map((c) => ({
-      ...c,
-      dailyData: { ...(c.dailyData || {}) },
-      manualDays: c.manualDays ? { ...c.manualDays } : undefined
-    }));
+    const normalizedCloud = deduplicateArchiveItems(
+      cloudItems.map((c) => ({
+        ...c,
+        dailyData: { ...(c.dailyData || {}) },
+        manualDays: c.manualDays ? { ...c.manualDays } : undefined
+      }))
+    );
 
     this.persistMonthArchive(year, monthKey, normalizedCloud, true);
     if (typeof window !== 'undefined') {
@@ -594,31 +738,56 @@ export const reportArchiveService = {
     }
 
     const byId = new Map<string, ArchivedCaseReportItem>();
-    const nextList: ArchivedCaseReportItem[] = existing.map((item) => {
+    const byFullKey = new Map<string, ArchivedCaseReportItem>();
+    const byNameKey = new Map<string, ArchivedCaseReportItem>();
+    const nextList: ArchivedCaseReportItem[] = deduplicateArchiveItems(existing).map((item) => {
       const cloned: ArchivedCaseReportItem = {
         ...item,
         dailyData: { ...(item.dailyData || {}) },
         manualDays: item.manualDays ? { ...item.manualDays } : undefined
       };
       byId.set(cloned.id, cloned);
+      byFullKey.set(normalizeServiceKey(cloned.category, cloned.name), cloned);
+      byNameKey.set(normalizeNameKey(cloned.name), cloned);
       return cloned;
     });
 
     for (const c of cells) {
       if (!c?.serviceId || !Number.isInteger(c.day) || c.day < 1 || c.day > 31) continue;
-      let target = byId.get(c.serviceId);
+      const incomingCat = (c.category || 'Khác').trim() || 'Khác';
+      const incomingName = (c.name || c.serviceId).trim();
+      const fullKey = normalizeServiceKey(incomingCat, incomingName);
+      const nameKey = normalizeNameKey(incomingName);
+
+      // Match by ID first, then canonical (category, name), then normalized service name
+      // so legacy/random client IDs converge in place instead of appending duplicate rows.
+      let target = byId.get(c.serviceId) || byFullKey.get(fullKey) || byNameKey.get(nameKey);
       if (!target) {
         target = {
           id: c.serviceId,
-          category: c.category || 'Khác',
-          name: c.name || c.serviceId,
+          category: incomingCat,
+          name: incomingName,
           dailyData: {}
         };
-        byId.set(c.serviceId, target);
+        byId.set(target.id, target);
+        byFullKey.set(fullKey, target);
+        byNameKey.set(nameKey, target);
         nextList.push(target);
       } else {
-        if (c.category) target.category = c.category;
-        if (c.name) target.name = c.name;
+        const oldId = target.id;
+        if (c.serviceId && c.serviceId !== oldId) {
+          byId.delete(oldId);
+          target.id = c.serviceId;
+          byId.set(c.serviceId, target);
+        }
+        if (c.category && normalizeTextKey(c.category) !== 'khác') {
+          target.category = incomingCat;
+        }
+        if (c.name && !target.name) {
+          target.name = incomingName.normalize('NFC').replace(/\s+/g, ' ').trim();
+        }
+        byFullKey.set(normalizeServiceKey(target.category, target.name), target);
+        byNameKey.set(normalizeNameKey(target.name), target);
       }
 
       target.dailyData[c.day] = {
@@ -635,13 +804,14 @@ export const reportArchiveService = {
       }
     }
 
-    this.persistMonthArchive(year, monthKey, nextList, true);
+    const cleanNext = deduplicateArchiveItems(nextList);
+    this.persistMonthArchive(year, monthKey, cleanNext, true);
     if (typeof window !== 'undefined') {
       window.dispatchEvent(
         new CustomEvent(REPORT_ARCHIVE_UPDATED_EVENT, { detail: { year, monthKey } })
       );
     }
-    return nextList;
+    return cleanNext;
   },
 
   getYearMeta(year: number): YearArchiveMeta {
@@ -987,7 +1157,7 @@ export const reportArchiveService = {
     const minD = Math.max(1, Math.min(31, startDay));
     const maxD = Math.max(minD, Math.min(31, endDay));
     const existingStore = this.loadYearArchiveSync(year);
-    const existingItems = existingStore[monthKey] || [];
+    const existingItems = deduplicateArchiveItems(existingStore[monthKey] || []);
     const monthNum = parseInt(monthKey.replace(/[^0-9]/g, ''), 10) || 1;
     const pad2 = (n: number) => String(n).padStart(2, '0');
 
@@ -1118,7 +1288,7 @@ export const reportArchiveService = {
     approvedDiscrepancies: RangeAuditDiscrepancy[]
   ): ArchivedCaseReportItem[] {
     const existingStore = this.loadYearArchiveSync(year);
-    const existingItems = existingStore[monthKey] || [];
+    const existingItems = deduplicateArchiveItems(existingStore[monthKey] || []);
     const nowIso = new Date().toISOString();
 
     const nextItems: ArchivedCaseReportItem[] = existingItems.map((item) => ({
@@ -1197,6 +1367,48 @@ export const reportArchiveService = {
     }
     this.updateYearMeta(year, { lastSyncedAt: nowIso });
     return nextItems;
+  },
+
+  /**
+   * Completely replaces a month archive with exact deduplicated rows from Google Sheet.
+   * Clears any poisoned prior-year services or future days left over from earlier mismatches.
+   */
+  replaceMonthArchiveFromSheet(
+    year: number,
+    monthKey: string,
+    incomingItems: ArchivedCaseReportItem[]
+  ): ArchivedCaseReportItem[] {
+    const nowIso = new Date().toISOString();
+    const byKey = new Map<string, ArchivedCaseReportItem>();
+    const cleanItems: ArchivedCaseReportItem[] = [];
+
+    for (const inc of incomingItems) {
+      if (!inc || !inc.name) continue;
+      const key = normalizeServiceKey(inc.category || 'Khác', inc.name);
+      const existing = byKey.get(key);
+      if (!existing) {
+        const cloned: ArchivedCaseReportItem = {
+          ...inc,
+          dailyData: { ...(inc.dailyData || {}) },
+          manualDays: undefined,
+          lastSyncedAt: nowIso
+        };
+        byKey.set(key, cloned);
+        cleanItems.push(cloned);
+      } else {
+        for (const [dKey, val] of Object.entries(inc.dailyData || {})) {
+          const d = Number(dKey);
+          if (!Number.isInteger(d) || d < 1 || d > 31) continue;
+          if (hasRecordedDayValue(val) || !existing.dailyData[d]) {
+            existing.dailyData[d] = { ...val };
+          }
+        }
+      }
+    }
+
+    this.persistMonthArchive(year, monthKey, cleanItems);
+    this.updateYearMeta(year, { lastSyncedAt: nowIso });
+    return cleanItems;
   },
 
   /**

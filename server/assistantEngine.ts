@@ -582,10 +582,12 @@ function buildDaySummariesFromArchiveItems(
     }
   >();
 
+  const seenServiceByDay = new Set<string>();
   for (const item of items) {
     const rawName = String(item?.name || "").trim();
     if (!rawName || !isValidServiceName(rawName)) continue;
     const cat = String(item?.category || "Khác").trim() || "Khác";
+    const normKey = `${cat.normalize("NFC").toLowerCase().replace(/\s+/g, " ")}__${rawName.normalize("NFC").toLowerCase().replace(/\s+/g, " ")}`;
     const dailyData = item?.dailyData || {};
 
     for (let day = 1; day <= 31; day++) {
@@ -595,6 +597,10 @@ function buildDaySummariesFromArchiveItems(
       const nd = parseNumericCount(entry.nd);
       const total = bh + nd;
       if (total <= 0) continue;
+
+      const daySvcKey = `${day}__${normKey}`;
+      if (seenServiceByDay.has(daySvcKey)) continue;
+      seenServiceByDay.add(daySvcKey);
 
       let acc = dayMap.get(day);
       if (!acc) {

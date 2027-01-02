@@ -23,6 +23,7 @@ import {
 } from '../../utils/clinicalAnalytics';
 import { scanEquipmentExpirations, scanTaskReminders } from '../../utils/operationalAlerts';
 import {
+  deduplicateArchiveItems,
   DEFAULT_REPORT_YEAR,
   getKnownReportYears,
   getReportSheetConfigForYear,
@@ -35,14 +36,15 @@ import {
   REPORT_MONTHS
 } from '../../services/reportArchiveService';
 import {
-  fetchRawTabCsv,
-  fetchSingleSheetTab,
+  fetchReportSheetTabSmart,
+  getCurrentYearSheetStatus,
   getDaysInMonth,
   getMonthNumber,
   getRecentThreeDaysWindow,
   isValidServiceName,
   resolveSpreadsheetId,
-  runThreeDaySmartSync
+  runThreeDaySmartSync,
+  type SheetYearLinkIssue
 } from '../../services/googleSheetReportService';
 import { postgresSyncService, type PostgresSyncState } from '../../services/postgresSyncService';
 import type { SyncHistoryDiscrepancyItem, SyncHistoryEntry } from '../../types/hospital';
@@ -60,6 +62,7 @@ interface ReportsAnalyticsViewProps {
     message: string,
     type?: 'success' | 'error' | 'warning' | 'info'
   ) => void;
+  onOpenSettings?: () => void;
 }
 
 // Data model for daily case report row matching the Google Sheet screenshot
@@ -268,7 +271,8 @@ const parseCaseNum = (val: unknown): number => {
 export const ReportsAnalyticsView: React.FC<ReportsAnalyticsViewProps> = ({
   pendingAuditRequest,
   onClearPendingAuditRequest,
-  onShowToast
+  onShowToast,
+  onOpenSettings
 }) => {
   const initialSettings = storageService.getSettings();
   const initialYear = initialSettings.reportSheetYear || DEFAULT_REPORT_YEAR;
@@ -330,6 +334,7 @@ export const ReportsAnalyticsView: React.FC<ReportsAnalyticsViewProps> = ({
   }, []);
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
   const [syncToast, setSyncToast] = useState<string | null>(null);
+  const [lastYearLinkIssue, setLastYearLinkIssue] = useState<SheetYearLinkIssue | null>(null);
   const [searchTerm, setSearchTerm] = useState<string>('');
   const [selectedCategory, setSelectedCategory] = useState<string>('Tất cả');
   const [editingCell, setEditingCell] = useState<{ itemId: string; day: number; type: 'bh' | 'nd' } | null>(null);
@@ -910,24 +915,27 @@ export const ReportsAnalyticsView: React.FC<ReportsAnalyticsViewProps> = ({
 
       for (const [sliceYear, slices] of yearMonthSlices.entries()) {
         await reportArchiveService.hydrateYearArchiveFromIDB(sliceYear);
-        const sliceSheetUrl = getEffectiveSheetTarget(sliceYear) || effectiveUrl;
+        const sliceSheetUrl = getEffectiveSheetTarget(sliceYear);
         const sliceSheetId = resolveSpreadsheetId(sliceSheetUrl);
         if (!sliceSheetId) {
           slices.forEach((s) => missingTabs.push(`${s.monthKey}/${sliceYear} (chưa có link)`));
           continue;
         }
 
-        const probeCsv = await fetchRawTabCsv(sliceSheetId, '__cls_probe_nonexistent__');
-
         for (const slice of slices) {
-          const parsedItems = await fetchSingleSheetTab(
+          const fetchRes = await fetchReportSheetTabSmart(
             sliceSheetUrl,
             slice.monthKey,
-            probeCsv,
+            undefined,
             sliceYear
           );
+          const parsedItems = fetchRes.items;
           if (!parsedItems || parsedItems.length === 0) {
-            missingTabs.push(`${slice.monthKey}/${sliceYear}`);
+            missingTabs.push(
+              fetchRes.message
+                ? `${slice.monthKey}/${sliceYear} (${fetchRes.message})`
+                : `${slice.monthKey}/${sliceYear}`
+            );
             continue;
           }
 
@@ -946,7 +954,7 @@ export const ReportsAnalyticsView: React.FC<ReportsAnalyticsViewProps> = ({
 
       if (totalCheckedMonths === 0) {
         setAuditStep('select');
-        const msg = `Không đọc được dữ liệu Google Sheet phù hợp cho khoảng thời gian ${resyncStartDate.split('-').reverse().join('/')} – ${resyncEndDate.split('-').reverse().join('/')}. Vui lòng kiểm tra lại link Sheet hoặc tên tab tháng.`;
+        const msg = `Không đọc được dữ liệu Google Sheet phù hợp cho khoảng thời gian ${resyncStartDate.split('-').reverse().join('/')} – ${resyncEndDate.split('-').reverse().join('/')}. Vui lòng kiểm tra link Sheet đúng Năm ${targetYear} (không dùng nhầm link năm khác), quyền "Người xem có thể tải xuống" và tên tab tháng.`;
         setAuditError(msg);
         logRangeAuditToHistory({
           status: 'error',
@@ -1069,9 +1077,7 @@ export const ReportsAnalyticsView: React.FC<ReportsAnalyticsViewProps> = ({
       } else {
         const refreshed = reportArchiveService.loadYearArchiveSync(selectedYear);
         setMonthlyDataStore(refreshed);
-        if (refreshed[selectedReportMonth]) {
-          setCaseReports(refreshed[selectedReportMonth]);
-        }
+        setCaseReports(refreshed[selectedReportMonth] || []);
       }
 
       const startLabel = resyncStartDate.split('-').reverse().join('/');
@@ -1113,6 +1119,113 @@ export const ReportsAnalyticsView: React.FC<ReportsAnalyticsViewProps> = ({
     }
   };
 
+  // Thay thế hoàn toàn dữ liệu 1 tháng (hoặc các tháng đang chọn) bằng dữ liệu gốc từ Google Sheet đúng năm
+  const handleReplaceFullMonthsFromSheet = async () => {
+    const parsedYear = parseInt(resyncYearInput, 10);
+    const targetYear = isValidReportYear(parsedYear) ? parsedYear : resyncYear;
+    const yearMonthSlices = resyncStartDate && resyncEndDate
+      ? buildYearMonthSlices(resyncStartDate, resyncEndDate)
+      : null;
+    if (!yearMonthSlices) {
+      setAuditError('Vui lòng chọn khoảng ngày hợp lệ để xác định tháng cần ghi đè toàn bộ.');
+      return;
+    }
+
+    setIsApplyingAudit(true);
+    setAuditError(null);
+    let replacedMonths = 0;
+    let pgSavedMonths = 0;
+    let pgReason: string | undefined;
+    const failedTabs: string[] = [];
+    const touchedYears = new Set<number>();
+
+    try {
+      for (const [sliceYear, slices] of yearMonthSlices.entries()) {
+        const sliceSheetUrl = getEffectiveSheetTarget(sliceYear);
+        const sliceSheetId = resolveSpreadsheetId(sliceSheetUrl);
+        if (!sliceSheetId) {
+          slices.forEach((s) => failedTabs.push(`${s.monthKey}/${sliceYear} (chưa có link)`));
+          continue;
+        }
+        for (const slice of slices) {
+          const fetchRes = await fetchReportSheetTabSmart(
+            sliceSheetUrl,
+            slice.monthKey,
+            undefined,
+            sliceYear
+          );
+          const sheetItems = fetchRes.items;
+          if (!sheetItems || sheetItems.length === 0) {
+            failedTabs.push(
+              fetchRes.message
+                ? `${slice.monthKey}/${sliceYear} (${fetchRes.message})`
+                : `${slice.monthKey}/${sliceYear}`
+            );
+            continue;
+          }
+          const cleanItems = reportArchiveService.replaceMonthArchiveFromSheet(
+            sliceYear,
+            slice.monthKey,
+            sheetItems
+          );
+          replacedMonths += 1;
+          touchedYears.add(sliceYear);
+
+          const dbRes = await postgresSyncService.forceSaveReportMonthToServer(
+            sliceYear,
+            slice.monthKey,
+            cleanItems
+          );
+          if (dbRes.saved) pgSavedMonths += 1;
+          else if (!pgReason && dbRes.reason) pgReason = dbRes.reason;
+        }
+      }
+
+      if (replacedMonths === 0) {
+        setAuditError(
+          `Không đọc được dữ liệu Google Sheet đúng năm để ghi đè (${failedTabs.join(', ')}). Vui lòng kiểm tra lại link Sheet Năm ${targetYear}.`
+        );
+        return;
+      }
+
+      const displayYear = touchedYears.has(targetYear) ? targetYear : Array.from(touchedYears)[0];
+      if (displayYear && displayYear !== selectedYear) {
+        handleChangeReportYear(displayYear);
+      } else {
+        const refreshed = reportArchiveService.loadYearArchiveSync(selectedYear);
+        setMonthlyDataStore(refreshed);
+        setCustomYearArchives(prev => ({ ...prev, [selectedYear]: refreshed }));
+        setCaseReports(refreshed[selectedReportMonth] || []);
+      }
+
+      logRangeAuditToHistory({
+        status: 'success',
+        checkedCellsCount: replacedMonths * 31,
+        discrepancyCount: 0,
+        updatedFromSheetCount: replacedMonths,
+        savedToDatabase: pgSavedMonths > 0,
+        databaseNote:
+          pgReason ||
+          (pgSavedMonths > 0
+            ? `Đã ghi đè ${pgSavedMonths} tháng lên PostgreSQL`
+            : 'Lưu cục bộ (IndexedDB/LocalStorage)'),
+        summary: `Ghi đè toàn bộ ${replacedMonths} tháng khớp 100% Google Sheet (xóa bỏ dữ liệu cũ/nhầm năm)${failedTabs.length > 0 ? `. Bỏ qua: ${failedTabs.join(', ')}` : ''}.`
+      });
+
+      setIsResyncModalOpen(false);
+      const toastMsg = `✅ Đã ghi đè toàn bộ ${replacedMonths} tháng khớp 100% Google Sheet${pgSavedMonths > 0 ? ` và lưu lên PostgreSQL` : ''}.`;
+      setSyncToast(toastMsg);
+      onShowToast?.('Ghi đè toàn bộ tháng thành công', toastMsg, 'success');
+      setTimeout(() => setSyncToast(null), 6500);
+    } catch (err) {
+      setAuditError(
+        `Lỗi khi ghi đè toàn bộ tháng: ${err instanceof Error ? err.message : String(err)}`
+      );
+    } finally {
+      setIsApplyingAudit(false);
+    }
+  };
+
   // Hydrate durable IndexedDB backup ONLY (no multi-day auto-sync on mount; startup 3-day smart sync runs in App.tsx)
   useEffect(() => {
     let active = true;
@@ -1142,7 +1255,7 @@ export const ReportsAnalyticsView: React.FC<ReportsAnalyticsViewProps> = ({
       if (detail && detail.year !== selectedYear) return;
       const refreshed = reportArchiveService.loadYearArchiveSync(selectedYear);
       setMonthlyDataStore(refreshed);
-      setCaseReports((prev) => refreshed[selectedReportMonth] || prev);
+      setCaseReports(refreshed[selectedReportMonth] || []);
     };
     window.addEventListener(REPORT_ARCHIVE_UPDATED_EVENT, handleCloudArchiveUpdated);
     return () => window.removeEventListener(REPORT_ARCHIVE_UPDATED_EVENT, handleCloudArchiveUpdated);
@@ -1190,7 +1303,7 @@ export const ReportsAnalyticsView: React.FC<ReportsAnalyticsViewProps> = ({
   useEffect(() => {
     if (sheetTab.startsWith('Tháng')) {
       if (monthlyDataStore[sheetTab] && monthlyDataStore[sheetTab].length > 0) {
-        setCaseReports(monthlyDataStore[sheetTab]);
+        setCaseReports(deduplicateArchiveItems(monthlyDataStore[sheetTab]));
       } else {
         setCaseReports([]);
       }
@@ -1205,6 +1318,37 @@ export const ReportsAnalyticsView: React.FC<ReportsAnalyticsViewProps> = ({
     setSyncToast(`Đang kiểm tra & đồng bộ 3 ngày gần nhất (${w3.dateRangeLabel})...`);
     try {
       const outcome = await runThreeDaySmartSync('manual_3d');
+      const criticalIssue = outcome.yearIssues.find(
+        (i) => i.reason === 'missing_year_link' || i.reason === 'year_mismatch'
+      );
+      setLastYearLinkIssue(criticalIssue || null);
+
+      const refreshAllWindowYears = () => {
+        const yearsToRefresh = new Set<number>([
+          selectedYear,
+          ...w3.slices.map((s) => s.year)
+        ]);
+        const nextArchives: Record<number, { [monthKey: string]: CaseReportItem[] }> = {};
+        yearsToRefresh.forEach((yr) => {
+          nextArchives[yr] = reportArchiveService.loadYearArchiveSync(yr);
+        });
+        setCustomYearArchives((prev) => ({ ...prev, ...nextArchives }));
+        const activeRefreshed = nextArchives[selectedYear] || reportArchiveService.loadYearArchiveSync(selectedYear);
+        setMonthlyDataStore(activeRefreshed);
+        setCaseReports(activeRefreshed[selectedReportMonth] || []);
+      };
+
+      if (criticalIssue) {
+        const title =
+          criticalIssue.reason === 'year_mismatch'
+            ? `Sai năm liên kết Google Sheet (${criticalIssue.year})`
+            : `Chưa cập nhật liên kết Google Sheet Năm ${criticalIssue.year}`;
+        setSyncToast(`⚠️ ${criticalIssue.message}`);
+        onShowToast?.(title, criticalIssue.message, 'error');
+        refreshAllWindowYears();
+        return;
+      }
+
       if (!outcome.ran && outcome.reason === 'no_sheet_configured') {
         const msg = 'Chưa cấu hình liên kết Google Sheets Báo cáo cho năm hiện tại trong "Menu Cấu Hình → Cấu Hình Hệ Thống".';
         setSyncToast(`⚠️ ${msg}`);
@@ -1212,23 +1356,22 @@ export const ReportsAnalyticsView: React.FC<ReportsAnalyticsViewProps> = ({
         return;
       }
 
-      const refreshed = reportArchiveService.loadYearArchiveSync(selectedYear);
-      setMonthlyDataStore(refreshed);
-      if (refreshed[selectedReportMonth]) {
-        setCaseReports(refreshed[selectedReportMonth]);
-      }
+      refreshAllWindowYears();
 
       if (outcome.entry) {
+        const isError = outcome.entry.status === 'error';
         const hasAlert = outcome.alertDiscrepancies.length > 0;
-        setSyncToast(hasAlert ? `⚠️ ${outcome.entry.summary}` : `✅ ${outcome.entry.summary}`);
+        setSyncToast(isError || hasAlert ? `⚠️ ${outcome.entry.summary}` : `✅ ${outcome.entry.summary}`);
         onShowToast?.(
-          hasAlert
-            ? `Phát hiện ${outcome.alertDiscrepancies.length} sai lệch (3 ngày gần nhất)`
-            : outcome.updatedFromSheetCount > 0
-              ? `Đã ghi đè ${outcome.updatedFromSheetCount} dịch vụ khớp Google Sheet`
-              : 'Đồng bộ 3 ngày gần nhất hoàn tất',
+          isError
+            ? 'Lỗi cập nhật số liệu từ Google Sheet'
+            : hasAlert
+              ? `Phát hiện ${outcome.alertDiscrepancies.length} sai lệch (3 ngày gần nhất)`
+              : outcome.updatedFromSheetCount > 0
+                ? `Đã ghi đè ${outcome.updatedFromSheetCount} dịch vụ khớp Google Sheet`
+                : 'Đồng bộ 3 ngày gần nhất hoàn tất',
           outcome.entry.summary,
-          hasAlert ? 'warning' : 'success'
+          isError ? 'error' : hasAlert ? 'warning' : 'success'
         );
       }
     } finally {
@@ -1337,9 +1480,11 @@ export const ReportsAnalyticsView: React.FC<ReportsAnalyticsViewProps> = ({
   // SMART DAILY REPORT RENDERER
   const renderDailyReport = () => {
     const hasMonthData = Boolean(monthlyDataStore[selectedReportMonth] && monthlyDataStore[selectedReportMonth].length > 0);
-    const monthItems = hasMonthData
-      ? monthlyDataStore[selectedReportMonth]
-      : (selectedReportMonth === 'Tháng 2' && selectedYear === 2026 ? caseReports : []);
+    const monthItems = deduplicateArchiveItems(
+      hasMonthData
+        ? monthlyDataStore[selectedReportMonth]
+        : (selectedReportMonth === 'Tháng 2' && selectedYear === 2026 ? caseReports : [])
+    );
     const daysInMonth = getDaysInMonth(selectedReportMonth, selectedYear);
     const activeDays = getActiveWorkDaysForMonth(selectedReportMonth, monthItems);
 
@@ -4933,6 +5078,21 @@ export const ReportsAnalyticsView: React.FC<ReportsAnalyticsViewProps> = ({
       {/* TAB 1: GOOGLE SHEET DAILY CASE REPORT (SLIDES / SPREADSHEET MATRIX) */}
       {activeTab === 'google_sheet' && (() => {
         const effectiveSheetUrl = getEffectiveSheetTarget(selectedYear) || sheetUrl;
+        const yearStatus = getCurrentYearSheetStatus(storageService.getSettings());
+        const selectedYearMissingLink = !resolveSpreadsheetId(effectiveSheetUrl);
+        const showYearLinkBanner =
+          Boolean(lastYearLinkIssue) ||
+          yearStatus.isYearTransitionMissingLink ||
+          selectedYearMissingLink;
+        const bannerYear =
+          lastYearLinkIssue?.year ||
+          (yearStatus.isYearTransitionMissingLink ? yearStatus.currentYear : selectedYear);
+        const bannerIsMismatch = lastYearLinkIssue?.reason === 'year_mismatch';
+        const bannerMessage = lastYearLinkIssue
+          ? lastYearLinkIssue.message
+          : yearStatus.isYearTransitionMissingLink
+            ? `Hệ thống đã chuyển sang Năm ${yearStatus.currentYear} nhưng chưa có liên kết Google Sheet cho năm mới (hiện mới có Năm ${yearStatus.prevYear}). Vui lòng cập nhật liên kết để tính năng tự động cập nhật số liệu hoạt động chính xác.`
+            : `Chưa gắn liên kết Google Sheet cho Năm ${selectedYear}. Vui lòng vào Menu Cấu Hình → Cấu Hình Hệ Thống, chọn Năm ${selectedYear} và dán URL Google Sheet.`;
         const syncedMonthKeys = ALL_MONTHS.filter(m => monthlyDataStore[m] && monthlyDataStore[m].length > 0);
         const archiveStats = reportArchiveService.getYearSummaryStats(selectedYear, monthlyDataStore);
         const syncedLabel = syncedMonthKeys.length > 0
@@ -4941,6 +5101,41 @@ export const ReportsAnalyticsView: React.FC<ReportsAnalyticsViewProps> = ({
 
         return (
         <div className="space-y-4">
+          {showYearLinkBanner && (
+            <div
+              className={`rounded-xl border px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs ${
+                bannerIsMismatch || yearStatus.isYearTransitionMissingLink
+                  ? 'bg-rose-50 dark:bg-rose-950/60 border-rose-300 dark:border-rose-800 text-rose-900 dark:text-rose-100'
+                  : 'bg-amber-50 dark:bg-amber-950/60 border-amber-300 dark:border-amber-800 text-amber-900 dark:text-amber-100'
+              }`}
+            >
+              <div className="flex items-start gap-2.5 text-xs min-w-0">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-rose-600 dark:text-rose-400" />
+                <div className="min-w-0">
+                  <div className="font-bold">
+                    {bannerIsMismatch
+                      ? `Sai năm liên kết Google Sheet (Năm ${bannerYear})`
+                      : `Cần cập nhật liên kết Google Sheet Năm ${bannerYear}`}
+                  </div>
+                  <div className="opacity-90 leading-relaxed mt-0.5">{bannerMessage}</div>
+                </div>
+              </div>
+              {onOpenSettings && (
+                <button
+                  type="button"
+                  onClick={onOpenSettings}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                    bannerIsMismatch || yearStatus.isYearTransitionMissingLink
+                      ? 'bg-rose-600 hover:bg-rose-700 text-white'
+                      : 'bg-amber-600 hover:bg-amber-700 text-white'
+                  }`}
+                >
+                  Cập nhật liên kết Năm {bannerYear}
+                </button>
+              )}
+            </div>
+          )}
+
           {/* UNIFIED CONTROL HUB: SOURCE & SYNC + TIME SCOPE & EXPORT + FILTER & SEARCH */}
           <div className="bg-white dark:bg-slate-900 rounded-xl border border-[#DFE7F0] dark:border-slate-700 shadow-xs overflow-hidden divide-y divide-[#DFE7F0] dark:divide-slate-700">
             {/* Band 1: Data Source Status & Sync Actions */}
@@ -6668,7 +6863,17 @@ export const ReportsAnalyticsView: React.FC<ReportsAnalyticsViewProps> = ({
                     <span className="text-[11px] text-slate-500 dark:text-slate-400">
                       Bước 1/2: Chọn khoảng thời gian đối chiếu
                     </span>
-                    <div className="flex items-center gap-2 ml-auto">
+                    <div className="flex flex-wrap items-center gap-2 ml-auto">
+                      <button
+                        type="button"
+                        disabled={isApplyingAudit}
+                        onClick={() => void handleReplaceFullMonthsFromSheet()}
+                        className="px-3.5 py-2 bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/60 dark:hover:bg-rose-900/60 text-rose-700 dark:text-rose-200 border border-rose-200 dark:border-rose-800 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                        title="Xóa toàn bộ số liệu cũ/nhầm năm của các tháng đang chọn và tải lại 100% từ Google Sheet đúng năm"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${isApplyingAudit ? 'animate-spin' : ''}`} />
+                        <span>Ghi đè cả tháng từ Sheet</span>
+                      </button>
                       <button
                         type="button"
                         onClick={() => setIsResyncModalOpen(false)}
